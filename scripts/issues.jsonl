@@ -1,0 +1,1 @@
+{"timestamp":"2026-12-13T17:51:03.947335Z","level":"WARN","message":"invalid utf-8 sequence of 1 bytes from index 100","filename":"/home/bangmaple/macos-UnifiedLogs/src/helpers.rs","line_number":78}

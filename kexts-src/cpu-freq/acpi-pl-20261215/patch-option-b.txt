@@ -1,0 +1,21 @@
+Option B (alternative to SSDT-HPPL, keeps HP's adapter/battery logic): raise only the
+"AC + battery, 15..64 W adapter" column (index 5) of the HP fallback tables used by DDPL.
+NOT applied. Same-length byte patches on EFI/{OC,OCXE}/ACPI/DSDT.aml (identical files),
+or as OpenCore ACPI->Patch entries (TableSignature DSDT, Count 0).
+
+AML element encoding: 0x0A nn = BytePrefix nn. Table entry = {key E540, ODV0, MXDP=1 W, DC W, AC>=thr W, AC-low-adapter W}.
+
+TM03 (PL1, watts*8 -> MCHBAR+0x59A0 via PMP1)
+  E540=0x0B  Find    0a0b0a1c0a110a110a190a11   (DSDT.aml offset 0x53397, 1 hit)
+             Replace 0a0b0a1c0a110a110a190a19   idx5 17 W -> 25 W
+  E540=0x0A  Find    0a0a0a1c0a110a110a190a11   (offset 0x533b5, 1 hit)
+             Replace 0a0a0a1c0a110a110a190a19
+
+TM04 (PL2, watts*8 -> MCHBAR+0x59A4 via PMP2)
+  E540=0x0B  Find    0a0b0a1c0a230a190a3c0a19   (offsets 0x53716, 0x53754; 2nd is the dGPU table, harmless)
+             Replace 0a0b0a1c0a230a190a3c0a2d   idx5 25 W -> 45 W
+  E540=0x0A  Find    0a0a0a1c0a230a190a3c0a19   (offsets 0x53734, 0x53763)
+             Replace 0a0a0a1c0a230a190a3c0a2d
+
+Use 0a21 (33 W) / 0a3c (60 W) instead of 0a19 / 0a2d to match the BIOS MSR 0x610 values.
+Battery columns (idx 2/3) are left at 17 W PL1 / 25-35 W PL2.

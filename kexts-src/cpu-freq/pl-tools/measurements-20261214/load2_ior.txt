@@ -1,0 +1,221 @@
+23:56:14 P=3597/4291MHz@64% E=2833/3917MHz@60% LPE=1773/1776MHz@59% pkg=20.0W cores=13.6W gt=0.1W c0any=82% lim=ICCMAX/PL4/OTHER,PL1,PL2_PL3,MAX_TURBO_LIMIT
+   cpu0  P   C0= 69% C6= 25% C7=  0% eff= 4291MHz
+   cpu1  P   C0= 63% C6= 33% C7=  0% eff= 4265MHz
+   cpu2  E   C0= 60% C6= 40% C7=  0% eff= 1757MHz
+   cpu3  E   C0= 60% C6= 40% C7=  0% eff= 1759MHz
+   cpu4  E   C0= 60% C6= 40% C7=  0% eff= 1759MHz
+   cpu5  E   C0= 60% C6= 40% C7=  0% eff= 1758MHz
+   cpu6  E   C0= 60% C6= 40% C7=  0% eff= 3910MHz
+   cpu7  E   C0= 60% C6= 40% C7=  0% eff= 3912MHz
+   cpu8  E   C0= 60% C6= 40% C7=  0% eff= 3917MHz
+   cpu9  E   C0= 59% C6= 39% C7=  0% eff= 3907MHz
+   cpu10 P   C0= 62% C6= 34% C7=  0% eff= 4258MHz
+   cpu11 P   C0= 62% C6= 35% C7=  0% eff= 2274MHz
+   cpu12 P   C0= 64% C6= 34% C7=  0% eff= 2290MHz
+   cpu13 P   C0= 63% C6= 35% C7=  0% eff= 4126MHz
+   cpu14 LPE C0= 59% C6= 40% C7=  0% eff= 1776MHz
+   cpu15 LPE C0= 59% C6= 40% C7=  0% eff= 1769MHz
+23:56:19 P=3654/4344MHz@100% E=2819/3950MHz@100% LPE=1778/1778MHz@100% pkg=27.1W cores=20.6W gt=0.1W c0any=100% lim=ICCMAX/PL4/OTHER,PL1,PL2_PL3,MAX_TURBO_LIMIT
+   cpu0  P   C0=100% C6=  0% C7=  0% eff= 4341MHz
+   cpu1  P   C0=100% C6=  0% C7=  0% eff= 4342MHz
+   cpu2  E   C0=100% C6=  0% C7=  0% eff= 1688MHz
+   cpu3  E   C0=100% C6=  0% C7=  0% eff= 1688MHz
+   cpu4  E   C0=100% C6=  0% C7=  0% eff= 1688MHz
+   cpu5  E   C0=100% C6=  0% C7=  0% eff= 1688MHz
+   cpu6  E   C0=100% C6=  0% C7=  0% eff= 3950MHz
+   cpu7  E   C0=100% C6=  0% C7=  0% eff= 3949MHz
+   cpu8  E   C0=100% C6=  0% C7=  0% eff= 3950MHz
+   cpu9  E   C0=100% C6=  0% C7=  0% eff= 3950MHz
+   cpu10 P   C0=100% C6=  0% C7=  0% eff= 4339MHz
+   cpu11 P   C0=100% C6=  0% C7=  0% eff= 2279MHz
+   cpu12 P   C0=100% C6=  0% C7=  0% eff= 2280MHz
+   cpu13 P   C0=100% C6=  0% C7=  0% eff= 4344MHz
+   cpu14 LPE C0=100% C6=  0% C7=  0% eff= 1778MHz
+   cpu15 LPE C0=100% C6=  0% C7=  0% eff= 1778MHz
+23:56:24 P=3655/4343MHz@100% E=2819/3950MHz@100% LPE=1779/1779MHz@100% pkg=27.5W cores=20.9W gt=0.1W c0any=100% lim=ICCMAX/PL4/OTHER,PL1,PL2_PL3,MAX_TURBO_LIMIT
+   cpu0  P   C0=100% C6=  0% C7=  0% eff= 4342MHz
+   cpu1  P   C0=100% C6=  0% C7=  0% eff= 4343MHz
+   cpu2  E   C0=100% C6=  0% C7=  0% eff= 1688MHz
+   cpu3  E   C0=100% C6=  0% C7=  0% eff= 1688MHz
+   cpu4  E   C0=100% C6=  0% C7=  0% eff= 1688MHz
+   cpu5  E   C0=100% C6=  0% C7=  0% eff= 1688MHz
+   cpu6  E   C0=100% C6=  0% C7=  0% eff= 3949MHz
+   cpu7  E   C0=100% C6=  0% C7=  0% eff= 3949MHz
+   cpu8  E   C0=100% C6=  0% C7=  0% eff= 3950MHz
+   cpu9  E   C0=100% C6=  0% C7=  0% eff= 3949MHz
+   cpu10 P   C0=100% C6=  0% C7=  0% eff= 4341MHz
+   cpu11 P   C0=100% C6=  0% C7=  0% eff= 2280MHz
+   cpu12 P   C0=100% C6=  0% C7=  0% eff= 2280MHz
+   cpu13 P   C0=100% C6=  0% C7=  0% eff= 4343MHz
+   cpu14 LPE C0=100% C6=  0% C7=  0% eff= 1779MHz
+   cpu15 LPE C0=100% C6=  0% C7=  0% eff= 1779MHz
+23:56:29 P=3111/4019MHz@100% E=2339/3647MHz@100% LPE=1803/1803MHz@100% pkg=23.3W cores=16.7W gt=0.1W c0any=100% lim=ICCMAX/PL4/OTHER,PL1,PL2_PL3,MAX_TURBO_LIMIT
+   cpu0  P   C0=100% C6=  0% C7=  0% eff= 4018MHz
+   cpu1  P   C0=100% C6=  0% C7=  0% eff= 3994MHz
+   cpu2  E   C0=100% C6=  0% C7=  0% eff= 1032MHz
+   cpu3  E   C0=100% C6=  0% C7=  0% eff= 1032MHz
+   cpu4  E   C0=100% C6=  0% C7=  0% eff= 1032MHz
+   cpu5  E   C0=100% C6=  0% C7=  0% eff= 1033MHz
+   cpu6  E   C0=100% C6=  0% C7=  0% eff= 3646MHz
+   cpu7  E   C0=100% C6=  0% C7=  0% eff= 3646MHz
+   cpu8  E   C0=100% C6=  0% C7=  0% eff= 3647MHz
+   cpu9  E   C0=100% C6=  0% C7=  0% eff= 3646MHz
+   cpu10 P   C0=100% C6=  0% C7=  0% eff= 3992MHz
+   cpu11 P   C0=100% C6=  0% C7=  0% eff= 1323MHz
+   cpu12 P   C0=100% C6=  0% C7=  0% eff= 1323MHz
+   cpu13 P   C0=100% C6=  0% C7=  0% eff= 4019MHz
+   cpu14 LPE C0=100% C6=  0% C7=  0% eff= 1803MHz
+   cpu15 LPE C0=100% C6=  0% C7=  0% eff= 1803MHz
+23:56:34 P=2383/3415MHz@100% E=1748/3099MHz@100% LPE=1674/1674MHz@100% pkg=16.7W cores=10.0W gt=0.1W c0any=100% lim=PL1,PL2_PL3
+   cpu0  P   C0=100% C6=  0% C7=  0% eff= 3414MHz
+   cpu1  P   C0=100% C6=  0% C7=  0% eff= 3338MHz
+   cpu2  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu3  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu4  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu5  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu6  E   C0=100% C6=  0% C7=  0% eff= 3098MHz
+   cpu7  E   C0=100% C6=  0% C7=  0% eff= 3098MHz
+   cpu8  E   C0=100% C6=  0% C7=  0% eff= 3099MHz
+   cpu9  E   C0=100% C6=  0% C7=  0% eff= 3098MHz
+   cpu10 P   C0=100% C6=  0% C7=  0% eff= 3336MHz
+   cpu11 P   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu12 P   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu13 P   C0=100% C6=  0% C7=  0% eff= 3415MHz
+   cpu14 LPE C0=100% C6=  0% C7=  0% eff= 1674MHz
+   cpu15 LPE C0=100% C6=  0% C7=  0% eff= 1674MHz
+23:56:39 P=2422/3473MHz@100% E=1761/3124MHz@100% LPE=1672/1672MHz@100% pkg=17.0W cores=10.2W gt=0.1W c0any=100% lim=PL1,PL2_PL3
+   cpu0  P   C0=100% C6=  0% C7=  0% eff= 3472MHz
+   cpu1  P   C0=100% C6=  0% C7=  0% eff= 3396MHz
+   cpu2  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu3  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu4  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu5  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu6  E   C0=100% C6=  0% C7=  0% eff= 3123MHz
+   cpu7  E   C0=100% C6=  0% C7=  0% eff= 3123MHz
+   cpu8  E   C0=100% C6=  0% C7=  0% eff= 3124MHz
+   cpu9  E   C0=100% C6=  0% C7=  0% eff= 3123MHz
+   cpu10 P   C0=100% C6=  0% C7=  0% eff= 3394MHz
+   cpu11 P   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu12 P   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu13 P   C0=100% C6=  0% C7=  0% eff= 3473MHz
+   cpu14 LPE C0=100% C6=  0% C7=  0% eff= 1672MHz
+   cpu15 LPE C0=100% C6=  0% C7=  0% eff= 1672MHz
+23:56:44 P=2419/3468MHz@100% E=1760/3123MHz@100% LPE=1677/1677MHz@100% pkg=16.8W cores=10.2W gt=0.1W c0any=100% lim=PL1,PL2_PL3
+   cpu0  P   C0=100% C6=  0% C7=  0% eff= 3466MHz
+   cpu1  P   C0=100% C6=  0% C7=  0% eff= 3393MHz
+   cpu2  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu3  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu4  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu5  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu6  E   C0=100% C6=  0% C7=  0% eff= 3122MHz
+   cpu7  E   C0=100% C6=  0% C7=  0% eff= 3122MHz
+   cpu8  E   C0=100% C6=  0% C7=  0% eff= 3123MHz
+   cpu9  E   C0=100% C6=  0% C7=  0% eff= 3122MHz
+   cpu10 P   C0=100% C6=  0% C7=  0% eff= 3391MHz
+   cpu11 P   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu12 P   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu13 P   C0=100% C6=  0% C7=  0% eff= 3468MHz
+   cpu14 LPE C0=100% C6=  0% C7=  0% eff= 1677MHz
+   cpu15 LPE C0=100% C6=  0% C7=  0% eff= 1677MHz
+23:56:49 P=2433/3486MHz@100% E=1772/3145MHz@100% LPE=1685/1685MHz@100% pkg=16.9W cores=10.3W gt=0.1W c0any=100% lim=PL1,PL2_PL3
+   cpu0  P   C0=100% C6=  0% C7=  0% eff= 3485MHz
+   cpu1  P   C0=100% C6=  0% C7=  0% eff= 3415MHz
+   cpu2  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu3  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu4  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu5  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu6  E   C0=100% C6=  0% C7=  0% eff= 3145MHz
+   cpu7  E   C0=100% C6=  0% C7=  0% eff= 3145MHz
+   cpu8  E   C0=100% C6=  0% C7=  0% eff= 3145MHz
+   cpu9  E   C0=100% C6=  0% C7=  0% eff= 3145MHz
+   cpu10 P   C0=100% C6=  0% C7=  0% eff= 3415MHz
+   cpu11 P   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu12 P   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu13 P   C0=100% C6=  0% C7=  0% eff= 3486MHz
+   cpu14 LPE C0=100% C6=  0% C7=  0% eff= 1685MHz
+   cpu15 LPE C0=100% C6=  0% C7=  0% eff= 1685MHz
+23:56:54 P=2432/3484MHz@100% E=1770/3141MHz@100% LPE=1681/1681MHz@100% pkg=17.0W cores=10.4W gt=0.1W c0any=100% lim=PL1,PL2_PL3
+   cpu0  P   C0=100% C6=  0% C7=  0% eff= 3482MHz
+   cpu1  P   C0=100% C6=  0% C7=  0% eff= 3416MHz
+   cpu2  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu3  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu4  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu5  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu6  E   C0=100% C6=  0% C7=  0% eff= 3141MHz
+   cpu7  E   C0=100% C6=  0% C7=  0% eff= 3141MHz
+   cpu8  E   C0=100% C6=  0% C7=  0% eff= 3141MHz
+   cpu9  E   C0=100% C6=  0% C7=  0% eff= 3141MHz
+   cpu10 P   C0=100% C6=  0% C7=  0% eff= 3415MHz
+   cpu11 P   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu12 P   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu13 P   C0=100% C6=  0% C7=  0% eff= 3484MHz
+   cpu14 LPE C0=100% C6=  0% C7=  0% eff= 1681MHz
+   cpu15 LPE C0=100% C6=  0% C7=  0% eff= 1681MHz
+23:56:59 P=2427/3476MHz@100% E=1773/3147MHz@100% LPE=1680/1680MHz@100% pkg=17.0W cores=10.4W gt=0.1W c0any=100% lim=ICCMAX/PL4/OTHER,PL1,PL2_PL3
+   cpu0  P   C0=100% C6=  0% C7=  0% eff= 3475MHz
+   cpu1  P   C0=100% C6=  0% C7=  0% eff= 3407MHz
+   cpu2  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu3  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu4  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu5  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu6  E   C0=100% C6=  0% C7=  0% eff= 3147MHz
+   cpu7  E   C0=100% C6=  0% C7=  0% eff= 3147MHz
+   cpu8  E   C0=100% C6=  0% C7=  0% eff= 3147MHz
+   cpu9  E   C0=100% C6=  0% C7=  0% eff= 3147MHz
+   cpu10 P   C0=100% C6=  0% C7=  0% eff= 3406MHz
+   cpu11 P   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu12 P   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu13 P   C0=100% C6=  0% C7=  0% eff= 3476MHz
+   cpu14 LPE C0=100% C6=  0% C7=  0% eff= 1680MHz
+   cpu15 LPE C0=100% C6=  0% C7=  0% eff= 1680MHz
+23:57:04 P=2434/3491MHz@100% E=1771/3144MHz@100% LPE=1687/1687MHz@100% pkg=17.0W cores=10.4W gt=0.1W c0any=100% lim=PL1,PL2_PL3
+   cpu0  P   C0=100% C6=  0% C7=  0% eff= 3490MHz
+   cpu1  P   C0=100% C6=  0% C7=  0% eff= 3415MHz
+   cpu2  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu3  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu4  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu5  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu6  E   C0=100% C6=  0% C7=  0% eff= 3143MHz
+   cpu7  E   C0=100% C6=  0% C7=  0% eff= 3143MHz
+   cpu8  E   C0=100% C6=  0% C7=  0% eff= 3144MHz
+   cpu9  E   C0=100% C6=  0% C7=  0% eff= 3143MHz
+   cpu10 P   C0=100% C6=  0% C7=  0% eff= 3413MHz
+   cpu11 P   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu12 P   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu13 P   C0=100% C6=  0% C7=  0% eff= 3491MHz
+   cpu14 LPE C0=100% C6=  0% C7=  0% eff= 1687MHz
+   cpu15 LPE C0=100% C6=  0% C7=  0% eff= 1687MHz
+23:57:09 P=2436/3488MHz@100% E=1776/3153MHz@100% LPE=1683/1683MHz@100% pkg=17.0W cores=10.4W gt=0.1W c0any=100% lim=PL1,PL2_PL3
+   cpu0  P   C0=100% C6=  0% C7=  0% eff= 3486MHz
+   cpu1  P   C0=100% C6=  0% C7=  0% eff= 3423MHz
+   cpu2  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu3  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu4  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu5  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu6  E   C0=100% C6=  0% C7=  0% eff= 3153MHz
+   cpu7  E   C0=100% C6=  0% C7=  0% eff= 3153MHz
+   cpu8  E   C0=100% C6=  0% C7=  0% eff= 3153MHz
+   cpu9  E   C0=100% C6=  0% C7=  0% eff= 3153MHz
+   cpu10 P   C0=100% C6=  0% C7=  0% eff= 3423MHz
+   cpu11 P   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu12 P   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu13 P   C0=100% C6=  0% C7=  0% eff= 3488MHz
+   cpu14 LPE C0=100% C6=  0% C7=  0% eff= 1683MHz
+   cpu15 LPE C0=100% C6=  0% C7=  0% eff= 1683MHz
+23:57:14 P=2439/3491MHz@100% E=1772/3147MHz@100% LPE=1686/1686MHz@100% pkg=17.0W cores=10.4W gt=0.1W c0any=100% lim=PL1,PL2_PL3
+   cpu0  P   C0=100% C6=  0% C7=  0% eff= 3490MHz
+   cpu1  P   C0=100% C6=  0% C7=  0% eff= 3427MHz
+   cpu2  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu3  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu4  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu5  E   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu6  E   C0=100% C6=  0% C7=  0% eff= 3145MHz
+   cpu7  E   C0=100% C6=  0% C7=  0% eff= 3145MHz
+   cpu8  E   C0=100% C6=  0% C7=  0% eff= 3147MHz
+   cpu9  E   C0=100% C6=  0% C7=  0% eff= 3145MHz
+   cpu10 P   C0=100% C6=  0% C7=  0% eff= 3428MHz
+   cpu11 P   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu12 P   C0=100% C6=  0% C7=  0% eff=  399MHz
+   cpu13 P   C0=100% C6=  0% C7=  0% eff= 3491MHz
+   cpu14 LPE C0=100% C6=  0% C7=  0% eff= 1686MHz
+   cpu15 LPE C0=100% C6=  0% C7=  0% eff= 1686MHz

@@ -1,0 +1,74 @@
+== boot
+{ sec = 1797268353, usec = 582727 } Tue Dec 15 00:12:33 2026
+== nvram
+xegfx-media-gt	%02%00%00%00
+nvram: Error getting variable - 'xegfx-vt-oop': (iokit/common) data was not found
+== XeGfxGt
+"XeGfxGt" = {"engines"=3,"huc-fw-status"=18446744073709551615,"media-gsc-fw-status"=18446744073709551615,"guc-fw-status"=10,"media-gate"=1,"media-guc-fw-status"=18446744073709551615,"media-huc-fw-status"=18446744073709551615,"media-huc-auth"=255,"result"=1,"media-gt-on"=1,"guc-version"=4601088,"gts"=1,"media-gt-error"=18446744073709551611,"media-guc-load-status"=0,"render-minor"=128,"guc-submission"=1,"media-guc-submission"=255,"wedged"=0,"gsc-fw-status"=18446744073709551615}
+== GT freq
+debug.xegfx_gt: slpc 1 act 1550 req 1800 min 1800 max 2250 rp0 2250 rp1 800 rpn 800 boost 2250 MHz
+== kernel XeGfx media/GuC/HuC/GSC lines this boot
+2026-12-15 00:12:39.236 Df kernel[0:884] (XeGfx) XeGfx M1: media GT gate 1 -> on
+2026-12-15 00:12:42.169 Df kernel[0:8f4] (XeGfx) drmn0: [drm] XeGfx: setting up GT1 (Standalone Media GT) without MEI (xegfx.media_gt=1, vmap honours WC)
+2026-12-15 00:12:44.266 Df kernel[0:8f4] (XeGfx) drmn0: [drm] GT0: GuC firmware i915/mtl_guc_70.bin version 70.53.0
+2026-12-15 00:12:44.280 Df kernel[0:8f4] (XeGfx) drmn0: [drm] GT0: GUC: submission enabled
+2026-12-15 00:12:44.282 Df kernel[0:8f4] (XeGfx) drmn0: [drm] GT0: GUC: SLPC enabled
+2026-12-15 00:12:44.283 Df kernel[0:8f4] (XeGfx) drmn0: [drm] GT0: GUC: RC enabled
+2026-12-15 00:12:44.365 Df kernel[0:8f4] (XeGfx) drmn0: [drm] GT1: can't init GSC proxy due to missing mei component
+2026-12-15 00:12:44.366 Df kernel[0:8f4] (XeGfx) drmn0: [drm] GT1: GuC firmware i915/mtl_guc_70.bin version 70.53.0
+2026-12-15 00:12:44.367 Df kernel[0:8f4] (XeGfx) drmn0: [drm] GT1: HuC firmware i915/mtl_huc_gsc.bin version 8.5.4
+2026-12-15 00:12:45.387 Df kernel[0:8f4] (XeGfx) drmn0: [drm] *ERROR* GT1: GUC: CT: No response for request 0x4000 (fence 1)
+2026-12-15 00:12:45.387 Df kernel[0:8f4] (XeGfx) drmn0: [drm] *ERROR* GT1: GUC: CT: Sending action 0x4000 failed (-60) status=0
+2026-12-15 00:12:45.388 Df kernel[0:8f4] (XeGfx) drmn0: [drm] *ERROR* GT1: HuC: clear media authentication failed -60
+2026-12-15 00:12:46.389 Df kernel[0:8f4] (XeGfx) drmn0: [drm] *ERROR* GT1: GUC: CT: No response for request 0x550a (fence 12)
+2026-12-15 00:12:46.390 Df kernel[0:8f4] (XeGfx) drmn0: [drm] *ERROR* GT1: GUC: CT: Sending action 0x550a failed (-60) status=0
+2026-12-15 00:12:46.391 Df kernel[0:8f4] (XeGfx) drmn0: [drm] *ERROR* GT1: GUC: Failed to enable usage stats: -60
+2026-12-15 00:12:46.391 Df kernel[0:8f4] (XeGfx) drmn0: [drm] *ERROR* GT1: GuC initialization failed -60
+2026-12-15 00:12:46.392 Df kernel[0:8f4] (XeGfx) drmn0: [drm] *ERROR* GT1: Enabling uc failed (-5)
+2026-12-15 00:12:46.392 Df kernel[0:8f4] (XeGfx) drmn0: [drm] *ERROR* GT1: Failed to initialize GPU, declaring it wedged!
+2026-12-15 00:12:46.394 Df kernel[0:8f4] (XeGfx) drmn0: [drm] *ERROR* GT1: Non-recoverable wedged on init
+2026-12-15 00:12:46.396 Df kernel[0:8f4] (XeGfx) drmn0: [drm] *ERROR* XeGfx M1: GT1 (Standalone Media GT) init failed (-5): dropping the media GT, the primary GT continues as with xegfx-media-gt off
+2026-12-15 00:12:46.397 Df kernel[0:8f4] (XeGfx) drmn0: [drm] XeGfx M1: GT1 power management restored to the firmware state: rc_control 0x00000000 rc_state 0x00040000 pg_enable 0x00000004
+2026-12-15 00:12:47.647 Df kernel[0:8f4] (XeGfx) XeGfx M1: media GT dropped after a failed bring-up (primary GT kept): gts 1 wedged 0x0 media-gt-error -5 media-guc-load-status 0x00000000 guc -1 huc -1 gsc -1
+2026-12-15 00:13:39.821 Df kernel[0:2ab] (XeGfx) XeGfx: pm: attached under the GPU IOPCIDevice | count 0 suspended 0 | suspend rc 0 step 0 0 us | resume rc 0 step 0 0 us wedged 0x0
+== XeMTL VT registration
+== vtcheck2 -metal
+== Metal device: created
+== VTIsHardwareDecodeSupported
+  H.264      no
+  HEVC       no
+  HEVC+alpha no
+  VP9        no
+  AV1        no
+  JPEG       no
+  ProRes422  no
+  MPEG-2     no
+  MPEG-4     no
+== VTCopyVideoEncoderList
+    HW=no   com.apple.videotoolbox.videoencoder.24rgb
+    HW=no   com.apple.videotoolbox.videoencoder.32argb
+  apcn  HW=no   com.apple.videotoolbox.videoencoder.prores-422
+  apch  HW=no   com.apple.videotoolbox.videoencoder.prores-422hq
+  apcs  HW=no   com.apple.videotoolbox.videoencoder.prores-422lt
+  apco  HW=no   com.apple.videotoolbox.videoencoder.prores-422proxy
+  ap4h  HW=no   com.apple.videotoolbox.videoencoder.prores-4444
+  ap4x  HW=no   com.apple.videotoolbox.videoencoder.prores-4444xq
+  deph  HW=no   com.apple.videotoolbox.videoencoder.depth-hevc:com.apple.videotoolbox.videoencoder.hevc.vcp
+  dish  HW=no   com.apple.videotoolbox.videoencoder.disparity-hevc:com.apple.videotoolbox.videoencoder.hevc.vcp
+  h263  HW=no   com.apple.videotoolbox.videoencoder.h263
+  avc1  HW=no   com.apple.videotoolbox.videoencoder.h264
+  hvc1  HW=no   com.apple.videotoolbox.videoencoder.hevc.vcp
+  jpeg  HW=no   com.apple.videotoolbox.videoencoder.jpeg
+  muxa  HW=no   com.apple.videotoolbox.videoencoder.hevc-with-alpha:com.apple.videotoolbox.videoencoder.hevc.vcp
+== live encode -> decode (1280x720, 8 frames)
+  H.264 HW-required encode session: FAIL -12908
+  H.264 encode (any): 8 samples, encoder HW=no
+  H.264 decode (HW-required): session FAIL -12906
+  H.264 decode (any): 8/8 frames, decoder HW=no
+  HEVC  HW-required encode session: FAIL -12908
+  HEVC  encode (any): 8 samples, encoder HW=no
+  HEVC  decode (HW-required): session FAIL -12906
+  HEVC  decode (any): 8/8 frames, decoder HW=no
+  JPEG  encode (any): 8 samples, encoder HW=no
+  JPEG  decode (HW-required): session FAIL -12906
+  JPEG  decode (any): 8/8 frames, decoder HW=no

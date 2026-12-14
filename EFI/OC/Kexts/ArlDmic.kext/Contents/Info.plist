@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key><string>en</string>
+	<key>CFBundleExecutable</key><string>ArlDmic</string>
+	<key>CFBundleIdentifier</key><string>com.thinkbook.ArlDmic</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleName</key><string>ArlDmic</string>
+	<key>CFBundlePackageType</key><string>KEXT</string>
+	<key>CFBundleShortVersionString</key><string>1.0.0</string>
+	<key>CFBundleVersion</key><string>1.0.0</string>
+	<key>OSBundleLibraries</key>
+	<dict>
+		<key>com.apple.kpi.iokit</key><string>14.0</string>
+		<key>com.apple.kpi.libkern</key><string>14.0</string>
+		<key>com.apple.kpi.mach</key><string>14.0</string>
+		<key>com.apple.kpi.bsd</key><string>14.0</string>
+		<key>com.apple.iokit.IOPCIFamily</key><string>2.9</string>
+		<key>com.apple.iokit.IOACPIFamily</key><string>1.4</string>
+	</dict>
+	<key>IOKitPersonalities</key>
+	<dict>
+		<key>ArlDmic</key>
+		<dict>
+			<key>CFBundleIdentifier</key><string>com.thinkbook.ArlDmic</string>
+			<key>IOClass</key><string>ArlDmic</string>
+			<key>IOUserClientClass</key><string>ArlDmicUserClient</string>
+			<key>IOProviderClass</key><string>IOPCIDevice</string>
+			<key>IOPCIClassMatch</key><string>0x04010000&amp;0xffff0000</string>
+			<key>IOMatchCategory</key><string>ArlDmic</string>
+			<key>IOProbeScore</key><integer>1</integer>
+		</dict>
+	</dict>
+</dict>
+</plist>

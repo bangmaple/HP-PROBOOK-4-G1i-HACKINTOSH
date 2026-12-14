@@ -1,0 +1,83 @@
+--- xf86drm_xegfx.c.0014	2026-12-14 06:39:44
++++ drm/xf86drm_xegfx.c	2026-12-14 06:39:44
+@@ -66,6 +66,11 @@
+ static struct xg_efd *xg_tab;
+ static int xg_n, xg_cap;
+ static pthread_mutex_t xg_lock = PTHREAD_MUTEX_INITIALIZER;
++/* HP: the two pipe stand-in tables (emulated dma-buf/syncobj fds and App Sandbox virtual DRM fds) share fd numbers
++ * and XNU often reuses a closed pipe's number and inode hash; each table forgets the other's entry for a number it
++ * hands out, or a stale dma-buf entry swallows the new virtual DRM fd's ioctls (VM_CREATE -> EINVAL in efd_ioctl). */
++static void efd_forget_fd(int fd);
++static void vfd_forget_fd(int fd);
+ 
+ /*
+  * WindowServer's sandbox allows a read-only open of /dev/dri nodes but no ioctl(2) on any device node. Such a
+@@ -177,6 +182,25 @@
+     return minor;
+ }
+ 
++static void vfd_forget_fd(int fd)
++{
++    int i, minor = -1;
++
++    if (fd < 0 || atomic_load_explicit(&xg_vfd_active, memory_order_relaxed) == 0)
++        return;
++    pthread_mutex_lock(&xg_vfd_lock);
++    for (i = 0; i < xg_vfd_n; i++)
++        if (xg_vfd_tab[i].fd == fd) {
++            minor = xg_vfd_tab[i].minor;
++            xg_vfd_tab[i] = xg_vfd_tab[--xg_vfd_n];
++            atomic_store_explicit(&xg_vfd_active, xg_vfd_n > 0 ? 1 : 0, memory_order_relaxed);
++            break;
++        }
++    pthread_mutex_unlock(&xg_vfd_lock);
++    if (minor >= 0)
++        xg_remote_close_minor(minor);
++}
++
+ static int remote_minor(int fd)
+ {
+     struct stat st;
+@@ -528,6 +552,7 @@
+             for (j = 0; j < nstale; j++)
+                 xg_remote_close_minor(stale[j]);
+         }
++        efd_forget_fd(p[0]);
+         return p[0];
+     }
+     return fd;
+@@ -557,6 +582,17 @@
+     xg_tab[i] = xg_tab[--xg_n];
+ }
+ 
++static void efd_forget_fd(int fd)
++{
++    int i;
++
++    pthread_mutex_lock(&xg_lock);
++    for (i = xg_n - 1; i >= 0; i--)
++        if (xg_tab[i].fd == fd)
++            drop(i);
++    pthread_mutex_unlock(&xg_lock);
++}
++
+ static int new_efd(int kind, int drm_fd, uint32_t handle)
+ {
+     struct xg_efd e = { .kind = kind, .drm_fd = drm_fd, .handle = handle };
+@@ -574,6 +610,7 @@
+     e.fd = p[0];
+     e.dev = st.st_dev;
+     e.ino = st.st_ino;
++    vfd_forget_fd(e.fd);
+     pthread_mutex_lock(&xg_lock);
+     /*
+      * stand-ins the caller has closed since: their numbers now name something else, or nothing.  An entry with the
+@@ -781,7 +818,7 @@
+ {
+     struct xg_efd e;
+ 
+-    if (lookup(fd, &e)) {
++    if (drmXeGfxVirtualMinor(fd) < 0 && lookup(fd, &e)) {
+         *ret = efd_ioctl(&e, request, arg);
+         return 1;
+     }

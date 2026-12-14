@@ -1,0 +1,1 @@
+OpenCore firmware boot entry: {b3565b46-be34-11f1-af51-04f0eed71b8e}  (remove: bcdedit /delete {b3565b46-be34-11f1-af51-04f0eed71b8e})

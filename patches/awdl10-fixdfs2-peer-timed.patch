@@ -1,0 +1,130 @@
+--- /private/tmp/claude-501/s/218821274952/scratchpad/ItlIwx.cpp.awdl9	2026-12-15 00:29:33
++++ itlwm/hal_iwx/ItlIwx.cpp	2026-12-15 00:33:18
+@@ -351,6 +351,21 @@
+ static bool awdlFixDfs2SpBroken;       // 5 failed starts in a row: the active link alone makes the window
+ static bool awdlFixDfs2NoSp;           // -itlfixdfs2nosp: windows are link activation alone, no session request
+ static uint32_t awdlFixDfs2CurTU, awdlFixDfs2Stale, awdlFixDfs2AsyncDropped;
++/*
++ * Window timing (awdl10). The 2026-12-15 00:12 boot (awdl9, nosp) ran windows every 256 TU = exactly 4 extended AWs
++ * on whatever phase the previous window had (start = last + gap inside macOS's long 149 runs). An idle iPhone is on
++ * 149 in 2 of its 16 entries (sequence 153 0 149 0 0 0 0 0 6 0 149 0 ...: entries 2 and 10, both 2 mod 4), so a
++ * fixed 4-entry cadence hit them only while the ~2.5 ms/window processing drift walked the phase past them: RX in
++ * bursts every ~6-7 s, mDNS queries heard in batches, every unicast to the phone lost (UcastOK 0, failed 125, TX
++ * status 0x82/0x83: retry limit, no ACK) and IO80211 uncaching the peer 3-7 s after each add (pkts:0).
++ * Now: with a fresh, known schedule of a peer heard on the listener's channel (its own sync frames, its own clock),
++ * each window is put on that peer's next run of entries on the channel ("peer-timed"); without one, window starts
++ * step by a golden-ratio fraction of the 1024-TU sequence ("search"), so they sweep every entry and phase of a
++ * peer's grid and lock on within seconds. The gap stays the minimum spacing of window starts.
++ */
++static uint64_t awdlFixDfs2LastStartUS, awdlFixDfs2ArmStartUS;
++static bool awdlFixDfs2ArmPeer;
++static uint32_t awdlFixDfs2PeerTimed, awdlFixDfs2Search;
+ static CTimeout *awdlFixDfs2Timer;
+ static struct task awdlFixDfs2TaskEntry;
+ // window spacing (TU between window starts; 256 = 4 per 1024-TU AWDL sequence) and longest window (TU), boot-args
+@@ -24887,7 +24902,7 @@
+              "stale notices %u), listener air %llu ms in %llu s; parks %u, link holds %u, frames held %u, async station "
+              "changes dropped %u; skipped: "
+              "scan %u, macOS AWDL off %u, no plan entry %u, settle %u; errors %u (last %d), firmware faults %u; "
+-             "gap %u TU, window %u TU%s",
++             "gap %u TU, window %u TU%s; timing: peer-timed %u, search %u",
+              awdlFixDfs2State, awdlFixDfs2Off ? ": " : "", awdlFixDfs2Off ? awdlFixDfs2OffWhy : "",
+              awdlFixDfs2Parked ? "parked" : "not parked", awdlFixDfs2LinkActive ? "active" : "inactive",
+              awdlFixDfs2Windows, awdlFixDfs2SpStarts, awdlFixDfs2SpFails,
+@@ -24899,7 +24914,8 @@
+              awdlFixDfs2Parks, awdlFixDfs2HoldActs, awdlFixDfs2TxHeld, awdlFixDfs2AsyncDropped, awdlFixDfs2SkipScan,
+              awdlFixDfs2SkipAwdlOff,
+              awdlFixDfs2SkipNoPlan, awdlFixDfs2SkipSettle, awdlFixDfs2CmdErrors, int(awdlFixDfs2LastErr),
+-             awdlFixDfs2Faults, awdlFixDfs2GapTU, awdlFixDfs2WinTU, awdlFixDfs2NoSp ? ", no session protection" : "");
++             awdlFixDfs2Faults, awdlFixDfs2GapTU, awdlFixDfs2WinTU, awdlFixDfs2NoSp ? ", no session protection" : "",
++             awdlFixDfs2PeerTimed, awdlFixDfs2Search);
+     IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLFixDfs2", s);
+ }
+ 
+@@ -25136,11 +25152,14 @@
+                                                    IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL));
+     if (!still || awdlFixDfs2ArmEndUS <= now + 16 * 1024)
+         return;
+-    (void)that->awdlFixDfs2Open(sc, awdlFixDfs2ArmEndUS);
++    if (that->awdlFixDfs2Open(sc, awdlFixDfs2ArmEndUS) == 0) {
++        awdlFixDfs2LastStartUS = awdlFixDfs2ArmStartUS;
++        ++(awdlFixDfs2ArmPeer ? awdlFixDfs2PeerTimed : awdlFixDfs2Search);
++    }
+ }
+ 
+-// The coex tick (every 113 ms, in the gate): park link 1 after each own-channel add, then plan the next window on
+-// macOS's plan entry for the listener's channel.
++// The coex tick (every 113 ms, in the gate): park link 1 after each own-channel add, then plan the next window: on a
++// known peer's own entries for the listener's channel, else a search step (see awdlFixDfs2LastStartUS).
+ void ItlIwx::
+ awdlFixDfs2Tick(struct iwx_softc *sc)
+ {
+@@ -25248,28 +25267,61 @@
+         ++awdlFixDfs2SkipNoPlan;
+         return;
+     }
++    // Window timing (see awdlFixDfs2LastStartUS): a peer's own runs on the listener's channel when one is known, else
++    // a search.
+     const uint64_t gapUS = uint64_t(awdlFixDfs2GapTU) * 1024;
+-    const uint64_t from = awdlFixDfs2LastWinUS && awdlFixDfs2LastWinUS + gapUS > now ? awdlFixDfs2LastWinUS + gapUS : now;
+     ItlAWDL::FollowRun run{};
+-    if (!ItlAWDL::nextPlanRun(plan, uint8_t(awdlCoexChannel), from, ItlAWDL::ownClock(), &run)) {
+-        ++awdlFixDfs2SkipNoPlan;
+-        awdlFixDfs2State = "parked (macOS's plan has no entry for the listener's channel)";
+-        return;
++    bool peerTimed = false;
++    uint64_t from = awdlFixDfs2LastStartUS && awdlFixDfs2LastStartUS + gapUS > now ? awdlFixDfs2LastStartUS + gapUS : now;
++    {
++        auto consider = [&](const ItlAWDL::PeerSchedule &ps) {
++            ItlAWDL::FollowRun r{};
++            if (ItlAWDL::nextPeerRun(ps, from, &r) && (!peerTimed || r.startUS < run.startUS)) {
++                run = r;
++                peerTimed = true;
++            }
++        };
++        if (awdlCoexScheduleCurrent())
++            consider(awdlCoexPeerSchedule);
++        for (unsigned i = 0; i < awdlPeerSlotsUsable && i < ItlAWDL::kMaxPeerSlots; ++i)
++            if (const ItlAWDL::PeerSchedule *ps = awdlSlotSchedule(awdlPeers[i]))
++                consider(*ps);
+     }
++    if (!peerTimed) {
++        // macOS's plan must still name the listener's channel (AWDL is meant to be here at all)...
++        if (!ItlAWDL::nextPlanRun(plan, uint8_t(awdlCoexChannel), now, ItlAWDL::ownClock(), &run)) {
++            ++awdlFixDfs2SkipNoPlan;
++            awdlFixDfs2State = "parked (macOS's plan has no entry for the listener's channel)";
++            return;
++        }
++        // ...but the search doesn't follow its runs: snapping to their starts made a cycle (entries 0 and 9 only,
++        // host-simulated). Window starts step by a golden-ratio fraction of the 1024-TU sequence (391 = 0.382,
++        // 633 = 0.618), at least the gap, so successive windows spread over every entry and phase of a peer's
++        // grid, whatever its offset from ours: an idle phone's 2 entries are found in ~3 s (simulated, gap 256).
++        const uint64_t stepUS = uint64_t(awdlFixDfs2GapTU <= 391 ? 391 : awdlFixDfs2GapTU <= 633 ? 633 : 1415) * 1024;
++        from = awdlFixDfs2LastStartUS && awdlFixDfs2LastStartUS + stepUS > now ? awdlFixDfs2LastStartUS + stepUS : now;
++        run.startUS = from;
++        run.endUS = from + uint64_t(awdlFixDfs2WinTU) * 1024;
++    }
+     const uint64_t start = run.startUS > from ? run.startUS : from;
+     uint64_t end = run.endUS;
+     if (end > start + uint64_t(awdlFixDfs2WinTU) * 1024)
+         end = start + uint64_t(awdlFixDfs2WinTU) * 1024;
+     if (end <= start || end - start < 16 * 1024)
+         return;
+-    awdlFixDfs2State = "running";
++    awdlFixDfs2State = peerTimed ? "running (peer-timed)" : "running (searching)";
+     const uint64_t sendAt = start > kAwdlFixDfs2LeadUS ? start - kAwdlFixDfs2LeadUS : 0;
+     if (sendAt <= now) {
+-        (void)awdlFixDfs2Open(sc, end);
++        if (awdlFixDfs2Open(sc, end) == 0) {
++            awdlFixDfs2LastStartUS = start;
++            ++(peerTimed ? awdlFixDfs2PeerTimed : awdlFixDfs2Search);
++        }
+     } else if (sendAt - now <= kAwdlFixDfs2ArmWindowUS) {
+         awdlFixDfs2WinArmed = true;
+         awdlFixDfs2ArmSendUS = sendAt;
+         awdlFixDfs2ArmEndUS = end;
++        awdlFixDfs2ArmStartUS = start;
++        awdlFixDfs2ArmPeer = peerTimed;
+         if (!awdlStopping)
+             timeout_add_usec(&awdlFixDfs2Timer, int(sendAt - now));
+     }
