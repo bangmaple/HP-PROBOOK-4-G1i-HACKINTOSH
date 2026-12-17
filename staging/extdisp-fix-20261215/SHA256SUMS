@@ -1,0 +1,11 @@
+5ec631cd0d5efa0cf020d219b9db650adfd5aeb2a711eca28031fa7141926357  ./README.md
+164db55cead6310cde57afcfe4e5ccde3ff2669bb47e804546407bb39f10f468  ./build-core.sh
+11491cd536aef51a2505a3e3312a648852280e2ba95151f1d94a3f0e34be66b2  ./core/XeGfx.kext/Contents/Info.plist
+5b1869b38346293e213450cc451637faa78e41c41a6f6f97dfa150225680b85c  ./core/XeGfx.kext/Contents/MacOS/XeGfx
+8542aeabf2761935122d693561e16766ce1bcc2b0d003204f9040b7d6d929f2e  ./core/XeGfx.kext/Contents/Resources/LICENSE.i915
+01e8e2bb0eae90e3b4471703bb04d1bd13adb43373480fb10be6f101b877e0f3  ./core/XeGfx.kext/Contents/Resources/mtl_gsc_1.bin
+7794f0b6abe5fcd9c6f47035dafe2199f30a6e7d230bd5a53fbf8005a60e5911  ./core/XeGfx.kext/Contents/Resources/mtl_guc_70.bin
+3ea23f39e946122d1446565d1a07c0866bf3e3c8819b43134925371d877ca4cd  ./core/XeGfx.kext/Contents/Resources/mtl_huc_gsc.bin
+d3a65e41c45b54d7423b10cc6d3acdb9ddfb4ab2de0549bac8482c402bbbdcd8  ./core/XeGfx.kext/Contents/_CodeSignature/CodeResources
+ebbda25841af0afdff3fabcb6afff3b612474e0abafc81b90fa1fbb7ff5eb5e4  ./install-extdisp-fix.sh
+fc5674a3e44d93bbd0f95d1d4feb1df67d794f26f3f0f98e226d68ff61a4cb0f  ./patches/06-xegfx-core-x2-extdisp-dsb-off.patch

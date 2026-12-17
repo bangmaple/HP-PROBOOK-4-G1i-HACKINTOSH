@@ -1,0 +1,86 @@
+diff -ruN a/itlwm/hal_iwx/ItlIwx.cpp b/itlwm/hal_iwx/ItlIwx.cpp
+--- a/itlwm/hal_iwx/ItlIwx.cpp	2026-12-15 03:57:48
++++ b/itlwm/hal_iwx/ItlIwx.cpp	2026-12-15 04:11:20
+@@ -5988,6 +5988,11 @@
+      * BAND_IN_RX_DATA), since 6 GHz channel numbers repeat 2.4/5 GHz ones.
+      */
+     const bool use6ghz = iwx_6ghz_usable(sc);
++    /* -itlwm6g diagnostic: what the firmware's profile (NVM or LAR/MCC reply) says about 6 GHz. */
++    unsigned six_entries = 0, six_valid = 0, six_active = 0, six_psc_valid = 0, six_indoor = 0;
++    char six_psc[160];
++    int six_psc_used = 0;
++    six_psc[0] = 0;
+ 
+     if (sc->sc_uhb_supported) {
+         nchan = nitems(iwx_nvm_channels_uhb);
+@@ -6008,6 +6013,19 @@
+         is_5ghz = ch_idx >= IWX_NUM_2GHZ_CHANNELS && !is_6ghz;
+         if (is_5ghz && !data->sku_cap_band_52GHz_enable)
+             ch_flags &= ~IWX_NVM_CHANNEL_VALID;
++        if (is_6ghz && sc->sc_6ghz_enabled) {
++            const unsigned n6 = sc->sc_uhb_supported ? iwx_nvm_channels_uhb[ch_idx] : 0;
++            ++six_entries;
++            if (ch_flags & IWX_NVM_CHANNEL_VALID) {
++                ++six_valid;
++                six_active += (ch_flags & IWX_NVM_CHANNEL_ACTIVE) ? 1 : 0;
++                six_indoor += (ch_flags & IWX_NVM_CHANNEL_INDOOR_ONLY) ? 1 : 0;
++                six_psc_valid += IEEE80211_6GHZ_IS_PSC(n6) ? 1 : 0;
++            }
++            if (IEEE80211_6GHZ_IS_PSC(n6) && six_psc_used >= 0 && size_t(six_psc_used) < sizeof(six_psc))
++                six_psc_used += snprintf(six_psc + six_psc_used, sizeof(six_psc) - six_psc_used,
++                    "%s%u=%x", six_psc_used ? " " : "", n6, ch_flags & 0xffff);
++        }
+         if (is_6ghz && !use6ghz)
+             ch_flags &= ~IWX_NVM_CHANNEL_VALID;
+         
+@@ -6103,6 +6121,19 @@
+               IEEE80211_IS_CHAN_6GHZ(channel) ? "6" :
+               (!IEEE80211_IS_CHAN_2GHZ(channel)) ? "5.2" : "2.4"));
+     }
++    if (sc->sc_6ghz_enabled) {
++        char six[320];
++        snprintf(six, sizeof(six),
++            "source=%s profile=%d uhb=%d api58=%d api59=%d usable=%d entries=%u valid=%u active=%u indoor=%u "
++            "psc_valid=%u psc[%s]",
++            channel_profile_v4 && !channel_profile_v3 ? "v4" : channel_profile_v3 ? "v3" : "?",
++            nchan_profile, sc->sc_uhb_supported,
++            isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_SCAN_EXT_CHAN_VER) ? 1 : 0,
++            isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_BAND_IN_RX_DATA) ? 1 : 0,
++            use6ghz ? 1 : 0, six_entries, six_valid, six_active, six_indoor, six_psc_valid, six_psc);
++        sc->sc_pcitag->setProperty("Itlwm6GHzChannelMap", six);
++        XYLog("itlwm6g: %s\n", six);
++    }
+     // Which of the listener's candidate channels allow IR-concurrent use (diagnostic, set on every map).
+     char irc[32];
+     snprintf(irc, sizeof(irc), "6=%d 44=%d 149=%d", isset(awdlCoexIrConcurrent, 6) ? 1 : 0,
+@@ -18539,10 +18570,14 @@
+         /*
+          * 6 GHz: listen only. Probing there has its own rules (short SSID,
+          * 20 TU wait for unsolicited probe responses, no HT/VHT elements)
+-         * that this request does not carry yet.
++         * that this request does not carry yet. In a request that also
++         * holds 2.4/5 GHz channels Linux marks 6 GHz ones FORCE_PASSIVE
++         * (iwl_mvm_umac_scan_cfg_channels_v7); the low bits are BSSID and
++         * short-SSID bitmaps there, not SSID selectors.
+          */
+         if (is6)
+-            chan->flags &= ~htole32(0xfffffu);
++            chan->flags = (chan->flags & ~htole32(0x07ffffffu)) |
++                htole32(IWX_UHB_CHAN_CFG_FLAG_FORCE_PASSIVE);
+         chan++;
+         nchan++;
+     }
+diff -ruN a/itlwm/hal_iwx/if_iwxreg.h b/itlwm/hal_iwx/if_iwxreg.h
+--- a/itlwm/hal_iwx/if_iwxreg.h	2026-12-15 03:57:08
++++ b/itlwm/hal_iwx/if_iwxreg.h	2026-12-15 04:11:20
+@@ -7338,6 +7338,10 @@
+  * @iter_interval:    interval between two scan iterations on one channel.
+  */
+ #define IWX_CHAN_CFG_FLAGS_BAND_POS 30
++/* 6 GHz (UHB) channel config flags, scan v14+ (Linux enum iwl_uhb_chan_cfg_flags). */
++#define IWX_UHB_CHAN_CFG_FLAG_UNSOLICITED_PROBE_RES (1U << 24)
++#define IWX_UHB_CHAN_CFG_FLAG_PSC_CHAN_NO_LISTEN    (1U << 25)
++#define IWX_UHB_CHAN_CFG_FLAG_FORCE_PASSIVE         (1U << 26)
+ struct iwx_scan_channel_cfg_umac {
+     uint32_t flags;
+     union {

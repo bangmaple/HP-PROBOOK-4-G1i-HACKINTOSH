@@ -1,0 +1,417 @@
+diff -ruN a/include/He6Ghz.hpp b/include/He6Ghz.hpp
+--- a/include/He6Ghz.hpp	1970-01-01 08:00:00
++++ b/include/He6Ghz.hpp	2026-12-15 04:11:21
+@@ -0,0 +1,84 @@
++// -itlwm6g: pure 6 GHz helpers shared by net80211 and the host test (tests/he_6ghz.cpp).
++//
++// 1. The BSS width from the 6 GHz Operation Information of an HE Operation element
++//    (IEEE 802.11ax-2021 9.4.2.249; Linux ieee80211_chandef_he_6ghz_oper()).
++// 2. The HE 6 GHz Band Capabilities value we send (9.4.2.263, element extension 59;
++//    Linux ieee80211_put_he_6ghz_cap()).
++#ifndef HE6GHZ_HPP
++#define HE6GHZ_HPP
++
++#include <stddef.h>
++#include <stdint.h>
++
++namespace ItlHe6 {
++
++constexpr uint32_t kOpVhtInfo = 0x00004000;     // IEEE80211_HE_OPERATION_VHT_OPER_INFO
++constexpr uint32_t kOpCoHosted = 0x00008000;    // IEEE80211_HE_OPERATION_CO_HOSTED_BSS
++constexpr uint32_t kOp6GhzInfo = 0x00020000;    // IEEE80211_HE_OPERATION_6GHZ_OP_INFO
++
++// 6 GHz channel number to centre frequency (channel 2 is the odd one at 5935 MHz).
++constexpr unsigned mhz(unsigned channel) { return channel == 2 ? 5935 : 5950 + 5 * channel; }
++constexpr bool validNumber(unsigned channel) { return channel >= 1 && channel <= 233 && (channel - 1) % 4 == 0; }
++
++struct Chandef {
++    bool ok;            // false: no usable 6 GHz Operation Information (HE is then not used)
++    unsigned width;     // 20, 40, 80 or 160
++    unsigned centre;    // MHz
++};
++
++// opt/optLen: the optional part of the HE Operation element after the basic HE-MCS set.
++// usable(centre, width): every 20 MHz channel of that span is one we may use.
++template <class Usable>
++inline Chandef chandef(unsigned primary, unsigned primaryMHz, uint32_t params, const uint8_t *opt, size_t optLen,
++                       bool cap160, Usable usable) {
++    Chandef out{false, 20, primaryMHz};
++    if (!(params & kOp6GhzInfo) || !opt)
++        return out;
++    size_t off = ((params & kOpVhtInfo) ? 3 : 0) + ((params & kOpCoHosted) ? 1 : 0);
++    if (off + 5 > optLen)
++        return out;
++    const uint8_t *op = opt + off;   // primary, control, ccfs0, ccfs1, minimum rate
++    if (op[0] != primary)
++        return out;
++    out.ok = true;
++    const unsigned ccfs0 = op[2], ccfs1 = op[3];
++    switch (op[1] & 3) {
++    case 1: out.width = 40; out.centre = mhz(ccfs0); break;
++    case 2: out.width = 80; out.centre = mhz(ccfs0); break;
++    case 3:
++        // CCFS1 is the 160 MHz centre, CCFS0 the 80 MHz half that holds the primary.
++        out.width = 80; out.centre = mhz(ccfs0);
++        if (cap160 && ccfs1 && (ccfs1 > ccfs0 ? ccfs1 - ccfs0 : ccfs0 - ccfs1) == 8) {
++            out.width = 160; out.centre = mhz(ccfs1);
++        }
++        break;
++    default: break;
++    }
++    // The primary has to sit inside the span.
++    if (out.width > 20 && (primaryMHz + 10 > out.centre + out.width / 2 || primaryMHz + out.width / 2 < out.centre + 10)) {
++        out.width = 20; out.centre = primaryMHz;
++    }
++    if (out.width == 160 && !usable(out.centre, 160u)) {
++        out.width = 80;
++        out.centre = primaryMHz < out.centre ? out.centre - 40 : out.centre + 40;
++    }
++    if (out.width >= 40 && !usable(out.centre, out.width)) {
++        out.width = 20; out.centre = primaryMHz;
++    }
++    return out;
++}
++
++// ampduParams: HT A-MPDU parameters byte; vhtcaps/htcaps: our VHT/HT capability fields.
++inline uint16_t bandCapa(uint8_t ampduParams, uint32_t vhtcaps, uint16_t htcaps) {
++    uint16_t capa = uint16_t((ampduParams & 0x1c) >> 2);         // minimum MPDU start spacing, bits 0-2
++    capa |= uint16_t(((vhtcaps >> 23) & 7) << 3);                // maximum A-MPDU length exponent, bits 3-5
++    capa |= uint16_t((vhtcaps & 3) << 6);                         // maximum MPDU length, bits 6-7
++    capa |= uint16_t(((htcaps & 0x000c) >> 2) << 9);              // SM power save, bits 9-10
++    if (vhtcaps & 0x10000000) capa |= 0x1000;                     // RX antenna pattern consistency
++    if (vhtcaps & 0x20000000) capa |= 0x2000;                     // TX antenna pattern consistency
++    return capa;
++}
++
++}  // namespace ItlHe6
++
++#endif
+diff -ruN a/itl80211/openbsd/net80211/ieee80211_input.c b/itl80211/openbsd/net80211/ieee80211_input.c
+--- a/itl80211/openbsd/net80211/ieee80211_input.c	2026-12-15 04:11:20
++++ b/itl80211/openbsd/net80211/ieee80211_input.c	2026-12-15 04:11:21
+@@ -2884,6 +2884,7 @@
+     associd = LE_READ_2(frm); frm += 2;
+     
+     rates = xrates = edcaie = wmmie = htcaps = htop = vhtcap = vhtopmode = hecap = heopmode = NULL;
++    ni->ni_he_6ghz_capa = 0;
+     while (frm + 2 <= efrm) {
+         if (frm + 2 + frm[1] > efrm) {
+             ic->ic_stats.is_rx_elem_toosmall++;
+@@ -2943,6 +2944,9 @@
+                     case IEEE80211_ELEMID_EXT_HE_SPR:
+                         break;
+                     case IEEE80211_ELEMID_EXT_HE_6GHZ_CAPA:
++                        /* HE 6 GHz Band Capabilities: A-MPDU limits for 6 GHz (no HT element there). */
++                        if (frm[1] >= 3)
++                            ni->ni_he_6ghz_capa = LE_READ_2(frm + 3);
+                         break;
+                 }
+                 break;
+diff -ruN a/itl80211/openbsd/net80211/ieee80211_node.h b/itl80211/openbsd/net80211/ieee80211_node.h
+--- a/itl80211/openbsd/net80211/ieee80211_node.h	2026-12-15 04:11:20
++++ b/itl80211/openbsd/net80211/ieee80211_node.h	2026-12-15 04:11:21
+@@ -475,6 +475,7 @@
+     uint16_t        ni_he_oper_nss_set;
+     uint8_t         ni_he_optional[9];
+     uint8_t         ni_he_mu_edca[13]; /* QoS info + four AC records */
++    uint16_t        ni_he_6ghz_capa;   /* AP's HE 6 GHz Band Capabilities (ext 59), 0 = absent */
+     uint32_t        ni_he_txrate_kbps; /* Last firmware HE SU rate, 0 if unknown */
+     uint8_t         ni_he_tx_nss;
+     uint8_t         ni_he_requested; /* HE capabilities sent in association request */
+@@ -736,6 +737,7 @@
+ void ieee80211_clear_vhtcaps(struct ieee80211_node *);
+ int ieee80211_setup_hecaps(struct ieee80211_node *, const uint8_t *,
+                            uint8_t);
++int ieee80211_he_6ghz_chandef(struct ieee80211com *, struct ieee80211_node *);
+ int ieee80211_setup_heop(struct ieee80211_node *, const uint8_t *,
+     uint8_t);
+ int ieee80211_setup_rates(struct ieee80211com *,
+diff -ruN a/itl80211/openbsd/net80211/ieee80211_output.c b/itl80211/openbsd/net80211/ieee80211_output.c
+--- a/itl80211/openbsd/net80211/ieee80211_output.c	2026-12-15 04:11:20
++++ b/itl80211/openbsd/net80211/ieee80211_output.c	2026-12-15 04:11:21
+@@ -43,6 +43,7 @@
+  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+  */
+ 
++#include <He6Ghz.hpp>
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/mbuf.h>
+@@ -1368,6 +1369,23 @@
+     return frm;
+ }
+ 
++/*
++ * HE 6 GHz Band Capabilities element (IEEE 802.11ax-2021 9.4.2.263, element
++ * extension 59), mandatory in an association request on 6 GHz, where it
++ * stands in for the A-MPDU and MPDU limits of the HT/VHT elements. Built
++ * from our own HT/VHT values as Linux ieee80211_put_he_6ghz_cap() does.
++ */
++u_int8_t *
++ieee80211_add_he_6ghz_capa(u_int8_t *frm, struct ieee80211com *ic)
++{
++    const uint16_t capa = ItlHe6::bandCapa(ic->ic_ampdu_params, ic->ic_vhtcaps, ic->ic_htcaps);
++    *frm++ = IEEE80211_ELEMID_EXTENSION;
++    *frm++ = 3;
++    *frm++ = IEEE80211_ELEMID_EXT_HE_6GHZ_CAPA;
++    LE_WRITE_2(frm, capa);
++    return frm + 2;
++}
++
+ #ifndef IEEE80211_STA_ONLY
+ /*
+  * Add an HT Operation element to a frame (see 7.3.2.58).
+@@ -1742,8 +1760,10 @@
+ 	u_int8_t *frm;
+ 	u_int16_t capinfo;
+ 	/* VHT is only defined for 5 GHz; do not advertise it on 2.4 GHz. */
++	/* Neither HT nor VHT elements go out on 6 GHz (Linux mlme.c does the same). */
++	const int six = IEEE80211_IS_CHAN_6GHZ(ni->ni_chan);
+ 	int vht_on = (ic->ic_flags & IEEE80211_F_VHTON) &&
+-	    !IEEE80211_IS_CHAN_2GHZ(ni->ni_chan);
++	    !IEEE80211_IS_CHAN_2GHZ(ni->ni_chan) && !six;
+ 
+ 	m = ieee80211_getmgmt(MBUF_DONTWAIT, MT_DATA,
+ 	    2 + 2 +
+@@ -1767,6 +1787,7 @@
+ 	    ((ic->ic_flags & IEEE80211_F_HTON) ? sizeof(struct ieee80211_ie_htcap) + sizeof(struct ieee80211_wme_info) : 0) +
+         (vht_on ? sizeof(struct ieee80211_ie_vhtcap) + 2 : 0) +
+         ((ic->ic_flags & IEEE80211_F_HEON) ? (sizeof(struct ieee80211_he_cap_elem) + 2 + 1 + sizeof(struct ieee80211_he_mcs_nss_supp) + IEEE80211_HE_PPE_THRES_MAX_LEN) : 0)
++        + (six ? 2 + 1 + 2 : 0)     /* HE 6 GHz Band Capabilities */
+         + 9
+ 	);
+ 	if (m == NULL)
+@@ -1823,7 +1844,8 @@
+ 		frm = ieee80211_add_wpa(frm, ic, ni);
+ 	}
+ 	if (ic->ic_flags & IEEE80211_F_HTON) {
+-		frm = ieee80211_add_htcaps(frm, ic);
++		if (!six)
++			frm = ieee80211_add_htcaps(frm, ic);
+ 		frm = ieee80211_add_wme_info(frm, ic);
+ 	}
+     
+@@ -1833,6 +1855,8 @@
+     ni->ni_he_requested = ieee80211_he_supported(ic, ni);
+     if (ni->ni_he_requested)
+         frm = ieee80211_add_hecaps(frm, ic);
++    if (six && ni->ni_he_requested)
++        frm = ieee80211_add_he_6ghz_capa(frm, ic);
+     /*
+      * Append the Apple Device IE (OUI 00:17:f2, type 0x0a, TLV 0x00 len 1 val 0x04),
+      * matching WCLWnmAgent::addAppleDeviceIE. iOS Personal Hotspot in hidden Instant
+diff -ruN a/itl80211/openbsd/net80211/ieee80211_proto.c b/itl80211/openbsd/net80211/ieee80211_proto.c
+--- a/itl80211/openbsd/net80211/ieee80211_proto.c	2026-12-15 04:11:20
++++ b/itl80211/openbsd/net80211/ieee80211_proto.c	2026-12-15 04:11:21
+@@ -47,6 +47,7 @@
+  * IEEE 802.11 protocol support.
+  */
+ 
++#include <He6Ghz.hpp>
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/mbuf.h>
+@@ -943,9 +944,17 @@
+         (ni->ni_flags & (IEEE80211_NODE_HECAP | IEEE80211_NODE_HEOP)) !=
+             (IEEE80211_NODE_HECAP | IEEE80211_NODE_HEOP))
+         return 0;
+-    if (ni->ni_he_oper_params & (IEEE80211_HE_OPERATION_TWT_REQUIRED |
+-        IEEE80211_HE_OPERATION_6GHZ_OP_INFO))
++    if (ni->ni_he_oper_params & IEEE80211_HE_OPERATION_TWT_REQUIRED)
+         return 0;
++    /*
++     * 6 GHz Operation Information is understood only on a 6 GHz channel
++     * (ieee80211_he_6ghz_chandef()); elsewhere it stays a reason to skip HE.
++     * With ic_he_6ghz_only (-itlwm6g on MLD firmware) HE is for 6 GHz only.
++     */
++    if (!IEEE80211_IS_CHAN_6GHZ(ni->ni_chan) &&
++        ((ni->ni_he_oper_params & IEEE80211_HE_OPERATION_6GHZ_OP_INFO) ||
++         ic->ic_he_6ghz_only))
++        return 0;
+     uint16_t tx = ieee80211_he_mcs_intersection(
+         le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80),
+         le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_80));
+@@ -969,14 +978,68 @@
+     return 1;
+ }
+ 
++/* Whether every 20 MHz channel of [centre - width/2, centre + width/2] is a 6 GHz channel we set up. */
++static int
++ieee80211_he_6ghz_span_usable(struct ieee80211com *ic, u_int centre, u_int width)
++{
++    u_int freq;
++
++    if (centre < 5945 || width < 20)
++        return 0;
++    for (freq = centre - width / 2 + 10; freq < centre + width / 2; freq += 20) {
++        u_int idx = ieee80211_ieee2chanidx(ic,
++            ieee80211_mhz2ieee(freq, IEEE80211_CHAN_6GHZ), IEEE80211_CHAN_6GHZ);
++        if (idx == 0 || ic->ic_channels[idx].ic_freq != freq)
++            return 0;
++    }
++    return 1;
++}
++
++/*
++ * The BSS width on 6 GHz comes from the 6 GHz Operation Information of the
++ * HE Operation element (IEEE 802.11ax-2021 9.4.2.249, Linux
++ * ieee80211_chandef_he_6ghz_oper()): primary channel, width, CCFS0/1.
++ * Sets ni_chw and ic_center_freq1. Returns 0 when the element has no such
++ * information or names another primary channel, in which case HE is not
++ * used (the AP is then joined as a legacy 11a BSS at 20 MHz, which a 6 GHz
++ * AP normally refuses).
++ */
++int
++ieee80211_he_6ghz_chandef(struct ieee80211com *ic, struct ieee80211_node *ni)
++{
++    struct ieee80211_channel *c = ni->ni_chan;
++
++    if (!(ni->ni_flags & IEEE80211_NODE_HEOP) || !IEEE80211_IS_CHAN_6GHZ(c))
++        return 0;
++    const ItlHe6::Chandef def = ItlHe6::chandef(ieee80211_chan2number(ic, c), c->ic_freq,
++        ni->ni_he_oper_params, ni->ni_he_optional, sizeof(ni->ni_he_optional),
++        (ic->ic_he_cap_elem.phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G) != 0,
++        [ic](unsigned centre, unsigned width) {
++            return ieee80211_he_6ghz_span_usable(ic, centre, width) != 0;
++        });
++    if (!def.ok)
++        return 0;
++    ni->ni_chw = def.width == 160 ? IEEE80211_CHAN_WIDTH_160 :
++        def.width == 80 ? IEEE80211_CHAN_WIDTH_80 :
++        def.width == 40 ? IEEE80211_CHAN_WIDTH_40 : IEEE80211_CHAN_WIDTH_20;
++    c->ic_center_freq1 = def.centre;
++    c->ic_center_freq2 = 0;
++    XYLog("HE 6 GHz: channel %u width %u centre %u\n", ieee80211_chan2number(ic, c), def.width, def.centre);
++    return 1;
++}
++
+ void
+ ieee80211_he_negotiate(struct ieee80211com *ic, struct ieee80211_node *ni)
+ {
+     ni->ni_flags &= ~IEEE80211_NODE_HE;
+     ni->ni_he_txrate_kbps = 0;
+     ni->ni_he_tx_nss = 0;
++    /* 6 GHz has no HT: HE stands alone there (IEEE 802.11ax-2021 26.17.2). */
++    const bool six = IEEE80211_IS_CHAN_6GHZ(ni->ni_chan);
+     if (!ni->ni_he_requested || !ieee80211_he_supported(ic, ni) ||
+-        !(ni->ni_flags & IEEE80211_NODE_HT) || !(ni->ni_flags & IEEE80211_NODE_QOS))
++        (!six && !(ni->ni_flags & IEEE80211_NODE_HT)) || !(ni->ni_flags & IEEE80211_NODE_QOS))
++        return;
++    if (six && !ieee80211_he_6ghz_chandef(ic, ni))
+         return;
+     uint16_t tx = ieee80211_he_mcs_intersection(le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80),
+         le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_80));
+diff -ruN a/itl80211/openbsd/net80211/ieee80211_proto.h b/itl80211/openbsd/net80211/ieee80211_proto.h
+--- a/itl80211/openbsd/net80211/ieee80211_proto.h	2026-12-15 04:11:20
++++ b/itl80211/openbsd/net80211/ieee80211_proto.h	2026-12-15 04:11:21
+@@ -157,6 +157,7 @@
+ extern	u_int8_t *ieee80211_add_tie(u_int8_t *, u_int8_t, u_int32_t);
+ extern  u_int8_t *ieee80211_add_vhtcaps(u_int8_t *, struct ieee80211com *);
+ extern  u_int8_t *ieee80211_add_hecaps(u_int8_t *, struct ieee80211com *);
++extern  u_int8_t *ieee80211_add_he_6ghz_capa(u_int8_t *, struct ieee80211com *);
+ extern	int ieee80211_parse_rsn(struct ieee80211com *, const u_int8_t *,
+ 		struct ieee80211_rsnparams *);
+ extern	int ieee80211_parse_wpa(struct ieee80211com *, const u_int8_t *,
+diff -ruN a/itl80211/openbsd/net80211/ieee80211_var.h b/itl80211/openbsd/net80211/ieee80211_var.h
+--- a/itl80211/openbsd/net80211/ieee80211_var.h	2026-12-15 04:11:20
++++ b/itl80211/openbsd/net80211/ieee80211_var.h	2026-12-15 04:11:21
+@@ -575,6 +575,11 @@
+ 	int			ic_sae_pt_valid;
+ 	int			ic_sae_pwe_valid;
+ 	int			ic_wpa3;
++	/*
++	 * -itlwm6g on MLD firmware: HE is negotiated only with 6 GHz APs.
++	 * 0 everywhere else, so 2.4/5 GHz behave as without the flag.
++	 */
++	int			ic_he_6ghz_only;
+ 	CTimeout*		ic_rsn_timeout;
+ 	int			ic_tkip_micfail;
+ 	u_int64_t		ic_tkip_micfail_last_tsc;
+diff -ruN a/tests/he_6ghz.cpp b/tests/he_6ghz.cpp
+--- a/tests/he_6ghz.cpp	1970-01-01 08:00:00
++++ b/tests/he_6ghz.cpp	2026-12-15 04:11:21
+@@ -0,0 +1,72 @@
++// -itlwm6g: 6 GHz Operation Information -> BSS width, and the HE 6 GHz Band Capabilities we send (He6Ghz.hpp).
++#include <He6Ghz.hpp>
++#include <cassert>
++#include <cstdio>
++using namespace ItlHe6;
++
++static bool all(unsigned, unsigned) { return true; }
++static bool none(unsigned, unsigned) { return false; }
++// Only 80 MHz and narrower spans are usable (e.g. a card without 160 MHz channels set up).
++static bool upTo80(unsigned, unsigned width) { return width <= 80; }
++
++int main() {
++    assert(mhz(1) == 5955 && mhz(37) == 6135 && mhz(2) == 5935 && mhz(233) == 7115);
++    assert(validNumber(1) && validNumber(233) && !validNumber(2) && !validNumber(3) && !validNumber(237));
++
++    // 80 MHz on 37 (block 33-45, CCFS0 39): no VHT info, no co-hosted BSS.
++    const uint8_t op80[9] = {37, 2, 39, 0, 6};
++    Chandef d = chandef(37, mhz(37), kOp6GhzInfo, op80, sizeof(op80), true, all);
++    assert(d.ok && d.width == 80 && d.centre == mhz(39));
++    // Same with VHT info (3 bytes) and co-hosted BSS indicator (1 byte) in front.
++    const uint8_t op80b[9] = {0, 0, 0, 0, 37, 2, 39, 0, 6};
++    d = chandef(37, mhz(37), kOp6GhzInfo | kOpVhtInfo | kOpCoHosted, op80b, sizeof(op80b), true, all);
++    assert(d.ok && d.width == 80 && d.centre == mhz(39));
++    // Truncated: the info would run past the stored bytes.
++    d = chandef(37, mhz(37), kOp6GhzInfo | kOpVhtInfo | kOpCoHosted, op80b, 8, true, all);
++    assert(!d.ok);
++    // No 6 GHz information at all.
++    d = chandef(37, mhz(37), 0, op80, sizeof(op80), true, all);
++    assert(!d.ok);
++    // Another primary than the channel we heard it on.
++    d = chandef(33, mhz(33), kOp6GhzInfo, op80, sizeof(op80), true, all);
++    assert(!d.ok);
++
++    // 160 MHz on 37: CCFS0 39 (the 80 MHz half), CCFS1 47 (160 MHz centre, 33-61).
++    const uint8_t op160[9] = {37, 3, 39, 47, 6};
++    d = chandef(37, mhz(37), kOp6GhzInfo, op160, sizeof(op160), true, all);
++    assert(d.ok && d.width == 160 && d.centre == mhz(47));
++    // Without 160 MHz capability: the 80 MHz half.
++    d = chandef(37, mhz(37), kOp6GhzInfo, op160, sizeof(op160), false, all);
++    assert(d.ok && d.width == 80 && d.centre == mhz(39));
++    // 160 MHz span not usable: 80 MHz half that holds the primary (centre 47 - 40 MHz = 39).
++    d = chandef(37, mhz(37), kOp6GhzInfo, op160, sizeof(op160), true, upTo80);
++    assert(d.ok && d.width == 80 && d.centre == mhz(39));
++    // Primary in the upper half: 53 in 49-61, 80 MHz centre 55, 160 MHz centre 47.
++    const uint8_t op160u[9] = {53, 3, 55, 47, 6};
++    d = chandef(53, mhz(53), kOp6GhzInfo, op160u, sizeof(op160u), true, upTo80);
++    assert(d.ok && d.width == 80 && d.centre == mhz(55));
++    // Nothing wider than 20 usable.
++    d = chandef(37, mhz(37), kOp6GhzInfo, op160, sizeof(op160), true, none);
++    assert(d.ok && d.width == 20 && d.centre == mhz(37));
++    // 40 MHz on 37 (pair 37-41, CCFS0 39).
++    const uint8_t op40[9] = {37, 1, 39, 0, 6};
++    d = chandef(37, mhz(37), kOp6GhzInfo, op40, sizeof(op40), true, all);
++    assert(d.ok && d.width == 40 && d.centre == mhz(39));
++    // A centre that doesn't hold the primary (bogus CCFS0): 20 MHz.
++    const uint8_t opBad[9] = {37, 2, 55, 0, 6};
++    d = chandef(37, mhz(37), kOp6GhzInfo, opBad, sizeof(opBad), true, all);
++    assert(d.ok && d.width == 20 && d.centre == mhz(37));
++    // 20 MHz.
++    const uint8_t op20[9] = {5, 0, 5, 0, 6};
++    d = chandef(5, mhz(5), kOp6GhzInfo, op20, sizeof(op20), true, all);
++    assert(d.ok && d.width == 20 && d.centre == mhz(5));
++
++    // Band capabilities: A-MPDU spacing 4 us (5 << 2), VHT exponent 7, max MPDU 11454 (2),
++    // SM power save disabled (3 << 2), no antenna pattern bits.
++    const uint16_t capa = bandCapa(5 << 2, (7u << 23) | 2u, 3 << 2);
++    assert((capa & 7) == 5 && ((capa >> 3) & 7) == 7 && ((capa >> 6) & 3) == 2 && ((capa >> 9) & 3) == 3);
++    assert(!(capa & 0x3000) && !(capa & 0x0100) && !(capa & 0xc800));
++    assert(bandCapa(0, 0x30000000u, 0) == 0x3000);
++    std::puts("HE 6 GHz operation chandef and band capabilities: passed");
++    return 0;
++}
+diff -ruN a/tools/test_awdl.py b/tools/test_awdl.py
+--- a/tools/test_awdl.py	2026-12-15 04:11:20
++++ b/tools/test_awdl.py	2026-12-15 04:11:21
+@@ -7,7 +7,7 @@
+ 
+ root = Path(__file__).resolve().parents[1]
+ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-tests-") as directory:
+-    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_observation", "awdl_regulatory", "awdl_tx_burst", "awdl_peer_schedule", "awdl_peer_slots", "awdl_amsdu", "awdl_channel_mix", "awdl_airtime", "awdl_rx_dup", "awdl_sched_restart", "awdl_slot_diag", "awdl_frame_dump", "awdl_ba_tx_rules", "awdl_listener_width", "awdl_chain_rssi", "awdl_session_follow", "awdl_exec_plan", "awdl_peer_cache", "awdl_cache_stations", "awdl_election", "awdl_follow_windows", "awdl_follow_extras", "awdl_fixdfs2_roc", "awdl_build_guard", "btleadv_hci", "btleadv_verify", "btleadv_advlog", "btleadv_kcsymbol", "btleadv_irk", "eapol_key_length", "ptk_derive", "wcl_transition", "wcl_sae", "wcl_scan_ssid", "wcl_hidden_ssid", "wcl_scan_diag", "wcl_6ghz", "counted_copy", "scan_cursor", "infra_report", "native_scan"):
++    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_observation", "awdl_regulatory", "awdl_tx_burst", "awdl_peer_schedule", "awdl_peer_slots", "awdl_amsdu", "awdl_channel_mix", "awdl_airtime", "awdl_rx_dup", "awdl_sched_restart", "awdl_slot_diag", "awdl_frame_dump", "awdl_ba_tx_rules", "awdl_listener_width", "awdl_chain_rssi", "awdl_session_follow", "awdl_exec_plan", "awdl_peer_cache", "awdl_cache_stations", "awdl_election", "awdl_follow_windows", "awdl_follow_extras", "awdl_fixdfs2_roc", "awdl_build_guard", "btleadv_hci", "btleadv_verify", "btleadv_advlog", "btleadv_kcsymbol", "btleadv_irk", "eapol_key_length", "ptk_derive", "wcl_transition", "wcl_sae", "wcl_scan_ssid", "wcl_hidden_ssid", "wcl_scan_diag", "wcl_6ghz", "he_6ghz", "counted_copy", "scan_cursor", "infra_report", "native_scan"):
+         output = Path(directory) / name
+         subprocess.run([
+             "xcrun", "clang++", "-std=c++14",

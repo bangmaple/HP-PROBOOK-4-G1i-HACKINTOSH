@@ -1,0 +1,6 @@
+bcf00ce99a0d952ae6b0ab80ed6841fa0dd2a22956c23b287af570decfbbcb92  ./ArlDmic.kext/Contents/Info.plist
+8ea06f34b62769bd3d876460b40e18aceb6b22039ea7cecc76d9b3c102954da6  ./ArlDmic.kext/Contents/MacOS/ArlDmic
+7cd15e094d1bdc3ce7fc6a248cb4dc44e4811dce853fffbf869b5d855616e7fa  ./README.md
+f776820f000d2e74c95baefa43098e439013ac250a92d1ed7c1af28db81ee047  ./arldmic-1.0.1-vs-1.0.0.patch
+2e90823f5a2fa47bc10c16d0fa00101da20834da096863511e1bba7dd3e99b5c  ./install.sh
+6b27f45d5b45a9dc4d0d9ccd007fc0c55b162e66fbbe4d4d2a17bd8efc5839ec  ./rollback.sh

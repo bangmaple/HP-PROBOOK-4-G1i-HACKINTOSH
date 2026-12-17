@@ -1,0 +1,103 @@
+--- /private/tmp/claude-501/s/218821274952/scratchpad/ItlIwx.v1.cpp	2026-12-16 20:39:02
++++ wifi-perf-20261216/itlwm/hal_iwx/ItlIwx.cpp	2026-12-16 20:39:02
+@@ -794,9 +794,15 @@
+ //        multi-queue RX devices (iwl_init_vht_hw_capab / iwl_init_ht_hw_capab). The hardware de-aggregates A-MSDUs
+ //        into one RX buffer per subframe (handled below at IWX_RX_MPDU_MFLG2_AMSDU), so 4 KB buffers suffice.
+ //        The AP may then pack more MSDUs per MPDU: more data per A-MPDU under the 64-MPDU VHT Block Ack window (opt-in)
++//   0x100 wifi-perf v2 "ethwin": the AWDL listener windows (fixdfs2, incl. ROC) open only while a wired Ethernet link
++//        is active (any IOEthernetController other than Wi-Fi with IOLinkStatus valid|active, checked every 2 s);
++//        parked otherwise, as -itlfixdfs2nowin. AirDrop works here only with Ethernet plugged, and it needs the real
++//        windows (the phone's AirDrop service resolves over awdl0 only); without Ethernet the windows cost the router
++//        link ~17 % airtime for nothing (opt-in)
+ enum : uint32_t {
+     kItlAuditSleepGuard = 0x01, kItlAuditPollFix = 0x02, kItlAuditRxTrim = 0x04, kItlAuditPsm = 0x08,
+     kItlAuditPsmAwdl = 0x10, kItlAuditAspm = 0x20, kItlAuditSleepPg = 0x40, kItlAuditAmsduRx = 0x80,
++    kItlAuditEthWin = 0x100,
+     kItlAuditDefault = kItlAuditSleepGuard | kItlAuditPollFix | kItlAuditRxTrim,
+ };
+ static uint32_t itlAudit = kItlAuditDefault;
+@@ -812,6 +818,35 @@
+ // wifi-perf: A-MSDU subframes from the router (hardware-split) and the highest subframe index seen (>= 2 means an
+ // A-MSDU larger than 3895 bytes was used, only possible with 0x80)
+ static uint32_t itlAuditAmsduSubs, itlAuditAmsduMaxIdx;
++// wifi-perf v2 0x100: wired link state as last checked, checks, changes, and fixdfs2 ticks parked for no wired link
++static bool itlWiredUp;
++static uint64_t itlWiredCheckUS;
++static uint32_t itlWiredChecks, itlWiredChanges, itlEthWinParks;
++// true when any non-Wi-Fi Ethernet controller reports IOLinkStatus valid|active (kIONetworkLinkValid|Active = 3).
++// Runs on the systq task thread (the same thread publishes registry properties), never from an interrupt.
++static bool itlWiredLinkActive()
++{
++    OSDictionary *match = IOService::serviceMatching("IOEthernetController");
++    if (!match)
++        return itlWiredUp;
++    OSIterator *it = IOService::getMatchingServices(match);
++    match->release();
++    if (!it)
++        return itlWiredUp;
++    bool up = false;
++    while (OSObject *o = it->getNextObject()) {
++        IOService *s = OSDynamicCast(IOService, o);
++        if (!s || s->metaCast("IO80211Controller") || s->metaCast("AirportItlwm"))
++            continue;
++        OSNumber *n = OSDynamicCast(OSNumber, s->getProperty("IOLinkStatus"));
++        if (n && (n->unsigned32BitValue() & 3) == 3) {
++            up = true;
++            break;
++        }
++    }
++    it->release();
++    return up;
++}
+ static int itlAuditPsmLast = -1;   // what the last MAC power command said (-1 = not sent this association)
+ static bool itlAuditParsed;
+ // Parsed on first use (iwx_apm_config can run from iwx_preinit before iwx_attach's flag block).
+@@ -831,15 +866,17 @@
+ // ITLAudit (registry root, live): what itlaudit selected and what each part did. Read-only.
+ static bool itlAuditSerialize(void *, void *, OSSerialize *serializer)
+ {
+-    char text[480];
++    char text[600];
+     snprintf(text, sizeof(text),
+-             "itlaudit 0x%x (sleepguard %d pollfix %d rxtrim %d psm %d psmawdl %d aspm %d sleeppg %d amsdurx %d); "
+-             "router A-MSDU subframes %u max idx %u; hal down %d, "
++             "itlaudit 0x%x (sleepguard %d pollfix %d rxtrim %d psm %d psmawdl %d aspm %d sleeppg %d amsdurx %d "
++             "ethwin %d); router A-MSDU subframes %u max idx %u; wired link %d (checks %u, changes %u), AWDL windows "
++             "parked for no wired link %u ticks; hal down %d, "
+              "system sleeping %d; guard idles %u, cmds refused %u; poll all-ones timeouts %u; psm sends %u last %d; "
+              "sleep-pg runs %u fails %u",
+              itlAudit, !!(itlAudit & kItlAuditSleepGuard), !!(itlAudit & kItlAuditPollFix), !!(itlAudit & kItlAuditRxTrim),
+              !!(itlAudit & kItlAuditPsm), !!(itlAudit & kItlAuditPsmAwdl), !!(itlAudit & kItlAuditAspm),
+-             !!(itlAudit & kItlAuditSleepPg), !!(itlAudit & kItlAuditAmsduRx), itlAuditAmsduSubs, itlAuditAmsduMaxIdx,
++             !!(itlAudit & kItlAuditSleepPg), !!(itlAudit & kItlAuditAmsduRx), !!(itlAudit & kItlAuditEthWin),
++             itlAuditAmsduSubs, itlAuditAmsduMaxIdx, int(itlWiredUp), itlWiredChecks, itlWiredChanges, itlEthWinParks,
+              int(itlHalDown), int(itlSystemSleeping), itlAuditGuardIdles,
+              itlAuditGuardCmdRefused, itlAuditPollDead, itlAuditPsmSends, itlAuditPsmLast, itlAuditSleepPgRuns,
+              itlAuditSleepPgFails);
+@@ -28955,6 +28992,26 @@
+         awdlFixDfs2State = "parked (-itlfixdfs2nowin: no windows)";
+         return;
+     }
++    if (itlAuditBits() & kItlAuditEthWin) {   // wifi-perf v2: windows only while a wired link is active
++        if (!itlWiredCheckUS || now - itlWiredCheckUS >= 2000000ULL) {
++            itlWiredCheckUS = now;
++            ++itlWiredChecks;
++            const bool up = itlWiredLinkActive();
++            if (gen != sc->sc_generation)
++                return;
++            if (up != itlWiredUp) {
++                itlWiredUp = up;
++                ++itlWiredChanges;
++                XYLog("%s: wifi-perf: wired link %s: AWDL windows %s\n", DEVNAME(sc), up ? "up" : "down",
++                      up ? "allowed" : "parked");
++            }
++        }
++        if (!itlWiredUp) {
++            ++itlEthWinParks;
++            awdlFixDfs2State = "parked (itlaudit 0x100: no wired link)";
++            return;
++        }
++    }
+     if (awdlInfraPause23UntilUS && now < awdlInfraPause23UntilUS) {   // awdl23 soft watchdog
+         ++awdlInfraPause23Ticks;
+         awdlFixDfs2State = "parked (router-link watchdog pause)";

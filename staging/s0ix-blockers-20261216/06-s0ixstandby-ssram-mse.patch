@@ -1,0 +1,57 @@
+--- a/S0ixStandby/S0ixArl.cpp	2026-12-16 17:57:07
++++ b/S0ixStandby/S0ixArl.cpp	2026-12-16 21:57:04
+@@ -27,6 +27,7 @@
+ #include "S0ixStandby.hpp"
+ #include <IOKit/IOLib.h>
+ #include <libkern/libkern.h>
++#include <pexpert/pexpert.h>
+ 
+ #define LOG(fmt, ...)  s0ixLog(fmt, ##__VA_ARGS__)
+ 
+@@ -189,6 +190,12 @@
+ 	}
+ 	IOMemoryMap *ssMap = nullptr;
+ 	uint64_t ssPhys = 0;
++	// HP patch 06 (-s0ixssramen): macOS has no driver for 00:14.2, so IOPCIFamily leaves Memory Space off and the
++	// requirement masks / IOE PMC stay unread. Linux enables the device (pcim_enable_device) before reading the same
++	// SSRAM. Here: set MSE only for the reads below, then put the original Command back. Nothing else is written.
++	uint16_t ssCmdSaved = 0;
++	int dummyArg = 0;
++	bool ssCmdSet = false;
+ 	if (ss) {
+ 		uint16_t cmd = ss->configRead16(kIOPCIConfigCommand);
+ 		uint8_t pm = 0;
+@@ -196,6 +203,14 @@
+ 		uint16_t pmcsr = pm ? ss->configRead16(pm + 4) : 0;
+ 		uint32_t b0 = ss->configRead32(kIOPCIConfigBaseAddress0), b1 = ss->configRead32(kIOPCIConfigBaseAddress1);
+ 		ssPhys = (uint64_t)(b0 & ~0xFu) | (((b0 & 6u) == 4u) ? ((uint64_t)b1 << 32) : 0);
++		if (!(cmd & kIOPCICommandMemorySpace) && !(pmcsr & 3) && ssPhys && (b0 & 1u) == 0 && PE_parse_boot_argn("-s0ixssramen", &dummyArg, sizeof(dummyArg))) {
++			ssCmdSaved = cmd;
++			ss->configWrite16(kIOPCIConfigCommand, (uint16_t)(cmd | kIOPCICommandMemorySpace));
++			ssCmdSet = true;
++			cmd = ss->configRead16(kIOPCIConfigCommand);
++			snAdd(n, sizeof(st), snprintf(st + n, sizeof(st) - n, "SSRAM 00:14.2 MSE on for setup (-s0ixssramen, cmd 0x%x -> 0x%x); ",
++			                              ssCmdSaved, cmd));
++		}
+ 		if (!(cmd & kIOPCICommandMemorySpace) || (pmcsr & 3) || !ssPhys) {
+ 			snAdd(n, sizeof(st), snprintf(st + n, sizeof(st) - n, "SSRAM 00:14.2 skipped (cmd 0x%x pmcsr 0x%x); ", cmd, pmcsr));
+ 			ssPhys = 0;
+@@ -251,6 +266,7 @@
+ 		} else snprintf(why1, sizeof(why1), "IOE SSRAM 0x%llx absent", (unsigned long long)ioeSs);
+ 	}
+ 	OSSafeReleaseNULL(ssMap);
++	if (ssCmdSet && ss) ss->configWrite16(kIOPCIConfigCommand, ssCmdSaved);   // patch 06: restore Command
+ 	OSSafeReleaseNULL(ss);
+ 
+ 	for (uint32_t i = 0; i < kArlPmcs; i++) {
+--- a/S0ixStandby/S0ixStandby.cpp	2026-12-16 18:08:39
++++ b/S0ixStandby/S0ixStandby.cpp	2026-12-16 21:57:00
+@@ -531,7 +531,7 @@
+ 	setProperty("CPU model", (unsigned long long)model, 32);
+ 	setupBlockerReport(model);
+ 	if (isArrowLake(model))
+-		setProperty("HP patches", "01 ARL C-state meter, 02 ARL two-PMC blocker report (S0ixArl.cpp, set up 30 s after start; -s0ixnoarl = off), 03 ARL boot-core CC7 + raw CPUID leaf 5 (-s0ixnoarlcc7 = off), 04 live report 60 s + timer leeway (-s0ixfasttimers = off), 05 Deep Idle other CPUs halt->off (opt-in -s0ixidleoff)");
++		setProperty("HP patches", "01 ARL C-state meter, 02 ARL two-PMC blocker report (S0ixArl.cpp, set up 30 s after start; -s0ixnoarl = off), 03 ARL boot-core CC7 + raw CPUID leaf 5 (-s0ixnoarlcc7 = off), 04 live report 60 s + timer leeway (-s0ixfasttimers = off), 05 Deep Idle other CPUs halt->off (opt-in -s0ixidleoff), 06 SSRAM 00:14.2 MSE for ARL requirement masks + IOE PMC (opt-in -s0ixssramen)");
+ 	// kext-audit 04: the awake-only live report ran every 10 s forever; 60 s with 25 % leeway lets the
+ 	// kernel coalesce it with other wakeups. -s0ixfasttimers restores 10 s without leeway.
+ 	if (bootArg("-s0ixfasttimers")) { liveMs = 10000; timerLeeway = false; }

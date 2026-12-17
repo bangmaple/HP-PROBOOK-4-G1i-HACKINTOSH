@@ -1,0 +1,76 @@
+diff -ru -x b wifi-perf5j-gofilt/itlwm/hal_iwx/ItlIwx.cpp wifi-perf5k-gomc1/itlwm/hal_iwx/ItlIwx.cpp
+--- wifi-perf5j-gofilt/itlwm/hal_iwx/ItlIwx.cpp	2026-12-17 05:08:04
++++ wifi-perf5k-gomc1/itlwm/hal_iwx/ItlIwx.cpp	2026-12-17 05:15:44
+@@ -888,6 +888,9 @@
+ // wifiperf5h: the GO's start_ap steps (iwlmld order): link MODIFY_ALL, multicast station + queue, then (after the
+ // broadcast station) the beacon template. Station 4 (channel 6's, unused while the GO runs) is the multicast one.
+ static int itlNekoGoMcastGen = -1, itlNekoGoMcastQueue = -1;
++// wifiperf5k: station 1 (IWX_AUX_STA_ID, never added with the new station API; scan names no station). Station 4
++// belongs to the channel-6 handle, which runs in this config (v5j hw: start_ap refused, err 0x10000000).
++constexpr uint32_t kItlNekoGoMcastSta = 1;
+ static uint32_t itlNekoGoStarts, itlNekoGoStartErr;
+ static int itlNekoGoFilterGen = -1;   // wifiperf5i: the GO got AWDL's receive filter in this generation
+ static const char *itlNekoGoWhy = "-";
+@@ -26866,8 +26869,6 @@
+     }
+     if (!awdlSchedCh6Added || awdlSchedCh6Gen != gen || awdlStopping || sc->sc_ic.ic_state != IEEE80211_S_RUN)
+         return ECANCELED;
+-    if (itlNekoGoMcastGen == gen)   // wifiperf5h
+-        return EBUSY;
+     ++awdlCh6TxSetups;
+     struct iwx_add_sta_cmd cmd;
+     memset(&cmd, 0, sizeof(cmd));
+@@ -30129,10 +30130,6 @@
+         // so BEACON_TIMING carries bi/DTIM for the first time), then the multicast station (<mac>, TID 0
+         // queue), then the broadcast one (below).
+         ++itlNekoGoStarts;
+-        if (awdlCh6TxStaAdded && awdlCh6TxGen == gen) {
+-            itlNekoGoStartErr = 0x10000000U;
+-            return EBUSY;
+-        }
+         int gerr = iwx_awdl_mld_link(sc, kAwdlCoexMacId, awdlMldLinkPhy[kAwdlCoexMacId], IWX_FW_CTXT_ACTION_MODIFY, 1,
+                                      IWX_LINK_CONTEXT_MODIFY_RATES_INFO | IWX_LINK_CONTEXT_MODIFY_PROTECT_FLAGS |
+                                      IWX_LINK_CONTEXT_MODIFY_QOS_PARAMS | IWX_LINK_CONTEXT_MODIFY_BEACON_TIMING |
+@@ -30145,7 +30142,7 @@
+         }
+         struct iwx_add_sta_cmd mc;
+         memset(&mc, 0, sizeof(mc));
+-        mc.sta_id = kAwdlCh6TxStaId;
++        mc.sta_id = kItlNekoGoMcastSta;
+         mc.station_type = IWX_STA_MULTICAST;
+         mc.mac_id_n_color = htole32(IWX_FW_CMD_ID_AND_COLOR(kAwdlCoexMacId, 0));
+         static const uint8_t kMcastAddr[ETHER_ADDR_LEN] = {0x03, 0, 0, 0, 0, 0};
+@@ -30162,7 +30159,7 @@
+             return gerr;
+         }
+         itlNekoGoMcastGen = gen;
+-        const int mq = iwx_tvqm_enable_txq(sc, 0, 0, IWX_DEFAULT_QUEUE_SIZE, kAwdlCh6TxStaId);
++        const int mq = iwx_tvqm_enable_txq(sc, 0, 0, IWX_DEFAULT_QUEUE_SIZE, kItlNekoGoMcastSta);
+         if (gen != sc->sc_generation)
+             return ECANCELED;
+         if (mq < 0) {
+@@ -30342,10 +30339,10 @@
+     awdlCoexQueue = -1;
+     int mcErr = 0;
+     if (itlNekoGoMcastGen == gen) {   // wifiperf5h: the GO's multicast station and queue, after the broadcast one
+-        const int mf = iwx_flush_sta_tids(sc, kAwdlCh6TxStaId, 0xffff);
++        const int mf = iwx_flush_sta_tids(sc, kItlNekoGoMcastSta, 0xffff);
+         struct iwx_rm_sta_cmd mrm;
+         memset(&mrm, 0, sizeof(mrm));
+-        mrm.sta_id = kAwdlCh6TxStaId;
++        mrm.sta_id = kItlNekoGoMcastSta;
+         mcErr = gen == sc->sc_generation ? iwx_awdl_sta_remove(sc, 0, &mrm) : 0;
+         if (gen != sc->sc_generation)
+             return 0;
+diff -ru -x b wifi-perf5j-gofilt/tools/build.py wifi-perf5k-gomc1/tools/build.py
+--- wifi-perf5j-gofilt/tools/build.py	2026-12-17 05:08:04
++++ wifi-perf5k-gomc1/tools/build.py	2026-12-17 05:15:44
+@@ -13,7 +13,7 @@
+ NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.0'
+ # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
+ TARGETS={
+-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf5j',skip=('macOS15','macOS14','macOS13')),
++    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf5k',skip=('macOS15','macOS14','macOS13')),
+     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.7.0-beta.4-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
+     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.7.0-beta.4-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),

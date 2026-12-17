@@ -1,0 +1,91 @@
+--- a/src/XeGfxDisplay.cpp
++++ b/src/XeGfxDisplay.cpp
+@@ -35,6 +35,8 @@
+ #include <IOKit/graphics/IODisplay.h>   /* B1: IODisplayParameterHandler, brightness keys */
+ #include <kern/thread.h>                /* E3: kernel_thread_start            */
+ #include <mach/thread_act.h>            /* E3: thread_terminate               */
++#include <IOKit/IOPlatformExpert.h>      /* fastboot: getConsoleInfo           */
++#include <IOKit/IOMemoryDescriptor.h>
+ 
+ /* IOFramebuffer keeps a detailed timing's mode id in the first reserved word (as NVRMFB names it) */
+ #ifndef detailedTimingModeID
+@@ -2564,6 +2566,56 @@
+  * Present the current scanout to the accel and wait for it to accept.  The
+  * first call also publishes XeGfxFbReady, which is the accel's gate.
+  */
++/*
++ * fastboot (boot-arg xegfxfastboot bit 2, default off): the scanout is zeroed when the core allocates it, so the
++ * first present puts a black frame on the panel until IOFramebuffer::initFB draws the boot logo.  Copy the boot
++ * console (still boot.efi's GOP framebuffer: IOGraphics only moves the console after open()) into the scanout first.
++ * The core's bit 0 does the same for its placeholder, so the logo stays up across the whole takeover.
++ */
++static void
++xgFastbootCopyConsole(const struct XeGfxKmsScanoutInfo *s)
++{
++    int fb = 0;
++    if (!PE_parse_boot_argn("xegfxfastboot", &fb, sizeof fb) || !(fb & 4))
++        return;
++    PE_Video v;
++    bzero(&v, sizeof v);
++    IOPlatformExpert *pe = IOService::getPlatform();
++    if (!pe || pe->getConsoleInfo(&v) != kIOReturnSuccess || !v.v_baseAddr || v.v_display != 1 ||
++        (uint64_t)v.v_baseAddr >= (1ull << 46)) {
++        XLOG("fastboot: boot console is not the firmware's; scanout left as it is");
++        return;
++    }
++    if (!s->kva || v.v_width != s->width || v.v_height != s->height || v.v_depth != 32 || s->bpp != 32 ||
++        v.v_rowBytes < v.v_width * 4 || s->pitch < s->width * 4 || (uint64_t)s->pitch * s->height > s->length) {
++        XLOG("fastboot: boot console %lux%lu depth %lu does not fit the scanout %ux%u; not copied",
++             v.v_width, v.v_height, v.v_depth, s->width, s->height);
++        return;
++    }
++    const uint64_t t0 = mach_absolute_time();
++    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)v.v_baseAddr,
++                                                                     (IOByteCount)(v.v_rowBytes * v.v_height),
++                                                                     kIODirectionIn);
++    IOMemoryMap *map = md ? md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly |
++                                                    kIOMapWriteCombineCache) : nullptr;
++    if (!map) {
++        XLOG("fastboot: boot console map failed; not copied");
++        if (md) md->release();
++        return;
++    }
++    const uint8_t *src = (const uint8_t *)map->getVirtualAddress();
++    uint8_t *dst = (uint8_t *)s->kva;
++    for (uint32_t y = 0; y < s->height; y++)
++        memcpy(dst + (size_t)y * s->pitch, src + (size_t)y * v.v_rowBytes, (size_t)s->width * 4);
++    __sync_synchronize();    /* the scanout is WC; the fence drains it before the present */
++    map->release();
++    md->release();
++    uint64_t ns = 0;
++    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++    XLOG("fastboot: boot console %ux%u copied into the scanout in %llu us", s->width, s->height,
++         (unsigned long long)(ns / 1000));
++}
++
+ bool
+ XeGfxFramebuffer::m3dEnsurePresented()
+ {
+@@ -2585,6 +2637,8 @@
+         return false;
+     }
+ 
++    if (fFlipCount == 0)
++        xgFastbootCopyConsole(&fScanout[0]);   /* fastboot: once, before the first present */
+     m3dPublishReady();
+ 
+     struct XeGfxPresent req;
+--- a/Info.plist
++++ b/Info.plist
+@@ -15,9 +15,9 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>0.7.2</string>
++	<string>0.7.3</string>
+ 	<key>CFBundleVersion</key>
+-	<string>0.7.2</string>
++	<string>0.7.3</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>XeGfxExtFramebuffer</key>

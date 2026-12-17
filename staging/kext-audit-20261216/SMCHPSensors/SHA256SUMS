@@ -1,0 +1,11 @@
+3e58cc325b744e0a23b77bbb8c1288f348da0d8ad6ca7f68a268f484ff11feaa  ./README.md
+fc12daa8173735d00c77928086c33cd60160720b2438b604bbf4d7fef29f7062  ./SMCHPSensors-1.0.2.diff
+5da2581ef8c33cfe6d34ced2d923eac548e6ab80ad0c734227c308605e9f07c6  ./SMCHPSensors.kext/Contents/Info.plist
+7a8dd1708935fb92314a60a4bb234c0ae6cf20a7415e452622f96a9b020e9529  ./SMCHPSensors.kext/Contents/MacOS/SMCHPSensors
+b914e33ec58dee220402b00991cfbc4fc53c6459e2d03eeac201aa8a107e76a6  ./install.sh
+fbacaac38164853ac187c2cf3cbb793a23da5199455bcc81611bb5e47203383e  ./rollback.sh
+80157f70467db8cf64e36d805be47a41fd97d36d5273c38b160e2e9d9c8dc411  ./rollback/SMCHPSensors.kext/Contents/Info.plist
+dfc0d401819ddcb7be9d39a99b8582c6d117db105c3f4f2f55645822f68e751f  ./rollback/SMCHPSensors.kext/Contents/MacOS/SMCHPSensors
+645baf0023a61216b40bfd927fd115b4697273173760a3b166499c3d0beab046  ./src/Info.plist
+e397fe98c4a2d990454051258ee0ad940995fc87b88f59fca9727d01ab09a1a1  ./src/SMCHPSensors.cpp
+b2ac84c7ef66935c8d33d900780f015dca5ba48064d9a80a178cd49056044c0e  ./src/build.sh

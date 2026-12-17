@@ -1,0 +1,15 @@
+0c3d3176d20bd1aed36299ea5858a251c20c3d4dbe145f0dc807cc83ebaa4b94  ./HPECWake-1.2.1.diff
+8e1503993cdac01bd3f7a374d4a772f2863132b7a494c46cdfbec476f6a5f013  ./HPECWake.kext/Contents/Info.plist
+8724c44bb3801441971fb8ac8cb9a33dc76714c47fb1d3338c6687090af32941  ./HPECWake.kext/Contents/MacOS/HPECWake
+6686de10a28a2fe11b36cbb86dcbacc827cfc4ea116b4dabf1845e5aee629e9b  ./HPECWake.kext/Contents/_CodeSignature/CodeResources
+c181d832be0a61cd5bfe39d9ea38a68bf6ebc751e0de12ec51201ed6627d093d  ./README.md
+e65006673b1685e66d26b120d99e2216afb8a111be9da0676ab59f5a50876ac0  ./install.sh
+dd4a904c662ba9215e7630d4be185321a6250962b26046e429a33413cc38f3a3  ./rollback.sh
+7887817cf7eba0abfb3363da165d9cf9087250a7480e29ba1ca869b8579d7518  ./rollback/HPECWake.kext/Contents/Info.plist
+b2267f414ffe20ed540fb75852172c42aef73f5e48bc3291f8b6f4128418e5c1  ./rollback/HPECWake.kext/Contents/MacOS/HPECWake
+6686de10a28a2fe11b36cbb86dcbacc827cfc4ea116b4dabf1845e5aee629e9b  ./rollback/HPECWake.kext/Contents/_CodeSignature/CodeResources
+5b9a925f3a0062e8457ecf22c3a42403c6dd110b869644beb3e98b33d6b016f3  ./src/HPECWake.cpp
+132f4d9a91bc1e2519de30fa2f02b81bdceefaef49b117bb08e1dfb7cf0f7c01  ./src/HPECWake.hpp
+8e1503993cdac01bd3f7a374d4a772f2863132b7a494c46cdfbec476f6a5f013  ./src/Info.plist
+425de818c2b5a1a4e1bdfe6396e740d49eae52e6b7773af195d3332baec9da75  ./src/build.sh
+92bc0310d0b545bcd81f11b3c9191af7f818e2c7bb4326d7661c5c67f16908f1  ./src/kmod.c

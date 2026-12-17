@@ -1,0 +1,134 @@
+--- cmhelper.c.orig	2026-12-17 01:31:17
++++ cmhelper.c	2026-12-17 01:31:17
+@@ -34,7 +34,7 @@
+ #include <fcntl.h>
+ #include <errno.h>
+ 
+-#define HELPER_VERSION   "1.1.0"
++#define HELPER_VERSION   "1.1.1"
+ #define SERVICE_NAME     "local.hp.coremonitor.helper"
+ #define DIR_SUPPORT      "/Library/Application Support/CoreMonitor"
+ #define FILE_REQ         DIR_SUPPORT "/client-requirement"
+@@ -44,6 +44,10 @@
+ #define DIR_LOG          "/Library/Logs/CoreMonitor"
+ #define FILE_LOG         DIR_LOG "/helper.log"
+ #define TUNE_PIDFILE     "/var/run/hp-power-switch.pid"
++// 1.1.1 kill switch: this file exists -> 1.1.0 behaviour (apply at once on a power-source change, no floor hold)
++#define FILE_LEGACY      DIR_SUPPORT "/no-debounce"
++#define DEBOUNCE_SEC     2    // power-source change -> apply after the source has been stable this long
++#define LOWER_HOLD_SEC   10   // after that, a LOWER GT floor waits this much longer (SLPC request outside the unplug transient)
+ 
+ // ---------------------------------------------------------------- logging
+ static void logf_(const char *fmt, ...) {
+@@ -113,6 +117,11 @@
+ static int gClampClears = 0;
+ static int gBdWroteZero = 0;   // we requested BD PROCHOT off
+ static int gBdTripLatched = 0; // kernel guard re-enabled it (>= bd_templimit): do not disable again until the user re-applies
++static unsigned gPsGen = 0;    // 1.1.1: bumped by every power-source change; a newer change cancels the older debounce
++static int gPsPending = 0;     // 1.1.1: debounce running: periodic() leaves the knobs alone
++static time_t gLowerHoldUntil = 0; // 1.1.1: monotonic s; until then gpu_set_min refuses to LOWER the floor
++static time_t mono(void) { return (time_t)(clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000000ULL); }
++static int legacy(void) { struct stat st; return stat(FILE_LEGACY, &st) == 0; }
+ 
+ static int in_range(int v, int lo, int hi) { return v >= lo && v <= hi; }
+ static int preset_ok(const char *p) {
+@@ -235,9 +244,11 @@
+     if (want < lo) want = lo;
+     int cur = 0;
+     if (sc_get_int("debug.xegfx_gt_min", &cur) == 0 && cur == want) { snprintf(note, cap, "gpu_min=%d (ok)", want); return 0; }
++    if (want < cur && mono() < gLowerHoldUntil) { snprintf(note, cap, "gpu_min %d->%d deferred", cur, want); return EAGAIN; }
+     int haveBoost = sc_exists("debug.xegfxaccel_iop_xe_boost_us");
+     if (haveBoost) {
+-        sc_set_int("debug.xegfxaccel_iop_xe_boost_us", 0);
++        int bu = 0;
++        if (sc_get_int("debug.xegfxaccel_iop_xe_boost_us", &bu) != 0 || bu != 0) sc_set_int("debug.xegfxaccel_iop_xe_boost_us", 0);
+         for (int i = 0; i < 40; i++) {
+             int fl = 0;
+             if (sc_get_int("debug.xegfxaccel_iop_xe_boost_floor", &fl) != 0 || fl == 0) break;
+@@ -245,7 +256,9 @@
+         }
+     }
+     int rc = sc_set_int("debug.xegfx_gt_min", want);
+-    if (haveBoost && rc == 0) sc_set_int("debug.xegfxaccel_iop_xe_boost_mhz", want);
++    int bm = 0;
++    if (haveBoost && rc == 0 && (sc_get_int("debug.xegfxaccel_iop_xe_boost_mhz", &bm) != 0 || bm != want))
++        sc_set_int("debug.xegfxaccel_iop_xe_boost_mhz", want);
+     int now = 0; sc_get_int("debug.xegfx_gt_min", &now);
+     snprintf(note, cap, "gpu_min %d->%d rc=%d", cur, now, rc);
+     return rc;
+@@ -366,10 +379,33 @@
+ static void ps_changed(void *ctx) {
+     (void)ctx;
+     int ac = source_is_ac();
+-    if (ac == gSourceAC) return;
+-    gSourceAC = ac;
+-    apply_profile(ac ? "power=AC" : "power=battery");   // NOTE: never touches Low Power Mode
+-    write_state();
++    if (legacy()) {   // 1.1.0
++        if (ac == gSourceAC) return;
++        gSourceAC = ac;
++        apply_profile(ac ? "power=AC" : "power=battery");   // NOTE: never touches Low Power Mode
++        write_state();
++        return;
++    }
++    // 1.1.1: the unplug instant is busy (firmware _Q06 -> SW-SMI, powerd, battery polls, display): apply only after the
++    // source has been stable DEBOUNCE_SEC, and lower the GT floor LOWER_HOLD_SEC after that (raises go at once)
++    if (ac == gSourceAC && !gPsPending) return;   // battery-percent updates etc.
++    unsigned gen = ++gPsGen;
++    gPsPending = 1;
++    gLowerHoldUntil = mono() + DEBOUNCE_SEC + LOWER_HOLD_SEC;
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, DEBOUNCE_SEC * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
++        if (gen != gPsGen) return;
++        gPsPending = 0;
++        int now = source_is_ac();
++        if (now == gSourceAC) return;   // flapped back
++        gSourceAC = now;
++        apply_profile(now ? "power=AC" : "power=battery");
++        write_state();
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (LOWER_HOLD_SEC + 1) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
++            if (gen != gPsGen) return;
++            apply_profile("floor hold over");
++            write_state();
++        });
++    });
+ }
+ 
+ static io_connect_t gRootPort;
+@@ -393,6 +429,7 @@
+ }
+ 
+ static void periodic(void) {
++    if (gPsPending) return;   // 1.1.1: a debounced power-source change applies itself
+     int ac = source_is_ac();
+     if (ac != gSourceAC) { gSourceAC = ac; apply_profile("power(poll)"); }
+     else apply_profile("reassert");        // writes only values that drifted (firmware SMI, wake, other tools)
+@@ -470,7 +507,7 @@
+                 config_save();
+                 logf_("set_profile %s preset=%s epp=%d pl1=%d pl2=%d pl3=%d pl4=%d turbo=%d gpu_min=%d bdprochot=%d", which,
+                       p.preset, p.epp, p.pl1, p.pl2, p.pl3, p.pl4, p.turbo, p.gpu_min, p.bdprochot);
+-                gLastApply[0] = 0; gBdTripLatched = 0; failed_clear();
++                gLastApply[0] = 0; gBdTripLatched = 0; failed_clear(); gLowerHoldUntil = 0;
+                 apply_profile("set_profile");
+             }
+         }
+@@ -491,7 +528,8 @@
+         if (x_int(msg, "on", &on) || !in_range(on, 0, 1)) rc = EINVAL;
+         else { gCfg.autoclamp = on; config_save(); }
+     } else if (!strcmp(cmd, "apply_now")) {
+-        gSourceAC = source_is_ac(); gLastApply[0] = 0; gBdTripLatched = 0; failed_clear(); apply_profile("apply_now");
++        gSourceAC = source_is_ac(); gLastApply[0] = 0; gBdTripLatched = 0; failed_clear(); gLowerHoldUntil = 0;
++        apply_profile("apply_now");
+     } else if (!strcmp(cmd, "clear_gpu_clamp")) {
+         rc = gpu_clear_clamp(note, sizeof note);
+     } else if (!strcmp(cmd, "set_lpm")) {
+@@ -546,8 +584,8 @@
+     umask(022);
+     config_load();
+     load_requirement();
+-    logf_("helper %s start: control=%d autoclamp=%d hwpfix=%d req=%s", HELPER_VERSION, gCfg.control, gCfg.autoclamp,
+-          hphwp_version(), gReq[0] ? "set" : "MISSING");
++    logf_("helper %s start: control=%d autoclamp=%d hwpfix=%d req=%s debounce=%s", HELPER_VERSION, gCfg.control,
++          gCfg.autoclamp, hphwp_version(), gReq[0] ? "set" : "MISSING", legacy() ? "off (no-debounce file)" : "on");
+     owner_flag(gCfg.control);
+     if (gCfg.control) tune_hup();
+ 

@@ -1,0 +1,77 @@
+--- kexts/NVRM/accel/nvrm-accel.cpp
++++ kexts/NVRM/accel/nvrm-accel.cpp
+@@ -70,6 +70,27 @@
+                        gCntResNew, gCntResFree, gCntMapCommit, gCntMapRelease, gCntMapFree;
+ static volatile uint32_t *gDispMmio = nullptr;   // BAR0 display registers, mapped in start() for the vblank wait
+ static uint64_t gDispMmioLen = 0;                 // X3f: its length (the GGTT PTEs at BAR0 + 8 MiB are read only if mapped)
++// X3g (extdisp-extend, hardware 12-15 21:27): CPU writes through the KAPI scanout's kernel mapping stay in the CPU cache
++// (the core requests WC; why the mapping still behaves write-back is not established), and the display reads the buffer
++// through uncached GGTT PTEs without snooping.  X3f read back dst == src at every row while the DELL showed only the top
++// ~34 rows (the lines that had been evicted).  Every CPU copy into an XeGfx KMS/external scanout is now written back
++// with clflush + mfence.
++// Boot-arg xegfxx3noflush=1 skips it (A/B).
++static SInt64 gCntIopFlush, gIopFlushLastUs, gIopFlushMaxUs;
++static void nvXeFlushRange(const volatile void *p, size_t n)
++{
++    uintptr_t a = (uintptr_t)p & ~(uintptr_t)63;
++    const uintptr_t e = (uintptr_t)p + n;
++    __asm__ volatile("mfence" ::: "memory");
++    for (; a < e; a += 64) __asm__ volatile("clflush (%0)" :: "r"(a) : "memory");
++    __asm__ volatile("mfence" ::: "memory");
++}
++static bool nvXeFlushOff(void)
++{
++    static int v = -1;
++    if (v < 0) { int x = 0; v = (PE_parse_boot_argn("xegfxx3noflush", &x, sizeof x) && x) ? 1 : 0; }
++    return v == 1;
++}
+ // §37.15 (native-display docs/37-RENDER-COMPRESSION.md): every display register read here is recorded on the core's
+ // per-CPU watchdog slot while it is in flight ("xgMmioHooks"), so the core's irq-off panic report names a CPU stuck in
+ // one of our reads (a read the display never completes stalls the CPU even for an NMI).  Until the hooks are fetched
+@@ -4053,6 +4074,13 @@
+         }
+     }
+ #ifdef NMX_XEGFX
++    if ((nvXeIsKmsFB(fb) || nvXeIsExtFB(fb)) && !nvXeFlushOff()) {   // X3g: out of the CPU cache before the display reads it
++        const uint64_t f0 = mach_absolute_time();
++        nvXeFlushRange(q.kva, (size_t)h * (size_t)q.pitch);
++        gIopFlushLastUs = (SInt64)nvIopUsBetween(f0, mach_absolute_time());
++        if (gIopFlushLastUs > gIopFlushMaxUs) gIopFlushMaxUs = gIopFlushLastUs;
++        OSAddAtomic64(1, &gCntIopFlush);
++    }
+     if (nvXeIsKmsFB(fb) && nvXeRestoreCopyTarget(fb) != kIOReturnSuccess) {
+         OSAddAtomic64(1, &gCntIopLate);
+         return kIOReturnSuccess; // Keep the prior frame, without claiming a displayed copy.
+@@ -4097,7 +4125,7 @@
+     // read-only evidence for head 5, on its first 3 copies and every 600th: source vs destination pixels after the copy
+     // at rows 0..1079 (destination read back through the copy's own kernel mapping), pipe B's plane registers, pipe B's
+     // underrun bit, and the GGTT PTEs of the scanout around the 256 KiB mark compared with its physical address.
+-    if (head == kNvExtHead && gDispMmio && (nh <= 3 || (nh % 600) == 0)) {
++    if (head == kNvExtHead && gDispMmio && (nh <= 3 || (nh % 3600) == 0)) {
+         static const unsigned rows[8] = { 0, 16, 33, 34, 40, 100, 540, 1079 };
+         const volatile unsigned int *dst = (const volatile unsigned int *)q.kva;
+         const unsigned dpr2 = q.pitch / 4;
+@@ -4107,7 +4135,9 @@
+             o += snprintf(ln + o, sizeof ln - (size_t)o, " y%u %06x/%06x", y, src[(unsigned long)y * spr + x] & 0xffffffu,
+                           dst[(unsigned long)y * dpr2 + x] & 0xffffffu);
+         }
+-        ALOG("X3f: head 5 copy #%lld src/dst at x=%u:%s", (long long)nh, w / 2, ln);
++        ALOG("X3f: head 5 copy #%lld src/dst at x=%u:%s; X3g flush %s, last %lld us max %lld us (%lld flushes)", (long long)nh,
++             w / 2, ln, nvXeFlushOff() ? "OFF (xegfxx3noflush)" : "on", (long long)gIopFlushLastUs, (long long)gIopFlushMaxUs,
++             (long long)gCntIopFlush);
+         ALOG("X3f: plane 1 B: CTL %08x STRIDE %08x POS %08x SIZE %08x SURF %08x OFFSET %08x BUF_CFG %08x; PIPESRC_B %08x; "
+              "DE_PIPE_IIR(B) %08x (bit31 underrun)", nvXeRd(0x71180), nvXeRd(0x71188), nvXeRd(0x7118c), nvXeRd(0x71190),
+              nvXeRd(0x7119c), nvXeRd(0x711a4), nvXeRd(0x7127c), nvXeRd(0x6101c), nvXeRd(0x44418));
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.7</string>
+-	<key>CFBundleVersion</key><string>0.1.7</string>
++	<key>CFBundleShortVersionString</key><string>0.1.8</string>
++	<key>CFBundleVersion</key><string>0.1.8</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

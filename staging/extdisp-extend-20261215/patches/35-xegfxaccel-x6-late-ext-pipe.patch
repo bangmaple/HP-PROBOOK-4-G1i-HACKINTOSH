@@ -1,0 +1,67 @@
+--- kexts/NVRM/accel/nvrm-accel.cpp
++++ kexts/NVRM/accel/nvrm-accel.cpp
+@@ -283,6 +283,9 @@
+ static void nvXeTile4Reread(void);                 // §32.16, the same
+ static void nvXeE2Hold(unsigned ms, const char *why);   // §37.13, with the E2 state
+ static SInt64 gCntDmWillChange = 0, gCntDmDidChange = 0, gCntDmDupSleepSkip = 0;
++#ifdef NMX_XEGFX
++static void nvXeExtPipeCheck(const char *why);   // X6: an external head that came online after the boot arm
++#endif
+ class NVDisplayMachine : public IOAccelLegacyDisplayMachine {
+     OSDeclareDefaultStructors(NVDisplayMachine)
+     NM_TAHOE_FWD(NVDisplayMachine)
+@@ -296,6 +299,7 @@
+ #ifdef NMX_XEGFX
+         nvXeJoinerRefresh("displayModeDidChange");   // a mode change may have joined pipe A with pipe B, or unjoined it
+         nvXeTile4Reread();                           // and its setPlane put a linear placeholder on the plane
++        nvXeExtPipeCheck("displayModeDidChange");    // X6: a hot-plugged external display needs its pipe
+ #endif
+         if (gEnableAccel) gEnableAccel("displayModeDidChange");
+         return true;
+@@ -6224,6 +6228,33 @@
+ }
+ static bool nvX3AsyncBusyH(unsigned head) { return __atomic_load_n(&gX3Running[head == kNvExtHead2 ? 1 : 0], __ATOMIC_ACQUIRE) != 0; }
+ static bool nvX3AsyncBusy(void) { return nvX3AsyncBusyH(kNvExtHead) || nvX3AsyncBusyH(kNvExtHead2); }
++// ---- X6 (extdisp-extend "cold hotplug", hardware 12-16 02:41): with no monitor at boot both external framebuffers
++// start offline.  The boot arm still registers heads 5/6 once they are ready; if the family made no pipe for an offline
++// head, the first mode change after a monitor comes online registers it here (as debug.xegfxaccelfb=3 does), from a
++// thread call 1 s later so it never runs inside the family's notification.  Once per second at most.
++static thread_call_t gXeExtPipeCall;
++static volatile UInt32 gXeExtPipeArmed;
++static void nvXeExtPipeRun(thread_call_param_t, thread_call_param_t)
++{
++    __atomic_store_n(&gXeExtPipeArmed, 0, __ATOMIC_RELEASE);
++    const unsigned want = gNvHeadsPublished & ((1u << kNvExtHead) | (1u << kNvExtHead2));
++    if (!NVAccel::gAccel || !gNvAccelArmed || !(want & ~gNvHeadsPiped)) return;
++    ALOG("X6: external head(s) 0x%x published but without a display pipe -- registering them now", want & ~gNvHeadsPiped);
++    NVAccel::triggerFromSysctl(3);
++    ALOG("X6: heads piped 0x%x after the late registration", gNvHeadsPiped);
++}
++static void nvXeExtPipeCheck(const char *why)
++{
++    const unsigned want = gNvHeadsPublished & ((1u << kNvExtHead) | (1u << kNvExtHead2));
++    if (!NVAccel::gAccel || !gNvAccelArmed || !(want & ~gNvHeadsPiped)) return;
++    if (!gXeExtPipeCall)   // the family delivers mode changes on its one workloop thread: no race to allocate
++        gXeExtPipeCall = thread_call_allocate(nvXeExtPipeRun, nullptr);
++    if (!gXeExtPipeCall || !OSCompareAndSwap(0, 1, &gXeExtPipeArmed)) return;
++    uint64_t d = 0;
++    nanoseconds_to_absolutetime(1000000000ull, &d);
++    thread_call_enter_delayed(gXeExtPipeCall, mach_absolute_time() + d);
++    ALOG("X6: %s with external head(s) 0x%x unpiped: late registration in 1 s", why, want & ~gNvHeadsPiped);
++}
+ // ---- X5 (extdisp-extend, hardware 12-16 02:24: the 4K LG on head 6 ran at ~20-30 fps) ------------------------------
+ // The CPU copy of a 3840x2160 frame (33 MB) took 27 ms, plus the page-off, on the worker.  Now a frame whose geometry is
+ // the plane's (no rotation, same size, pitch == PLANE_STRIDE, linear plane) is scanned where it is: its system pages go
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.15</string>
+-	<key>CFBundleVersion</key><string>0.1.15</string>
++	<key>CFBundleShortVersionString</key><string>0.1.16</string>
++	<key>CFBundleVersion</key><string>0.1.16</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

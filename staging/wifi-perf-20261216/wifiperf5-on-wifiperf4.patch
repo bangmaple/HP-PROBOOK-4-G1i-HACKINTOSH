@@ -1,0 +1,517 @@
+diff -ruN -x build -x *.pyc -x __pycache__ wifi-perf4-demand/include/ItlNekoRx.hpp wifi-perf5-nekorx/include/ItlNekoRx.hpp
+--- wifi-perf4-demand/include/ItlNekoRx.hpp	1970-01-01 08:00:00
++++ wifi-perf5-nekorx/include/ItlNekoRx.hpp	2026-12-17 01:52:03
+@@ -0,0 +1,89 @@
++// wifiperf5 itlaudit 0x800 "nekorx" (and 0x1000 "nekobssid"): AWDL receive without PROMISC on MLD firmware, after
++// nekodrop's iwxradio (GPL-2.0, zheznanohana/nekodrop, Bz path, tested on 8086:7740) and kauansilvalopes'
++// ForbiddenItlwm meteor-lake-awdl branch (iwx_mld_awdl.h, 8086:7E40):
++//   1. the AWDL listener is never promiscuous. Its MAC_CONFIG filter is ACCEPT_CONTROL_AND_MGMT | ACCEPT_GRP |
++//      ACCEPT_BEACON: CONTROL_AND_MGMT is what lets AWDL's action frames (a foreign BSSID) through. With PROMISC the
++//      firmware hands every ACK to the host and the station's unicast ends in LONG_LIMIT (our stages 40/64/75).
++//   2. (0x1000) AWDL's BSSID is on the listener's link only while a receive Block Ack session is open and carried
++//      unicast data in the last 3 s: without it the firmware matches none of the peer's A-MPDUs to its station (no
++//      Block Ack, Ma); with it always there no AWDL action frame comes in. nekodrop sets it only on Ma; on Bz never.
++//   3. an AWDL link is deactivated before its PHY context changes and activated again after (the firmware refuses
++//      a PHY change under an active link).
++// Plus a guard for the router link: every recovery of -itlawdlinfrarecover backs the filter off to ACCEPT_GRP for
++// 60 s; after 3 the filter stays off for the boot (= stage 70). Pure logic, host-tested in tests/itl_nekorx.cpp.
++#ifndef ItlNekoRx_hpp
++#define ItlNekoRx_hpp
++
++#include <stdint.h>
++#include <string.h>
++
++namespace ItlNeko {
++
++// MAC_CONFIG filter_flags (MAC_FILTER_FLAGS_MASK_E_VER_1)
++constexpr uint32_t kMldPromisc = 1U << 0, kMldCtlMgmt = 1U << 1, kMldGrp = 1U << 2, kMldBeacon = 1U << 3;
++constexpr uint32_t kListenerFilter = kMldCtlMgmt | kMldGrp | kMldBeacon;
++
++// The MLD filter an AWDL MAC gets: never PROMISC.
++inline uint32_t mldFilter(uint32_t mld) { return mld & ~kMldPromisc; }
++
++struct Guard {
++    static constexpr uint64_t kBackoffUS = 60000000ULL;
++    static constexpr unsigned kMaxTrips = 3;
++    unsigned trips;
++    uint64_t untilUS;
++    void trip(uint64_t now) { ++trips; untilUS = now + kBackoffUS; }
++    bool filterOn(uint64_t now) const { return trips < kMaxTrips && now >= untilUS; }
++};
++
++struct Bssid {
++    static constexpr unsigned kStations = 16;
++    static constexpr uint64_t kHoldUS = 3000000ULL;
++    uint16_t tids[kStations];          // open receive sessions per firmware station, a bit per TID
++    uint64_t dataUS;                   // last unicast AWDL data to us, or the last session opened
++    int gen;                           // firmware generation the sessions belong to
++    void sync(int g) { if (g != gen) { memset(tids, 0, sizeof(tids)); dataUS = 0; gen = g; } }
++    void added(unsigned sta, unsigned tid, uint64_t now)
++    {
++        if (sta < kStations && tid < 16) { tids[sta] = uint16_t(tids[sta] | (1U << tid)); dataUS = now; }
++    }
++    void removed(unsigned sta, unsigned tid) { if (sta < kStations && tid < 16) tids[sta] = uint16_t(tids[sta] & ~(1U << tid)); }
++    void gone(unsigned sta) { if (sta < kStations) tids[sta] = 0; }
++    void data(uint64_t now) { dataUS = now; }
++    bool any() const { for (unsigned i = 0; i < kStations; ++i) if (tids[i]) return true; return false; }
++    bool want(uint64_t now) const { return any() && dataUS && now >= dataUS && now - dataUS < kHoldUS; }
++};
++
++// Rule 3. active/phy: per AWDL MAC (link id = MAC id, 0 = the station's, never touched). setActive(mac, on) sends
++// the link's LINK_CONFIG MODIFY (mask ACTIVE) and returns an error. Returns the links taken down.
++template<class SetActive>
++uint32_t release(const bool *active, const int *phy, unsigned macs, int phyId, SetActive &&setActive, int *err)
++{
++    uint32_t released = 0;
++    *err = 0;
++    for (unsigned m = macs - 1; m >= 1; --m) {
++        if (!active[m] || phy[m] != phyId)
++            continue;
++        const int e = setActive(m, false);
++        if (e) { if (!*err) *err = e; continue; }
++        released |= 1U << m;
++    }
++    return released;
++}
++
++template<class SetActive>
++int restore(uint32_t released, unsigned macs, SetActive &&setActive)
++{
++    int err = 0;
++    for (unsigned m = 1; m < macs; ++m) {
++        if (!(released & (1U << m)))
++            continue;
++        const int e = setActive(m, true);
++        if (e && !err)
++            err = e;
++    }
++    return err;
++}
++
++} // namespace ItlNeko
++
++#endif
+diff -ruN -x build -x *.pyc -x __pycache__ wifi-perf4-demand/itlwm/hal_iwx/ItlIwx.cpp wifi-perf5-nekorx/itlwm/hal_iwx/ItlIwx.cpp
+--- wifi-perf4-demand/itlwm/hal_iwx/ItlIwx.cpp	2026-12-17 01:40:56
++++ wifi-perf5-nekorx/itlwm/hal_iwx/ItlIwx.cpp	2026-12-17 01:56:24
+@@ -193,6 +193,7 @@
+ #include <AWDLSameChannelProbe.hpp>
+ #include <ItlInfraPerf.hpp>
+ #include <ItlQosGuard.hpp>
++#include <ItlNekoRx.hpp>
+ 
+ // The firmware station for the AWDL peer, used by -itlawdlba.
+ constexpr uint8_t kAwdlBaStationId = 3;
+@@ -811,10 +812,17 @@
+ //        Sidecar and Universal Control (rapportd) resolve and connect over awdl0 as AirDrop does, so with 0x100
+ //        alone they failed whenever Ethernet was unplugged. Parked macOS sends almost nothing on awdl0 (65
+ //        frames in 66 min), so an idle Mac stays parked at full Wi-Fi speed (opt-in)
++//   0x800 wifiperf5 "nekorx" (MLD firmware): AWDL receive without PROMISC, nekodrop's Bz rules (include/ItlNekoRx.hpp):
++//        the listener's MAC_CONFIG filter is CONTROL_AND_MGMT|GRP|BEACON and no AWDL MAC ever gets PROMISC; an
++//        active AWDL link is deactivated before its PHY context is modified and activated after. Each router
++//        recovery (-itlawdlinfrarecover) backs the filter off to GRP for 60 s; after 3 it stays off (opt-in)
++//   0x1000 wifiperf5 "nekobssid" (with 0x800): AWDL's BSSID on the listener's link only while a receive Block Ack
++//        session is open and carried unicast data in the last 3 s (the Meteor Lake rule; opt-in)
+ enum : uint32_t {
+     kItlAuditSleepGuard = 0x01, kItlAuditPollFix = 0x02, kItlAuditRxTrim = 0x04, kItlAuditPsm = 0x08,
+     kItlAuditPsmAwdl = 0x10, kItlAuditAspm = 0x20, kItlAuditSleepPg = 0x40, kItlAuditAmsduRx = 0x80,
+-    kItlAuditEthWin = 0x100, kItlAuditRoam = 0x200, kItlAuditDemandWin = 0x400,
++    kItlAuditEthWin = 0x100, kItlAuditRoam = 0x200, kItlAuditDemandWin = 0x400, kItlAuditNekoRx = 0x800,
++    kItlAuditNekoBssid = 0x1000,
+     kItlAuditDefault = kItlAuditSleepGuard | kItlAuditPollFix | kItlAuditRxTrim,
+ };
+ static uint32_t itlAudit = kItlAuditDefault;
+@@ -840,6 +848,14 @@
+ static uint32_t itlDemandCount[2], itlDemandOpenTicks, itlDemandStarts;
+ static bool itlDemandOpen;
+ static constexpr uint64_t kItlDemandHoldUS = 120000000ULL;
++// wifiperf5 0x800/0x1000: state and counters (ITLAudit "nekorx").
++static ItlNeko::Guard itlNekoGuard;
++static ItlNeko::Bssid itlNekoBssid = {{}, 0, -1};
++static bool itlNekoFilterSent, itlNekoBssidApplied;   // what the last listener MAC_CONFIG / link 1 LINK_CONFIG carried
++static bool itlNekoLinkActive[4];                     // per AWDL link: active as the last LINK_CONFIG left it
++static int itlNekoLinkGen = -1;
++static uint32_t itlNekoMacSends, itlNekoResends, itlNekoPhyReleases, itlNekoPhyRestores, itlNekoPhyErrors,
++    itlNekoBssidSets, itlNekoBssidClears, itlNekoBssidErrors, itlNekoRxUcast;
+ // true when any non-Wi-Fi Ethernet controller reports IOLinkStatus valid|active (kIONetworkLinkValid|Active = 3).
+ // Runs on the systq task thread (the same thread publishes registry properties), never from an interrupt.
+ static bool itlWiredLinkActive()
+@@ -877,6 +893,9 @@
+     }
+     return itlAudit;
+ }
++static inline bool itlNekoRx() { return itlAuditBits() & kItlAuditNekoRx; }
++static inline bool itlNekoBssidOn() { return (itlAuditBits() & (kItlAuditNekoRx | kItlAuditNekoBssid)) ==
++                                             (kItlAuditNekoRx | kItlAuditNekoBssid); }
+ static inline bool itlGuard() { return (itlAuditBits() & kItlAuditSleepGuard) && itlHalDown; }
+ // For AirportItlwmV2.cpp (the AW-start timer lives there).
+ bool itlAuditSleepGuardOn() { return itlAuditBits() & kItlAuditSleepGuard; }
+@@ -888,7 +907,7 @@
+ #endif
+ static bool itlAuditSerialize(void *, void *, OSSerialize *serializer)
+ {
+-    char text[760];
++    char text[1100];
+     snprintf(text, sizeof(text),
+              "itlaudit 0x%x (sleepguard %d pollfix %d rxtrim %d psm %d psmawdl %d aspm %d sleeppg %d amsdurx %d "
+              "ethwin %d); router A-MSDU subframes %u max idx %u; wired link %d (checks %u, changes %u), AWDL windows "
+@@ -899,6 +918,8 @@
+              "; roam %d: roam scans %u, leaves for a stronger node %u (last: RSSI %d -> %d dB, ch %d -> %d)"
+ #endif
+              "; demandwin %d: awdl0 frames %u, peer traffic registrations %u, periods %u, open ticks %u, now %d"
++             "; nekorx %d: filter %s (MAC sends %u, resends %u, router trips %u), phy releases %u restores %u "
++             "errors %u; nekobssid %d: sessions %d, now %d (sets %u, clears %u, errors %u), ucast rx %u"
+              ,
+              itlAudit, !!(itlAudit & kItlAuditSleepGuard), !!(itlAudit & kItlAuditPollFix), !!(itlAudit & kItlAuditRxTrim),
+              !!(itlAudit & kItlAuditPsm), !!(itlAudit & kItlAuditPsmAwdl), !!(itlAudit & kItlAuditAspm),
+@@ -913,6 +934,10 @@
+ #endif
+              , !!(itlAudit & kItlAuditDemandWin), itlDemandCount[0], itlDemandCount[1], itlDemandStarts,
+              itlDemandOpenTicks, int(itlDemandOpen)
++             , int(itlNekoRx()), itlNekoFilterSent ? "ctl|grp|beacon" : "grp", itlNekoMacSends, itlNekoResends,
++             itlNekoGuard.trips, itlNekoPhyReleases, itlNekoPhyRestores, itlNekoPhyErrors, int(itlNekoBssidOn()),
++             int(itlNekoBssid.any()), int(itlNekoBssidApplied), itlNekoBssidSets, itlNekoBssidClears,
++             itlNekoBssidErrors, itlNekoRxUcast
+              );
+     OSString *str = OSString::withCString(text);
+     if (!str)
+@@ -12101,6 +12126,8 @@
+         }
+         if (lvl) {
+             const int rgen = sc->sc_generation;
++            if (itlNekoRx())
++                itlNekoGuard.trip(rnow);   // wifiperf5: back the listener filter off (the MAC send below carries it)
+             awdlInfraRecover33LastLevel = lvl;
+             awdlInfraRecover33LastUS = rnow;
+             if (awdlPromiscGate32On && awdlPromiscGate32.allowed())
+@@ -12162,6 +12189,8 @@
+     // -itlawdlfixdfs2: park the listener's own-channel link and open its windows.
+     if (awdlFixDfs2 && running && !awdlStopping)
+         that->awdlFixDfs2Tick(sc);
++    if (itlNekoRx() && running && !awdlStopping)
++        that->awdlNekoTick(sc);
+     // awdl22 itlawdlinfrawd: the router link dead while associated -> take AirDrop pieces away, one per trip
+     if (awdlInfraWd22Max && !awdlStopping) {
+         const uint64_t wdNow = awdlUptimeUS();
+@@ -15949,6 +15978,10 @@
+         }
+         else if (awdlFrame && (cf[0] & 0x0c) == 0x08) {
+             ++awdlCoexAwdlData;
++            if (itlNekoRx() && !(cf[4] & 1) && awdlCoexAddrKnown && ItlAWDL::sameAddress(cf + 4, awdlCoexAddr)) {
++                ++itlNekoRxUcast;   // wifiperf5: unicast AWDL data to us (0x1000 keeps the BSSID while it flows)
++                itlNekoBssid.data(awdlUptimeUS());
++            }
+             if (awdlSlotDiag) {
+                 const bool group = cf[4] & 1;
+                 const bool toUs = !group && awdlCoexAddrKnown && ItlAWDL::sameAddress(cf + 4, awdlCoexAddr);
+@@ -18098,11 +18131,54 @@
+     return iwx_send_cmd_pdu(sc, IWX_PHY_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+ }
+ 
++/* AWDL MAC/binding contexts on MLD firmware: per-MAC link state (link id = MAC id). */
++#define IWX_AWDL_MLD_MACS 4
++static int awdlMldLinkPhy[IWX_AWDL_MLD_MACS] = { -1, -1, -1, -1 };   /* PHY id of the MAC's link, -1 none */
++static int awdlMldLinkGen = -1;
++static uint32_t awdlMldActivateMask();
++
+ int ItlIwx::
+ iwx_phy_ctxt_cmd(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
+                  uint8_t chains_static, uint8_t chains_dynamic, uint32_t action,
+                  uint32_t apply_time)
+ {
++    // wifiperf5 0x800 rule 3: active AWDL links on this PHY go down before the MODIFY and come back after it
++    // (the firmware refuses a PHY change under an active link). Outermost call only (the wide-80 retry recurses).
++    static int nekoDepth;
++    if (itlNekoRx() && ctxt && action == IWX_FW_CTXT_ACTION_MODIFY && !nekoDepth && iwx_use_mld_api(sc) &&
++        itlNekoLinkGen == sc->sc_generation && awdlMldLinkGen == sc->sc_generation) {
++        const int gen = sc->sc_generation;
++        auto setActive = [&](unsigned m, bool on) {
++            return iwx_awdl_mld_link(sc, m, awdlMldLinkPhy[m], IWX_FW_CTXT_ACTION_MODIFY, on ? 1 : 0,
++                                     on ? awdlMldActivateMask() : uint32_t(IWX_LINK_CONTEXT_MODIFY_ACTIVE));
++        };
++        int relErr = 0;
++        const uint32_t released = ItlNeko::release(itlNekoLinkActive, awdlMldLinkPhy, IWX_AWDL_MLD_MACS,
++                                                   int(ctxt->id), setActive, &relErr);
++        if (gen != sc->sc_generation)
++            return ECANCELED;
++        // An AWDL PHY is not changed under a link that may still be active (its callers treat that as a failed move);
++        // the station's PHY change goes ahead anyway: the router link comes first.
++        const bool stationPhy = sc->sc_ic.ic_bss && ((struct iwx_node *)sc->sc_ic.ic_bss)->in_phyctxt == ctxt;
++        if (relErr)
++            ++itlNekoPhyErrors;
++        if (relErr && !stationPhy) {
++            (void)ItlNeko::restore(released, IWX_AWDL_MLD_MACS, setActive);
++            return relErr;
++        }
++        if (released)
++            ++itlNekoPhyReleases;
++        ++nekoDepth;
++        const int err = iwx_phy_ctxt_cmd(sc, ctxt, chains_static, chains_dynamic, action, apply_time);
++        --nekoDepth;
++        if (released && gen == sc->sc_generation) {
++            if (ItlNeko::restore(released, IWX_AWDL_MLD_MACS, setActive))
++                ++itlNekoPhyErrors;
++            else
++                ++itlNekoPhyRestores;
++        }
++        return err;
++    }
+     XYLog("%s\n", __FUNCTION__);
+     awdlPhyBuildingId = ctxt ? int(ctxt->id) : -1;
+     struct ieee80211com *ic = &sc->sc_ic;
+@@ -23705,6 +23781,13 @@
+         err = iwx_send_cmd_pdu_status(sc,
+             iwx_cmd_id(IWX_RX_BAID_ALLOCATION_CONFIG_CMD, IWX_DATA_PATH_GROUP, 0),
+             sizeof(b), &b, &baid);
++        if (!err) {   // wifiperf5 0x1000: the receive sessions AWDL's peers have open
++            itlNekoBssid.sync(sc->sc_generation);
++            if (mask & IWX_STA_MODIFY_ADD_BA_TID)
++                itlNekoBssid.added(cmd->sta_id, cmd->add_immediate_ba_tid, awdlUptimeUS());
++            else
++                itlNekoBssid.removed(cmd->sta_id, cmd->remove_immediate_ba_tid);
++        }
+         if (status) {
+             *status = okStatus;
+             if (!err && (mask & IWX_STA_MODIFY_ADD_BA_TID) && baid < 0x80)
+@@ -23845,15 +23928,14 @@
+     struct iwx_sta_remove_cmd r = { .sta_id = htole32(rm->sta_id) };
+     const int err = iwx_send_cmd_pdu(sc, iwx_cmd_id(IWX_STA_REMOVE_CMD,
+         IWX_MAC_CONF_GROUP, 0), flags, sizeof(r), &r);
++    itlNekoBssid.gone(rm->sta_id);   // wifiperf5: its sessions went with it
+     awdlFixDfs2HoldEnd(sc, fixDfs2Hold);
+     return err;
+ }
+ 
+ 
+ /* AWDL MAC/binding contexts on MLD firmware: per-MAC link state (link id = MAC id). */
+-#define IWX_AWDL_MLD_MACS 4
+-static int awdlMldLinkPhy[IWX_AWDL_MLD_MACS] = { -1, -1, -1, -1 };   /* PHY id of the MAC's link, -1 none */
+-static int awdlMldLinkGen = -1;
++/* (IWX_AWDL_MLD_MACS, awdlMldLinkPhy, awdlMldLinkGen: defined above iwx_phy_ctxt_cmd, wifiperf5) */
+ static uint8_t awdlMldMacAddr[IWX_AWDL_MLD_MACS][ETHER_ADDR_LEN];
+ /* awdl16 -itlawdlrxdiag: the MLD filter flags and MAC type of the last MAC_CONFIG ADD/MODIFY the firmware took. */
+ static uint32_t awdlMldMacFilterSent[IWX_AWDL_MLD_MACS], awdlMldMacTypeSent[IWX_AWDL_MLD_MACS];
+@@ -23998,6 +24080,15 @@
+             cmd.short_slot = htole32(1);   // mac80211 use_short_slot is always set on 5 GHz
+         ++awdlFix5Links;
+     }
++    // wifiperf5 0x800: the listener's link carries no BSSID; 0x1000: AWDL's only while a receive session has data.
++    const bool nekoBssid = itlNekoBssidOn() && itlNekoBssid.want(awdlUptimeUS());
++    if (itlNekoRx() && mac == kAwdlCoexMacId && action != IWX_FW_CTXT_ACTION_REMOVE) {
++        static const uint8_t kAwdlBssid[ETHER_ADDR_LEN] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
++        if (nekoBssid)
++            IEEE80211_ADDR_COPY(cmd.ibss_bssid_addr, kAwdlBssid);
++        else
++            memset(cmd.ibss_bssid_addr, 0, sizeof(cmd.ibss_bssid_addr));
++    }
+     if (mac == kAwdlCoexMacId && awdlMacType31 == IWX_FW_MAC_TYPE_GO && action != IWX_FW_CTXT_ACTION_REMOVE) {
+         // awdl49: a group owner's link (iwlmld link.c: bi, dtim_interval = bi * dtim period, BSSID = own address)
+         cmd.bi = htole32(100);
+@@ -24021,6 +24112,18 @@
+     }
+     const int err = iwx_send_cmd_pdu(sc, iwx_cmd_id(IWX_LINK_CONFIG_CMD, IWX_MAC_CONF_GROUP, 0),
+                                      0, sizeof(cmd), &cmd);
++    if (!err && mac < IWX_AWDL_MLD_MACS) {   // wifiperf5: the link's active state, for the PHY-change release
++        if (itlNekoLinkGen != sc->sc_generation) {
++            memset(itlNekoLinkActive, 0, sizeof(itlNekoLinkActive));
++            itlNekoLinkGen = sc->sc_generation;
++        }
++        if (action != IWX_FW_CTXT_ACTION_MODIFY)
++            itlNekoLinkActive[mac] = false;
++        else if (modifyMask & IWX_LINK_CONTEXT_MODIFY_ACTIVE)
++            itlNekoLinkActive[mac] = active != 0;
++        if (mac == kAwdlCoexMacId && action != IWX_FW_CTXT_ACTION_REMOVE)
++            itlNekoBssidApplied = itlNekoRx() && nekoBssid;
++    }
+     // The firmware takes local_link_addr on ADD, and on MODIFY only while the link is and stays inactive.
+     if (!err && mac < IWX_AWDL_MLD_MACS &&
+         (action == IWX_FW_CTXT_ACTION_ADD || (action == IWX_FW_CTXT_ACTION_MODIFY && !active && !modifyMask)))
+@@ -24120,6 +24223,8 @@
+         IEEE80211_ADDR_COPY(cmd.local_mld_addr, mac->node_addr);
+         IEEE80211_ADDR_COPY(awdlMldMacAddr[id], mac->node_addr);
+         cmd.filter_flags = htole32(awdlMldFilter(le32toh(mac->filter_flags)));
++        if (itlNekoRx())   // wifiperf5 0x800: rule 1, for every AWDL MAC (also the channel-6 handle)
++            cmd.filter_flags = htole32(ItlNeko::mldFilter(le32toh(cmd.filter_flags)));
+         if (le32toh(cmd.mac_type) == IWX_FW_MAC_TYPE_P2P_DEVICE && awdlP2pDisc43) {   // awdl43: is_disc_extended
+             const uint32_t one = htole32(1);
+             memcpy(&cmd.client, &one, sizeof(one));
+@@ -25117,6 +25222,16 @@
+             promiscWanted = false;
+             ++awdlNoPromisc43Strips;
+         }
++        // wifiperf5 0x800: never PROMISC; CONTROL_AND_MGMT lets AWDL's action frames (foreign BSSID) through
++        // (nekodrop Bz). GRP only while the router guard backs off.
++        if (itlNekoRx() && iwx_use_mld_api(sc) && le32toh(mac.mac_type) == IWX_FW_MAC_TYPE_LISTENER) {
++            const bool on = itlNekoGuard.filterOn(awdlUptimeUS());
++            mac.filter_flags = htole32(on ? IWX_MAC_FILTER_IN_CONTROL_AND_MGMT | IWX_MAC_FILTER_ACCEPT_GRP |
++                                       IWX_MAC_FILTER_IN_BEACON : IWX_MAC_FILTER_ACCEPT_GRP);
++            promiscWanted = false;
++            itlNekoFilterSent = on;
++            ++itlNekoMacSends;
++        }
+     }
+     // The state is recorded only once the firmware has taken the command. A failure leaves it unknown, and
+     // the RX isolation then treats the listener as promiscuous until a later command succeeds.
+@@ -25163,6 +25278,40 @@
+         awdlCoexPromiscUncertain = true;
+     }
+     return result;
++}
++
++// wifiperf5 0x800/0x1000, from the coex TX task: the listener's filter again once a router-guard back-off ends, and
++// AWDL's BSSID on an active listener link when the receive-session rule flips (an inactive link takes it when it is
++// next activated: every LINK_CONFIG for link 1 carries the current rule). A failed command is not retried per tick.
++void ItlIwx::
++awdlNekoTick(struct iwx_softc *sc)
++{
++    const int gen = sc->sc_generation;
++    if (!iwx_use_mld_api(sc) || !awdlCoexAdded || awdlCoexGeneration != gen)
++        return;
++    const uint64_t now = awdlUptimeUS();
++    const uint32_t type = awdlMacType31 ? awdlMacType31 : uint32_t(IWX_FW_MAC_TYPE_LISTENER);
++    if (type == IWX_FW_MAC_TYPE_LISTENER && itlNekoGuard.filterOn(now) != itlNekoFilterSent) {
++        ++itlNekoResends;
++        (void)awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_MODIFY);
++        if (gen != sc->sc_generation)
++            return;
++    }
++    if (!itlNekoBssidOn())
++        return;
++    itlNekoBssid.sync(gen);
++    const bool want = itlNekoBssid.want(now);
++    if (want == itlNekoBssidApplied || itlNekoLinkGen != gen || !itlNekoLinkActive[kAwdlCoexMacId] ||
++        awdlMldLinkGen != gen || awdlMldLinkPhy[kAwdlCoexMacId] < 0)
++        return;
++    const int err = iwx_awdl_mld_link(sc, kAwdlCoexMacId, awdlMldLinkPhy[kAwdlCoexMacId], IWX_FW_CTXT_ACTION_MODIFY, 1,
++                                      IWX_LINK_CONTEXT_MODIFY_RATES_INFO);
++    if (err) {
++        ++itlNekoBssidErrors;
++        itlNekoBssidApplied = want;
++    } else {
++        ++(want ? itlNekoBssidSets : itlNekoBssidClears);
++    }
+ }
+ 
+ // The listener's own channel. Apple's AWDL uses 149 or 44 on 5 GHz, and each phone picks one by its own rules
+diff -ruN -x build -x *.pyc -x __pycache__ wifi-perf4-demand/itlwm/hal_iwx/ItlIwx.hpp wifi-perf5-nekorx/itlwm/hal_iwx/ItlIwx.hpp
+--- wifi-perf4-demand/itlwm/hal_iwx/ItlIwx.hpp	2026-12-16 18:10:04
++++ wifi-perf5-nekorx/itlwm/hal_iwx/ItlIwx.hpp	2026-12-17 01:53:05
+@@ -507,6 +507,7 @@
+     void   awdlCoexRetarget(struct iwx_softc *);
+     bool   awdlFixDfsCheck(struct iwx_softc *);
+     void   awdlFixDfs2Tick(struct iwx_softc *);
++    void   awdlNekoTick(struct iwx_softc *);   // wifiperf5 0x800/0x1000
+     int    awdlFixDfs2SetLink(struct iwx_softc *, bool);
+     int    awdlFixDfs2Open(struct iwx_softc *, uint64_t);
+     void   awdlFixDfs2Close(struct iwx_softc *, bool);
+diff -ruN -x build -x *.pyc -x __pycache__ wifi-perf4-demand/tests/itl_nekorx.cpp wifi-perf5-nekorx/tests/itl_nekorx.cpp
+--- wifi-perf4-demand/tests/itl_nekorx.cpp	1970-01-01 08:00:00
++++ wifi-perf5-nekorx/tests/itl_nekorx.cpp	2026-12-17 01:52:03
+@@ -0,0 +1,83 @@
++// wifiperf5 nekorx (include/ItlNekoRx.hpp): filter, router guard, BSSID rule, link release around a PHY change.
++#include <ItlNekoRx.hpp>
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++
++using namespace ItlNeko;
++
++// A model of the firmware's rule: PHY_CONTEXT MODIFY is refused while an active link sits on that PHY.
++struct Fw {
++    bool active[4];
++    int phy[4];
++    unsigned cmds, failNext;
++    int setActive(unsigned m, bool on)
++    {
++        ++cmds;
++        if (failNext && !--failNext) return 5;
++        active[m] = on;
++        return 0;
++    }
++    int phyModify(int id) const
++    {
++        for (unsigned m = 0; m < 4; ++m)
++            if (active[m] && phy[m] == id) return 22;
++        return 0;
++    }
++};
++
++int main()
++{
++    // 1. never PROMISC; the listener's filter as nekodrop's Bz MAC_CONFIG
++    assert(kListenerFilter == 0xe);
++    assert(mldFilter(0x1f) == 0x1e);
++    assert(mldFilter(kListenerFilter) == kListenerFilter);
++
++    // guard: each router recovery backs off 60 s; the third ends it for the boot
++    const uint64_t S = 1000000;
++    Guard g; memset(&g, 0, sizeof(g));
++    assert(g.filterOn(1));
++    g.trip(10 * S);
++    assert(!g.filterOn(10 * S) && !g.filterOn(69 * S) && g.filterOn(70 * S));
++    g.trip(100 * S); g.trip(200 * S);
++    assert(!g.filterOn(1000 * S));
++
++    // 2. BSSID only while a receive session is open and carried data in the last 3 s
++    Bssid b; memset(&b, 0, sizeof(b)); b.gen = -1;
++    b.sync(7);
++    assert(!b.want(1 * S));
++    b.added(4, 0, 10 * S);
++    assert(b.want(10 * S) && b.want(12 * S) && !b.want(13 * S));
++    b.data(20 * S);
++    assert(b.want(22 * S));
++    b.removed(4, 0);
++    assert(!b.want(22 * S));
++    b.added(5, 6, 30 * S); b.gone(5);
++    assert(!b.any());
++    b.added(6, 1, 40 * S);
++    b.sync(8);                                   // firmware restart: sessions gone
++    assert(!b.any() && !b.want(40 * S));
++    b.added(99, 1, 1); b.added(1, 16, 1);        // out of range: ignored
++    assert(!b.any());
++
++    // 3. release before the PHY change, restore after; other PHYs and the station's link untouched
++    Fw fw; memset(&fw, 0, sizeof(fw));
++    fw.active[0] = true; fw.phy[0] = 1;          // the station's link: never released here
++    fw.active[1] = true; fw.phy[1] = 1;
++    fw.active[2] = true; fw.phy[2] = 2;
++    fw.phy[3] = 1;                               // inactive: nothing to do
++    auto set = [&](unsigned m, bool on) { return fw.setActive(m, on); };
++    int err = -1;
++    uint32_t r = release(fw.active, fw.phy, 4, 1, set, &err);
++    assert(!err && r == 0x2 && !fw.active[1] && fw.active[2] && fw.active[0]);
++    fw.active[0] = false;                        // model only: the station's PHY is a different one in the driver
++    assert(fw.phyModify(1) == 0);
++    fw.active[0] = true;
++    assert(restore(r, 4, set) == 0 && fw.active[1] && fw.cmds == 2);
++    // a failed deactivation is reported and not restored
++    fw.failNext = 1;
++    r = release(fw.active, fw.phy, 4, 1, set, &err);
++    assert(err == 5 && r == 0 && fw.active[1]);
++    puts("itl_nekorx ok");
++    return 0;
++}
+diff -ruN -x build -x *.pyc -x __pycache__ wifi-perf4-demand/tools/build.py wifi-perf5-nekorx/tools/build.py
+--- wifi-perf4-demand/tools/build.py	2026-12-17 01:40:56
++++ wifi-perf5-nekorx/tools/build.py	2026-12-17 01:53:36
+@@ -13,7 +13,7 @@
+ NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.0'
+ # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
+ TARGETS={
+-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf4',skip=('macOS15','macOS14','macOS13')),
++    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf5',skip=('macOS15','macOS14','macOS13')),
+     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.7.0-beta.4-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
+     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.7.0-beta.4-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),
+diff -ruN -x build -x *.pyc -x __pycache__ wifi-perf4-demand/tools/test_awdl.py wifi-perf5-nekorx/tools/test_awdl.py
+--- wifi-perf4-demand/tools/test_awdl.py	2026-12-16 00:26:29
++++ wifi-perf5-nekorx/tools/test_awdl.py	2026-12-17 01:52:11
+@@ -7,7 +7,7 @@
+ 
+ root = Path(__file__).resolve().parents[1]
+ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-tests-") as directory:
+-    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_observation", "awdl_regulatory", "awdl_tx_burst", "awdl_peer_schedule", "awdl_peer_slots", "awdl_amsdu", "awdl_channel_mix", "awdl_airtime", "awdl_rx_dup", "awdl_sched_restart", "awdl_slot_diag", "awdl_frame_dump", "awdl_ba_tx_rules", "awdl_listener_width", "awdl_chain_rssi", "awdl_session_follow", "awdl_exec_plan", "awdl_peer_cache", "awdl_cache_stations", "awdl_election", "awdl_follow_windows", "awdl_follow_extras", "awdl_fixdfs2_roc", "awdl_rx_diag16", "awdl_pkt_diag17", "awdl_sui_bump18", "awdl_rx_pad19", "awdl_svc_multi19", "awdl_amsdu20", "awdl_mcast_rep21", "awdl_mdns_qu22", "awdl_infra_wd22", "awdl_narrow24", "awdl_promisc_gate31", "awdl_promisc_gate32", "awdl_infra_recover33", "awdl_activity34", "awdl_cfg37", "awdl_session38", "awdl_session39", "awdl_build_guard", "btleadv_hci", "btleadv_verify", "btleadv_advlog", "btleadv_kcsymbol", "btleadv_irk", "eapol_key_length", "ptk_derive", "wcl_transition", "wcl_sae", "wcl_scan_ssid", "wcl_hidden_ssid", "wcl_scan_diag", "wcl_6ghz", "he_6ghz", "infra_perf", "qos_guard", "counted_copy", "scan_cursor", "infra_report", "native_scan"):
++    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_observation", "awdl_regulatory", "awdl_tx_burst", "awdl_peer_schedule", "awdl_peer_slots", "awdl_amsdu", "awdl_channel_mix", "awdl_airtime", "awdl_rx_dup", "awdl_sched_restart", "awdl_slot_diag", "awdl_frame_dump", "awdl_ba_tx_rules", "awdl_listener_width", "awdl_chain_rssi", "awdl_session_follow", "awdl_exec_plan", "awdl_peer_cache", "awdl_cache_stations", "awdl_election", "awdl_follow_windows", "awdl_follow_extras", "awdl_fixdfs2_roc", "awdl_rx_diag16", "awdl_pkt_diag17", "awdl_sui_bump18", "awdl_rx_pad19", "awdl_svc_multi19", "awdl_amsdu20", "awdl_mcast_rep21", "awdl_mdns_qu22", "awdl_infra_wd22", "awdl_narrow24", "awdl_promisc_gate31", "awdl_promisc_gate32", "awdl_infra_recover33", "awdl_activity34", "awdl_cfg37", "awdl_session38", "awdl_session39", "awdl_build_guard", "btleadv_hci", "btleadv_verify", "btleadv_advlog", "btleadv_kcsymbol", "btleadv_irk", "eapol_key_length", "ptk_derive", "wcl_transition", "wcl_sae", "wcl_scan_ssid", "wcl_hidden_ssid", "wcl_scan_diag", "wcl_6ghz", "he_6ghz", "infra_perf", "itl_nekorx", "qos_guard", "counted_copy", "scan_cursor", "infra_report", "native_scan"):
+         output = Path(directory) / name
+         subprocess.run([
+             "xcrun", "clang++", "-std=c++14",

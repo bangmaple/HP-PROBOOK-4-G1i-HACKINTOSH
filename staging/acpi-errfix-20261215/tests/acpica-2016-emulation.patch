@@ -1,0 +1,55 @@
+diff -ru /Users/bangmaple/hackintosh/downloads/acpica-2016/acpica-R09_30_16/source/components/executer/exfldio.c acpica-2016/source/components/executer/exfldio.c
+--- /Users/bangmaple/hackintosh/downloads/acpica-2016/acpica-R09_30_16/source/components/executer/exfldio.c	2016-09-30 23:41:27
++++ acpica-2016/source/components/executer/exfldio.c	2026-12-15 14:42:56
+@@ -113,6 +113,7 @@
+  *
+  *****************************************************************************/
+ 
++#include <stdlib.h>
+ #include "acpi.h"
+ #include "accommon.h"
+ #include "acinterp.h"
+@@ -374,6 +375,29 @@
+ 
+     /* Invoke the appropriate AddressSpace/OpRegion handler */
+ 
++    /* acpi-errfix emulation (env AE_APPLE_EC8=1): Apple's AppleACPIEC handler
++     * (before ECEnabler routes it) rejects EC field units wider than 8 bits
++     * with AE_BAD_PARAMETER. Emulate that so the boot-log chain reproduces. */
++    if (RgnDesc->Region.SpaceId == ACPI_ADR_SPACE_EC &&
++        ObjDesc->CommonField.BitLength > 8 && getenv ("AE_APPLE_EC8") &&
++        getenv ("AE_APPLE_EC8")[0] == '2')
++    {
++        /* survey mode: report the wide EC access, then perform it */
++        ACPI_WARNING ((AE_INFO, "EC8-SURVEY %s field %u bits at EC offset 0x%X",
++            Function == ACPI_READ ? "read" : "write", ObjDesc->CommonField.BitLength,
++            (UINT32) (RgnDesc->Region.Address + RegionOffset)));
++        Status = AcpiEvAddressSpaceDispatch (RgnDesc, ObjDesc,
++            Function, RegionOffset,
++            ACPI_MUL_8 (ObjDesc->CommonField.AccessByteWidth), Value);
++    }
++    else if (RgnDesc->Region.SpaceId == ACPI_ADR_SPACE_EC &&
++        ObjDesc->CommonField.BitLength > 8 && getenv ("AE_APPLE_EC8"))
++    {
++        Status = AE_BAD_PARAMETER;
++        ACPI_EXCEPTION ((AE_INFO, Status, "Returned by Handler for [%s] (emulated AppleACPIEC, field %u bits)",
++            AcpiUtGetRegionName (RgnDesc->Region.SpaceId), ObjDesc->CommonField.BitLength));
++    }
++    else
+     Status = AcpiEvAddressSpaceDispatch (RgnDesc, ObjDesc,
+         Function, RegionOffset,
+         ACPI_MUL_8 (ObjDesc->CommonField.AccessByteWidth), Value);
+diff -ru /Users/bangmaple/hackintosh/downloads/acpica-2016/acpica-R09_30_16/source/tools/acpiexec/aemain.c acpica-2016/source/tools/acpiexec/aemain.c
+--- /Users/bangmaple/hackintosh/downloads/acpica-2016/acpica-R09_30_16/source/tools/acpiexec/aemain.c	2026-12-15 00:48:50
++++ acpica-2016/source/tools/acpiexec/aemain.c	2026-12-15 14:42:12
+@@ -559,6 +559,10 @@
+      */
+     Status = AcpiInitializeSubsystem ();
+     ACPI_CHECK_OK (AcpiInitializeSubsystem, Status);
++    if (getenv ("AE_OSI_DARWIN"))   /* acpi-errfix: _OSI ("Darwin") true from table load on, as on macOS */
++    {
++        AcpiInstallInterface ("Darwin");
++    }
+     if (ACPI_FAILURE (Status))
+     {
+         goto ErrorExit;

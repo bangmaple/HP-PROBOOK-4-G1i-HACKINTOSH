@@ -1,0 +1,169 @@
+--- a/gpu/xkpi/src/i915/xg_display_hook.c	2026-12-15 04:35:36
++++ b/gpu/xkpi/src/i915/xg_display_hook.c	2026-12-15 16:54:13
+@@ -2932,11 +2932,131 @@
+ 		snprintf(line, sizeof(line), "kms: X1 commit %s pipe %c %dx%d@%d clock %d kHz%s failed: %d", conn->base.name,
+ 		    pipe_name(crtc->pipe), m->hdisplay, m->vdisplay, drm_mode_vrefresh(m), m->clock,
+ 		    audio ? " with audio (A2)" : "", ret);
++	xg_disp_line(display, line);
++	drm_atomic_state_put(state);
++	drm_modeset_drop_locks(&ctx);
++	drm_modeset_acquire_fini(&ctx);
++	return (ret);
++}
++
++#include "intel_fifo_underrun.h"	/* X2: pipe A underrun check after the X1 commit */
++#include "skl_universal_plane_regs.h"	/* X2: PLANE_BUF_CFG */
++
++/*
++ * X2 (extdisp-fix-20261215): the X1 commit is the first non-modeset plane update pipe A gets in a boot (adding pipe B
++ * shrinks pipe A's DDB, so i915 re-commits A's planes; A1/colour commits come later and are scaled or colour-only).
++ * With display.params.enable_dsb at its default i915 writes that update through the DSB and completes A's flip_done
++ * from the DSB interrupt.  On this machine that never came: "[CRTC:82:pipe A] flip_done timed out" after 10 s, A's
++ * new DDB/watermarks not on the registers, "CPU pipe A FIFO underrun", eDP dark (16:40 boot, 2026-12-15).  The colour
++ * path already turns the DSB off before its commits; X2 does the same before the X1 commit, so A is updated by MMIO
++ * under vblank evasion and its flip_done comes from the vblank interrupt.  X2 also resets pipe B's vblank state (K1
++ * skips intel_modeset_setup_hw_state's drm_crtc_vblank_reset for the idle pipes: "vblank assertion failure").
++ * Only reached with NVRAM xegfx-disp-ext set: with the gate off none of this runs.
++ */
++static void
++xg_kms_ext_prepare(struct intel_display *display, struct intel_crtc *crtc)
++{
++	char line[160];
++	const int dsb = display->params.enable_dsb ? 1 : 0;
++
++	display->params.enable_dsb = false;
++	drm_crtc_vblank_reset(&crtc->base);	/* pipe B is off; drm_crtc_vblank_on() at its enable undoes this */
++	snprintf(line, sizeof(line), "kms: X2 prepare: DSB %d -> 0 (MMIO plane updates), pipe %c vblank reset, pipe %c underrun "
++	    "reporting %s", dsb, pipe_name(crtc->pipe), pipe_name(gXgKmsCrtc->pipe),
++	    READ_ONCE(gXgKmsCrtc->cpu_fifo_underrun_disabled) ? "off" : "on");
++	xg_disp_line(display, line);
++}
++
++/* X2: pipe B off again (connector unbound, plane off); i915 gives pipe A its whole DDB back */
++static int
++xg_kms_ext_off(struct intel_display *display, struct intel_crtc *crtc, struct intel_connector *conn)
++{
++	struct drm_modeset_acquire_ctx ctx;
++	struct drm_atomic_state *state;
++	struct intel_crtc_state *cs;
++	struct drm_connector_state *cn;
++	char line[160];
++	u64 t0 = ktime_get_ns();
++	int ret;
++
++	state = drm_atomic_state_alloc(display->drm);
++	if (state == NULL)
++		return (-ENOMEM);
++	drm_modeset_acquire_init(&ctx, 0);
++	state->acquire_ctx = &ctx;
++	to_intel_atomic_state(state)->internal = true;
++retry:
++	cs = intel_atomic_get_crtc_state(state, crtc);
++	if (IS_ERR(cs)) {
++		ret = PTR_ERR(cs);
++		goto out;
++	}
++	cn = drm_atomic_get_connector_state(state, &conn->base);
++	if (IS_ERR(cn)) {
++		ret = PTR_ERR(cn);
++		goto out;
++	}
++	ret = drm_atomic_set_crtc_for_connector(cn, NULL);
++	if (ret == 0)
++		ret = drm_atomic_set_mode_for_crtc(&cs->uapi, NULL);
++	if (ret == 0)
++		ret = xg_kms_ext_add_plane(state, crtc, NULL, NULL);
++	if (ret)
++		goto out;
++	cs->uapi.active = false;
++	ret = drm_atomic_commit(state);
++out:
++	if (ret == -EDEADLK) {
++		drm_atomic_state_clear(state);
++		drm_modeset_backoff(&ctx);
++		goto retry;
++	}
++	snprintf(line, sizeof(line), "kms: X2 pipe %c off (%s): %d in %llu us", pipe_name(crtc->pipe), conn->base.name, ret,
++	    (unsigned long long)((ktime_get_ns() - t0) / 1000));
+ 	xg_disp_line(display, line);
+ 	drm_atomic_state_put(state);
+ 	drm_modeset_drop_locks(&ctx);
+ 	drm_modeset_acquire_fini(&ctx);
+ 	return (ret);
++}
++
++/*
++ * X2: after the X1 commit, is pipe A (the eDP) still good?  Bad = the commit took over 1 s (a flip_done or commit
++ * wait timed out) or pipe A keeps underrunning (reported, re-armed once, reported again within 100 ms).  Logs both
++ * pipes' primary-plane DDB, committed state vs PLANE_BUF_CFG, so a boot log shows whether the DDB reached the hardware.
++ * Returns 0 when pipe A is fine.
++ */
++static int
++xg_kms_ext_health(struct intel_display *display, struct intel_crtc *crtc, u64 commit_us, int urep_before)
++{
++	struct intel_crtc *a = gXgKmsCrtc;
++	const struct intel_crtc_state *sa = to_intel_crtc_state(a->base.state);
++	const struct intel_crtc_state *sb = to_intel_crtc_state(crtc->base.state);
++	const enum plane_id pa = to_intel_plane(a->base.primary)->id, pb = to_intel_plane(crtc->base.primary)->id;
++	char line[256];
++	int bad = 0, under = 0;
++
++	if (commit_us > 1000000ULL)
++		bad |= 1;
++	msleep(100);
++	if (urep_before && READ_ONCE(a->cpu_fifo_underrun_disabled)) {
++		under = 1;
++		intel_set_cpu_fifo_underrun_reporting(to_i915(display->drm), a->pipe, true);
++		msleep(100);
++		if (READ_ONCE(a->cpu_fifo_underrun_disabled)) {
++			under = 2;
++			bad |= 2;
++		}
++	}
++	snprintf(line, sizeof(line), "kms: X2 health pipe %c: commit %llu us, underrun %s; ddb A %u..%u hw 0x%08x, B %u..%u "
++	    "hw 0x%08x -> %s", pipe_name(a->pipe), (unsigned long long)commit_us,
++	    !urep_before ? "not armed" : under == 0 ? "none" : under == 1 ? "once (re-armed, none since)" : "persistent",
++	    sa->wm.skl.plane_ddb[pa].start, sa->wm.skl.plane_ddb[pa].end,
++	    intel_de_read(display, PLANE_BUF_CFG(a->pipe, pa)), sb->wm.skl.plane_ddb[pb].start,
++	    sb->wm.skl.plane_ddb[pb].end, intel_de_read(display, PLANE_BUF_CFG(crtc->pipe, pb)),
++	    bad ? "BAD, rolling back" : "ok");
++	xg_disp_line(display, line);
++	return (bad);
+ }
+ 
+ /* X1: the EDID's preferred mode if pipe A's 60 Hz can be mirrored onto it, else the largest mode at <= 60 Hz */
+@@ -2987,7 +3107,8 @@
+ 		struct intel_connector *conn = to_intel_connector(dc);
+ 		struct intel_encoder *enc = intel_attached_encoder(conn);
+ 		const struct drm_display_mode *m;
+-		int live, n, edid, audio, ret;
++		int live, n, edid, audio, ret, urep;
++		u64 t0;
+ 
+ 		if (done)
+ 			break;
+@@ -3015,6 +3136,9 @@
+ 			continue;
+ 		}
+ 		mutex_lock(&gXgKmsModeLock);
++		urep = !READ_ONCE(gXgKmsCrtc->cpu_fifo_underrun_disabled);
++		xg_kms_ext_prepare(display, crtc);	/* X2 */
++		t0 = ktime_get_ns();
+ 		/* A2: with audio first; a refused audio commit falls back to the 743c6aac commit (audio off) */
+ 		audio = xg_display_audio_level() >= 2;
+ 		ret = xg_kms_ext_commit(display, crtc, conn, m, audio);
+@@ -3022,6 +3146,14 @@
+ 			audio = 0;
+ 			ret = xg_kms_ext_commit(display, crtc, conn, m, 0);
+ 		}
++		/* X2: keep the eDP: a mirror that broke pipe A is taken down again (the internal panel wins) */
++		if (ret == 0 && xg_kms_ext_health(display, crtc, (ktime_get_ns() - t0) / 1000, urep) != 0) {
++			if (xg_kms_ext_off(display, crtc, conn) == 0 && urep)
++				intel_set_cpu_fifo_underrun_reporting(to_i915(display->drm), gXgKmsCrtc->pipe, true);
++			ret = -EIO;
++			audio = 0;
++			done = 1;	/* no second connector: one try per boot */
++		}
+ 		if (ret == 0) {
+ 			gXgExtCrtc = crtc;
+ 			gXgExtConn = conn;

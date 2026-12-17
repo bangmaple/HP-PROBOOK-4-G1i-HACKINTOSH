@@ -1,0 +1,133 @@
+diff -ruN a/itlwm/hal_iwx/ItlIwx.cpp b/itlwm/hal_iwx/ItlIwx.cpp
+--- a/itlwm/hal_iwx/ItlIwx.cpp	2026-12-15 04:11:20
++++ b/itlwm/hal_iwx/ItlIwx.cpp	2026-12-15 04:11:22
+@@ -6410,13 +6410,21 @@
+     memset(&ic->ic_he_mcs_nss_supp, 0xff, sizeof(ic->ic_he_mcs_nss_supp));
+     memset(ic->ic_ppe_thres, 0, sizeof(ic->ic_ppe_thres));
+     uint8_t version = iwx_lookup_cmd_ver(sc, IWX_DATA_PATH_GROUP, IWX_STA_HE_CTXT_CMD);
++    /*
++     * -itlwm6g on MLD firmware (no STA_HE_CTXT_CMD; HE parameters travel in
++     * LINK_CONFIG and STA_CONFIG): HE only towards 6 GHz APs, where it is
++     * mandatory. 2.4/5 GHz keep the non-HE behaviour of MLD firmware.
++     */
++    ic->ic_he_6ghz_only = 0;
++    const bool mldHe6 = (version == IWX_FW_CMD_VER_UNKNOWN || version == 0) &&
++        iwx_use_mld_api(sc) && iwx_6ghz_usable(sc);
+     /* Preinit builds modecaps before media_init enables HT. Requiring HTON
+      * here would omit 11ax from the initial capability table permanently.
+      * Negotiation still requires HT and QoS on the associated node. */
+     if (!sc->sc_nvm.sku_cap_11ax_enable ||
+         !(ic->ic_userflags & IEEE80211_F_HEON) ||
+         (ic->ic_userflags & IEEE80211_F_NOVHT) ||
+-        (version != 1 && version != 2))
++        (version != 1 && version != 2 && !mldHe6))
+         return;
+     unsigned rx = iwx_num_of_ant(iwx_fw_valid_rx_ant(sc));
+     unsigned tx = iwx_num_of_ant(iwx_fw_valid_tx_ant(sc));
+@@ -6449,6 +6457,10 @@
+         ic->ic_he_mcs_nss_supp.tx_mcs_160 = ic->ic_he_mcs_nss_supp.tx_mcs_80;
+     }
+     ic->ic_flags |= IEEE80211_F_HEON;
++    if (mldHe6) {
++        ic->ic_he_6ghz_only = 1;
++        sc->sc_pcitag->setProperty("Itlwm6GHzHE", "MLD: HE for 6 GHz APs only");
++    }
+     XYLog("Experimental HE enabled: context-v%u rx80=%04x tx80=%04x width-bits=%02x\n",
+         version, le16toh(ic->ic_he_mcs_nss_supp.rx_mcs_80),
+         le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80), ic->ic_he_cap_elem.phy_cap_info[0]);
+@@ -21528,6 +21540,32 @@
+     cmd.bi = htole32(ni->ni_intval);
+     cmd.dtim_interval = htole32(ni->ni_intval * ni->ni_dtimperiod);
+ 
++    /*
++     * -itlwm6g: HE parameters of a 6 GHz BSS (only such a node can have
++     * IEEE80211_NODE_HE on MLD firmware), as Linux iwl_mvm_link_changed()
++     * fills them from the HE Operation and MU EDCA elements.
++     */
++    if ((modify_mask & IWX_LINK_CONTEXT_MODIFY_HE_PARAMS) &&
++        (ni->ni_flags & IEEE80211_NODE_HE) && ic->ic_he_6ghz_only) {
++        struct iwx_he_sta_context_cmd he;
++        uint32_t flags = 0;
++        iwx_build_he_sta(ni, &he);
++        cmd.htc_trig_based_pkt_ext = he.htc_trig_based_pkt_ext;
++        cmd.frame_time_rts_th = he.frame_time_rts_th;
++        cmd.bss_color = he.bss_color;
++        if (le32toh(he.flags) & IWX_HE_BSS_COLOR_DIS)
++            flags |= IWX_LINK_FLG_BSS_COLOR_DIS;
++        if (le32toh(he.flags) & IWX_HE_MU_EDCA_CW) {
++            flags |= IWX_LINK_FLG_MU_EDCA_CW;
++            memcpy(cmd.trig_based_txf, he.trig_based_txf, sizeof(cmd.trig_based_txf));
++        }
++        if (ni->ni_he_cap_elem.mac_cap_info[5] & IEEE80211_HE_MAC_CAP5_OM_CTRL_UL_MU_DATA_DIS_RX)
++            cmd.ul_mu_data_disable = 1;
++        cmd.flags = htole32(flags);
++        cmd.flags_mask = htole32(IWX_LINK_FLG_BSS_COLOR_DIS | IWX_LINK_FLG_MU_EDCA_CW);
++    } else
++        cmd.modify_mask &= ~htole32(IWX_LINK_CONTEXT_MODIFY_HE_PARAMS);
++
+     return iwx_send_cmd_pdu(sc, iwx_cmd_id(IWX_LINK_CONFIG_CMD,
+         IWX_MAC_CONF_GROUP, 0), 0, sizeof(cmd), &cmd);
+ #undef IWX_EXP2
+@@ -21573,6 +21611,30 @@
+             agg_size = (ni->ni_vhtcaps &
+                 IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK) >>
+                 IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT;
++        /*
++         * -itlwm6g, 6 GHz HE BSS (Linux iwl_mvm_get_sta_ampdu_dens() and
++         * iwl_mvm_mld_cfg_sta()): A-MPDU limits from the AP's HE 6 GHz Band
++         * Capabilities plus the HE exponent extension; packet extension,
++         * HTC and ACK-enabled from its HE Capabilities.
++         */
++        if ((ni->ni_flags & IEEE80211_NODE_HE) && sc->sc_ic.ic_he_6ghz_only &&
++            IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)) {
++            struct iwx_he_sta_context_cmd he;
++            mpdu_dens = ni->ni_he_6ghz_capa & 0x0007;
++            agg_size = (ni->ni_he_6ghz_capa & 0x0038) >> 3;
++            agg_size += u8_get_bits(ni->ni_he_cap_elem.mac_cap_info[3],
++                IEEE80211_HE_MAC_CAP3_MAX_AMPDU_LEN_EXP_MASK);
++            iwx_build_he_sta(ni, &he);
++            memset(cmd.pkt_ext, 7, sizeof(cmd.pkt_ext));
++            for (unsigned ss = 0; ss < 2; ss++)
++                for (unsigned bw = 0; bw < 4; bw++) {
++                    cmd.pkt_ext[ss][bw][0] = he.pkt_ext[ss][bw][0];
++                    cmd.pkt_ext[ss][bw][1] = he.pkt_ext[ss][bw][1];
++                }
++            cmd.htc_flags = he.htc_flags;
++            if (ni->ni_he_cap_elem.mac_cap_info[2] & IEEE80211_HE_MAC_CAP2_ACK_EN)
++                cmd.ack_enabled = htole32(1);
++        }
+         if (agg_size > (IWX_STA_FLG_MAX_AGG_SIZE_4M >>
+             IWX_STA_FLG_MAX_AGG_SIZE_SHIFT))
+             agg_size = IWX_STA_FLG_MAX_AGG_SIZE_4M >>
+@@ -22585,11 +22647,14 @@
+ 
+     step = IWX_MLD_STEP_RUN_LINK;
+     iwx_mld_probe(sc, step, 0);
++    // -itlwm6g: HE parameters only for an HE (6 GHz) BSS; the mask is unchanged otherwise.
+     err = iwx_mld_link_config_cmd(sc, in, IWX_FW_CTXT_ACTION_MODIFY,
+         IWX_LINK_CONTEXT_MODIFY_RATES_INFO |
+         IWX_LINK_CONTEXT_MODIFY_PROTECT_FLAGS |
+         IWX_LINK_CONTEXT_MODIFY_QOS_PARAMS |
+-        IWX_LINK_CONTEXT_MODIFY_BEACON_TIMING, 1);
++        IWX_LINK_CONTEXT_MODIFY_BEACON_TIMING |
++        ((in->in_ni.ni_flags & IEEE80211_NODE_HE) && sc->sc_ic.ic_he_6ghz_only ?
++         IWX_LINK_CONTEXT_MODIFY_HE_PARAMS : 0), 1);
+     if (err)
+         goto fail;
+ 
+diff -ruN a/itlwm/hal_iwx/if_iwxreg.h b/itlwm/hal_iwx/if_iwxreg.h
+--- a/itlwm/hal_iwx/if_iwxreg.h	2026-12-15 04:11:20
++++ b/itlwm/hal_iwx/if_iwxreg.h	2026-12-15 04:11:22
+@@ -4921,6 +4921,12 @@
+ #define IWX_LINK_CONTEXT_MODIFY_BSS_COLOR_DISABLE (1 << 6)
+ #define IWX_LINK_CONTEXT_MODIFY_EHT_PARAMS      (1 << 7)
+ 
++/* LINK_CONFIG flags / flags_mask (Linux enum iwl_link_ctx_flags). */
++#define IWX_LINK_FLG_BSS_COLOR_DIS      (1 << 0)
++#define IWX_LINK_FLG_MU_EDCA_CW         (1 << 1)
++#define IWX_LINK_FLG_RU_2MHZ_BLOCK      (1 << 2)
++#define IWX_LINK_FLG_NDP_FEEDBACK_ENABLED (1 << 3)
++
+ #define IWX_LINK_PROT_FLG_TGG_PROTECT   (1 << 0)
+ #define IWX_LINK_PROT_FLG_HT_PROT       (1 << 1)
+ #define IWX_LINK_PROT_FLG_FAT_PROT      (1 << 2)

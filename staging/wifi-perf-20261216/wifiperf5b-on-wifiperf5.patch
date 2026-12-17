@@ -1,0 +1,62 @@
+diff -ruN -x build -x *.pyc -x __pycache__ wifi-perf5-nekorx/itlwm/hal_iwx/ItlIwx.cpp wifi-perf5b-nekoroc/itlwm/hal_iwx/ItlIwx.cpp
+--- wifi-perf5-nekorx/itlwm/hal_iwx/ItlIwx.cpp	2026-12-17 01:56:24
++++ wifi-perf5b-nekoroc/itlwm/hal_iwx/ItlIwx.cpp	2026-12-17 02:10:18
+@@ -818,11 +818,16 @@
+ //        recovery (-itlawdlinfrarecover) backs the filter off to GRP for 60 s; after 3 it stays off (opt-in)
+ //   0x1000 wifiperf5 "nekobssid" (with 0x800): AWDL's BSSID on the listener's link only while a receive Block Ack
+ //        session is open and carried unicast data in the last 3 s (the Meteor Lake rule; opt-in)
++//   0x2000 wifiperf5b "nekoroc" (with 0x800 and -itlfixdfs2roc): each window's ROC is requested for the listener's own
++//        broadcast station (IWX_MONITOR_STA_ID on link 1, as itlfixdfs2rocsta=1) instead of an aux station, so the
++//        firmware serves link 1 in the ROC and its CONTROL_AND_MGMT|GRP|BEACON filter applies. Hardware 12-17 02:05
++//        (0xa87): aux-station ROC passed unicast to our address (10) but no group frame (0 peer AWDL action frames in
++//        215 windows): the ROC's own receive filter is not the listener's. Sync frames go to link 1's queue (opt-in)
+ enum : uint32_t {
+     kItlAuditSleepGuard = 0x01, kItlAuditPollFix = 0x02, kItlAuditRxTrim = 0x04, kItlAuditPsm = 0x08,
+     kItlAuditPsmAwdl = 0x10, kItlAuditAspm = 0x20, kItlAuditSleepPg = 0x40, kItlAuditAmsduRx = 0x80,
+     kItlAuditEthWin = 0x100, kItlAuditRoam = 0x200, kItlAuditDemandWin = 0x400, kItlAuditNekoRx = 0x800,
+-    kItlAuditNekoBssid = 0x1000,
++    kItlAuditNekoBssid = 0x1000, kItlAuditNekoRoc = 0x2000,
+     kItlAuditDefault = kItlAuditSleepGuard | kItlAuditPollFix | kItlAuditRxTrim,
+ };
+ static uint32_t itlAudit = kItlAuditDefault;
+@@ -919,7 +924,7 @@
+ #endif
+              "; demandwin %d: awdl0 frames %u, peer traffic registrations %u, periods %u, open ticks %u, now %d"
+              "; nekorx %d: filter %s (MAC sends %u, resends %u, router trips %u), phy releases %u restores %u "
+-             "errors %u; nekobssid %d: sessions %d, now %d (sets %u, clears %u, errors %u), ucast rx %u"
++             "errors %u; nekoroc %d; nekobssid %d: sessions %d, now %d (sets %u, clears %u, errors %u), ucast rx %u"
+              ,
+              itlAudit, !!(itlAudit & kItlAuditSleepGuard), !!(itlAudit & kItlAuditPollFix), !!(itlAudit & kItlAuditRxTrim),
+              !!(itlAudit & kItlAuditPsm), !!(itlAudit & kItlAuditPsmAwdl), !!(itlAudit & kItlAuditAspm),
+@@ -935,7 +940,8 @@
+              , !!(itlAudit & kItlAuditDemandWin), itlDemandCount[0], itlDemandCount[1], itlDemandStarts,
+              itlDemandOpenTicks, int(itlDemandOpen)
+              , int(itlNekoRx()), itlNekoFilterSent ? "ctl|grp|beacon" : "grp", itlNekoMacSends, itlNekoResends,
+-             itlNekoGuard.trips, itlNekoPhyReleases, itlNekoPhyRestores, itlNekoPhyErrors, int(itlNekoBssidOn()),
++             itlNekoGuard.trips, itlNekoPhyReleases, itlNekoPhyRestores, itlNekoPhyErrors,
++             int(itlNekoRx() && (itlAudit & kItlAuditNekoRoc)), int(itlNekoBssidOn()),
+              int(itlNekoBssid.any()), int(itlNekoBssidApplied), itlNekoBssidSets, itlNekoBssidClears,
+              itlNekoBssidErrors, itlNekoRxUcast
+              );
+@@ -35686,7 +35692,8 @@
+             if (PE_parse_boot_argn("itlfixdfs2rocucast", &m, sizeof(m)) && m < ItlAWDL::kRocUcastModes)
+                 awdlFixDfs2RocUcastMode = m;
+             m = 0;
+-            awdlFixDfs2RocStaListener = PE_parse_boot_argn("itlfixdfs2rocsta", &m, sizeof(m)) && m == 1;
++            awdlFixDfs2RocStaListener = (PE_parse_boot_argn("itlfixdfs2rocsta", &m, sizeof(m)) && m == 1) ||
++                (itlNekoRx() && (itlAuditBits() & kItlAuditNekoRoc));   // wifiperf5b 0x2000
+             if (awdlFixDfs2RocStaListener)
+                 awdlFixDfs2RocData = false;   // no aux queue to route to
+         }
+diff -ruN -x build -x *.pyc -x __pycache__ wifi-perf5-nekorx/tools/build.py wifi-perf5b-nekoroc/tools/build.py
+--- wifi-perf5-nekorx/tools/build.py	2026-12-17 01:53:36
++++ wifi-perf5b-nekoroc/tools/build.py	2026-12-17 02:10:18
+@@ -13,7 +13,7 @@
+ NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.0'
+ # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
+ TARGETS={
+-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf5',skip=('macOS15','macOS14','macOS13')),
++    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf5b',skip=('macOS15','macOS14','macOS13')),
+     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.7.0-beta.4-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
+     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.7.0-beta.4-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),

@@ -1,0 +1,233 @@
+--- kexts/NVRM/accel/nvrm-accel.cpp	2026-12-15 01:46:25
++++ kexts/NVRM/accel/nvrm-accel.cpp	2026-12-15 17:57:19
+@@ -103,7 +103,9 @@
+ #endif
+ // 4 NVIDIA heads (nvfbheads=4) + 1 for an Intel built-in panel (NMIntelFB, IOFBDependentIndex 4): WindowServer composites
+ // that panel on the NVIDIA card and the display-pipe copy path below writes each frame into the Intel scan-out surface.
+-static const unsigned kNvMaxFB = 5;
++static const unsigned kNvMaxFB = 6;   // X3 (extdisp-extend): head 5 = XeGfxDisplay's external XeGfxExtFramebuffer
++static const unsigned kNvCfgMaxFB = 5; // what populateAccelConfig has always told the family (unchanged by X3)
++static const unsigned kNvExtHead = 5;  // X3: the external display's head (only the XeGfx build ever fills it)
+ static unsigned gNvHeadsPublished = 0, gNvHeadsRegistered = 0;
+ static volatile SInt32 gNvPipesMade = 0;   // §32.20: display pipes made by newDisplayPipe (ours and the family's)
+ static unsigned gNvHeadsPiped = 0;
+@@ -621,14 +623,20 @@
+ // and the KMS adapter XeGfxFramebuffer (XeGfxDisplay.kext, the end state).  The adapter is a direct IOFramebuffer
+ // subclass, so neither an IONDRVFramebuffer match nor a class-name match on the old name ever sees it.  Both are ours;
+ // nothing else may become a head (an IOFramebuffer whose start never ran page-faults in getAttributeExt).
++static bool nvXeIsExtFB(IOService *s);
+ static bool xgIsXeGfxFB(IOService *s)
+ {
+-    return s && (s->metaCast("XeGfxIntelFramebuffer") || s->metaCast("XeGfxFramebuffer"));
++    return s && (s->metaCast("XeGfxIntelFramebuffer") || s->metaCast("XeGfxFramebuffer") || nvXeIsExtFB(s));
+ }
++// X3 (extdisp-extend-20261215): the external display's own framebuffer (XeGfxDisplay 0.6, NVRAM xegfx-disp-extend=1).
++// It is head 5: never head 4, never the primary framebuffer, never an M3d plane writer -- its frames take the CPU copy
++// path into its own scanout, which the core keeps on PLANE_SURF_1_B.
++static bool nvXeIsExtFB(IOService *s) { return s && s->metaCast("XeGfxExtFramebuffer"); }
+ // The class name for logs, so a log line says which display stack is up.
+ static const char *xgXeGfxFBClass(IOService *s)
+ {
+     if (!s) return "?";
++    if (nvXeIsExtFB(s)) return "XeGfxExtFramebuffer";
+     if (s->metaCast("XeGfxIntelFramebuffer")) return "XeGfxIntelFramebuffer";
+     if (s->metaCast("XeGfxFramebuffer")) return "XeGfxFramebuffer";
+     return "not a XeGfx framebuffer";
+@@ -645,7 +653,7 @@
+     // The adapter can be visible while its scanout allocator is still running.
+     // Its delayed L0 gate is published only after startS3 preparation completes;
+     // FbRegistered alone must not admit an unfinished or inert adapter.
+-    if (s->metaCast("XeGfxFramebuffer"))
++    if (s->metaCast("XeGfxFramebuffer") || nvXeIsExtFB(s))
+         return nvXePropTrue(s, "XeGfxL0Ready") ? "XeGfxL0Ready" : nullptr;
+     if (nvXePropTrue(s, "XeGfxL0Ready")) return "XeGfxL0Ready";
+     if (nvXePropTrue(s, "XeGfxFbRegistered")) return "XeGfxFbRegistered";
+@@ -720,9 +728,9 @@
+         *(uint64_t *)(p + 0x50) = 0x7FFFFFFF0000001FULL;
+         *(uint64_t *)(p + 0x58) = 0x0000000C00000000ULL;
+         *(uint32_t *)(p + 0x64) = 0x4Bu;
+-        *(uint32_t *)(p + 0x28) = kNvMaxFB;
++        *(uint32_t *)(p + 0x28) = kNvCfgMaxFB;
+         ALOG("populateAccelConfig(%p) — filled: AccelCaps=15, flags=0x30844300, maxtex=16384x16384, maxfb=%u written (cfg+0x2c left %u)",
+-             p, kNvMaxFB, *(const uint32_t *)(p + 0x2c));
++             p, kNvCfgMaxFB, *(const uint32_t *)(p + 0x2c));
+     }
+     bool      configureDevice(IOPCIDevice *pci) APPLE_KEXT_OVERRIDE { ALOG("configureDevice(%p) %04x:%04x — RM owns the card (NVRM.kext); nothing to do here yet", pci, pci ? pci->configRead16(0) : 0, pci ? pci->configRead16(2) : 0); return true; }
+     void      teardownDevice(IOPCIDevice *pci) APPLE_KEXT_OVERRIDE { ALOG("teardownDevice(%p)", pci); }
+@@ -754,6 +762,7 @@
+     IONotifier *fBootNote = nullptr;   // NMX_XEGFX: Apple's boot framebuffer on the iGPU
+     IONotifier *fXeNote = nullptr;     // NMX_XEGFX: XeGfxIntelFB's IONDRVFramebuffer subclass (Intel class name)
+     IONotifier *fKmsNote = nullptr;    // NMX_XEGFX: XeGfxDisplay's direct IOFramebuffer subclass XeGfxFramebuffer
++    IONotifier *fExtNote = nullptr;    // X3: XeGfxDisplay's XeGfxExtFramebuffer (head 5)
+     static NVAccel *gAccel;
+     IOService *fFB = nullptr;
+     IOService *volatile fFBs[kNvMaxFB] = {};
+@@ -781,7 +790,7 @@
+             // device, so for that class look up the provider chain instead.  XeGfxIntelFramebuffer keeps the exact
+             // one-hop check it has always had.
+             bool ours = false;
+-            if (newService->metaCast("XeGfxFramebuffer")) {
++            if (newService->metaCast("XeGfxFramebuffer") || nvXeIsExtFB(newService)) {
+                 IOService *p = newService->getProvider();
+                 for (int hop = 0; p && hop < 8; hop++, p = p->getProvider())
+                     if (p == me->fPCI) { ours = true; break; }
+@@ -799,6 +808,20 @@
+             ALOG("%s is not an XeGfxIntelFramebuffer -- not ours (registering it would be unsafe)", newService->getName());
+             return true;
+         }
++        // X3: the external display is head 5 -- slotted, never parked as head 4 and never the primary framebuffer
++        if (nvXeIsExtFB(newService)) {
++            newService->retain();
++            if (OSCompareAndSwapPtr(nullptr, newService, (void *volatile *)&me->fFBs[kNvExtHead])) {
++                OSBitOrAtomic(1u << kNvExtHead, &gNvHeadsPublished);
++                ALOG("%s: XeGfxExtFramebuffer slotted as head %u (registered with head 4%s)", newService->getName(),
++                     kNvExtHead, gNvAccelArmed ? "; published AFTER the arm: debug.xegfxaccelfb=1 registers it, "
++                     "WindowServer composites it after a logout" : "");
++            } else {
++                newService->release();
++                ALOG("%s: XeGfxExtFramebuffer DUPLICATE -- the first keeps head %u", newService->getName(), kNvExtHead);
++            }
++            return true;
++        }
+         ALOG("%s: %s accepted as head 4", newService->getName(), xgXeGfxFBClass(newService));
+         if (newService->metaCast("XeGfxFramebuffer")) {
+             // The KMS adapter never takes fFBs[4]/fFB on arrival: the two display stacks coexist during the M3d
+@@ -1191,7 +1214,7 @@
+         // NotReady from it means "no scanout yet" -- deliberately NOT described from the boot aperture: that fallback
+         // exists for the placeholder path only, whose behaviour must stay byte-identical.  An adapter that has not
+         // allocated its scanout leaves the pipe without a resource instead of pointing it at stale boot memory.
+-        if (nvXeIsKmsFB(fb)) return nvXeKmsScanoutInfo(fb, r);
++        if (nvXeIsKmsFB(fb) || nvXeIsExtFB(fb)) return nvXeKmsScanoutInfo(fb, r);   // X3: the ext FB answers the same v2
+ #endif
+         if (!fSymScanout) fSymScanout = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_SCANOUT);
+         IOReturn ret = fb->callPlatformFunction(fSymScanout, false, r, nullptr, nullptr, nullptr);
+@@ -1482,6 +1505,11 @@
+             if (OSDictionary *km = serviceMatching("XeGfxFramebuffer")) {
+                 fKmsNote = addMatchingNotification(gIOFirstPublishNotification, km, &NVAccel::fbPublished, this, nullptr, 0);
+                 km->release();
++            }
++            // X3: XeGfxDisplay's external-display framebuffer (its own class, head 5)
++            if (OSDictionary *xm2 = serviceMatching("XeGfxExtFramebuffer")) {
++                fExtNote = addMatchingNotification(gIOFirstPublishNotification, xm2, &NVAccel::fbPublished, this, nullptr, 0);
++                xm2->release();
+             }
+             // M4a: arm the accelerated desktop from the kernel when THIS boot asked for it (boot argument or the
+             // XeGfxBootArm property).  Without a trigger nothing changes: the manual sysctls stay the only way.
+@@ -1597,6 +1625,11 @@
+     for (unsigned i = 0; i < sizeof r; i++) ((volatile unsigned char *)&r)[i] = 0;
+     r.version = NVRM_VRAM_ABI_VERSION;
+     IOReturn ret = a->askFramebufferForScanout(&r, fb);
++#ifdef NMX_XEGFX
++    // X3: the external display (head 5) gets no framebuffer resource: its frames take the CPU copy path below, as
++    // NMIntelFB's did, so nothing ever renders or flips straight into its scanout.
++    if (head == kNvExtHead && ret == kIOReturnSuccess) r.phys = 0;
++#endif
+     if (ret == kIOReturnSuccess && r.kva && !r.phys) {
+         // Another GPU's panel (NMIntelFB on a laptop without a MUX): its scanout is Intel memory with a CPU mapping and
+         // no NVIDIA VRAM address. No vidmem may stand for it (addToAperture/getApertureMemoryDescriptor would hand
+@@ -3502,10 +3535,11 @@
+     if (gIopLastTxnEnd) nvIopStat(&gIopGapLastUs, &gIopGapMaxUs, &gIopGapSumUs, nvIopUsBetween(gIopLastTxnEnd, txnStart));
+     if (!gNvIop) return (IOReturn)0xe00002c7;
+     if (!txn) NVIOP_FAIL(kIOReturnBadArgument, "performTransaction(NULL)");
+-    nvIopColourNote(txn);   // §37.28
+     NVAccel *a = NVAccel::gAccel;
+     unsigned head = 0;
+     IOService *fb = a ? a->pipeFramebuffer(this, &head) : nullptr;
++    // §37.28: the colour state goes to pipe A's LUTs; X3: the external display's (head 5) never does
++    if (head != kNvExtHead || !fb) nvIopColourNote(txn);
+     if (!fb) NVIOP_FAIL(kIOReturnNotAttached, "no accelerator, or pipe %p drives a framebuffer that is none of ours", this);
+ 
+     IOSurface *s  = txn->getPlaneIOSurface(0, 0);
+@@ -3595,7 +3629,8 @@
+     if (ret != kIOReturnSuccess || !q.kva || q.pitch < 4 || !q.height) NVIOP_FAIL(kIOReturnNotReady, "framebuffer would not describe its scanout (0x%x kva %p pitch %u)", (unsigned)ret, q.kva, q.pitch);
+     if (w != q.width || h != q.height) NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
+ 
+-    if (!gIopXeDefer && gIopXeFlip && s && pitch == q.pitch && nvXePlaneWriteAllowed(fb) && nvAccelXeFlip(fb, head, s, w, h, pitch)) {
++    if (!gIopXeDefer && gIopXeFlip && s && head == 4 && pitch == q.pitch && nvXePlaneWriteAllowed(fb) &&
++        nvAccelXeFlip(fb, head, s, w, h, pitch)) {   // X3: only head 4 owns PLANE_SURF_1_A
+         nvAccelIopHome(fb, head);
+         nvIopStat(&gIopTxnLastUs, &gIopTxnMaxUs, &gIopTxnSumUs, nvIopUsBetween(txnStart, mach_absolute_time()));
+         gIopLastTxnEnd = mach_absolute_time();
+@@ -3603,7 +3638,7 @@
+     }
+ 
+     nvAccelIopHome(fb, head);
+-    nvAccelIopWaitVblank();
++    if (head != kNvExtHead) nvAccelIopWaitVblank();   // X3: that is pipe A's frame counter; head 5 copies at once
+     const unsigned int surfID = s ? (unsigned)s->getSurfaceID() : 0u;
+     const unsigned int frameNow = gDispMmio ? nvXeRd(NV_DISP_FRAME_COUNTER) : 0u;
+     if (gIopLastSurf && surfID == gIopLastSurf) OSAddAtomic64(1, &gCntIopSurfRepeat);
+@@ -3752,7 +3787,8 @@
+             "bit i = head i's framebuffer was handed to the display machine (found_framebuffer)");
+ SYSCTL_UINT(_debug, OID_AUTO, nvaccel_heads_piped, CTLFLAG_RD | CTLFLAG_LOCKED, &gNvHeadsPiped, 0,
+             "bit i = head i has a display pipe that drives ITS OWN framebuffer (pipe+0x98 read back)");
+-static_assert(kNvMaxFB == 5, "kNvMaxFB changed: add debug.xegfxaccel_iop_ok_h<i> for every new head");
++NVACCEL_CNT(nvaccel_iop_ok_h5,        gCntIopOkHead[5],   "X3: frames copied to head 5 (the external display, XeGfxExtFramebuffer)");
++static_assert(kNvMaxFB == 6, "kNvMaxFB changed: add debug.xegfxaccel_iop_ok_h<i> for every new head");
+ NVACCEL_CNT(nvaccel_iop_fail,         gCntIopFail,        "K3: transactions refused (see the capped iop: log lines)");
+ NVACCEL_CNT(nvaccel_iop_empty,        gCntIopEmpty,       "K3: transactions with no plane (gamma/options only)");
+ NVACCEL_CNT(nvaccel_iop_src_res,      gCntIopSrcRes,      "K3: frames sourced from our VRAM resource");
+@@ -4145,6 +4181,30 @@
+     }
+     gBootArmSteps |= 0x08;
+     ALOG("boot-armed: 4/6 debug.xegfxaccelfb=3 -> head 4 has a display pipe (piped 0x%x) after %u ms", gNvHeadsPiped, waited);
++
++    // X3 (extdisp-extend-20261215): with the core running an extended pipe B this boot (XeGfxResident
++    // XeGfxExtendLevel), the external display's framebuffer becomes head 5 here, after head 4 and before WindowServer
++    // may use any pipe.  A head 5 that is not ready in 15 s is left out: the panel boots exactly as without X3.
++    if (IOService *res = nvAccelResident(); res && res->getProperty("XeGfxExtendLevel")) {
++        unsigned w5 = 0;
++        while (gAccel && !(gAccel->fFBs[kNvExtHead] && xgXeGfxFBGate(gAccel->fFBs[kNvExtHead])) && w5 < 15000 &&
++               nvBootMsSince(t0) < (uint64_t)budget) {
++            IOSleep(250); w5 += 250;
++        }
++        if (gAccel && gAccel->fFBs[kNvExtHead] && xgXeGfxFBGate(gAccel->fFBs[kNvExtHead])) {
++            unsigned wf = 0;   // §32.20, as for head 4: let a pipe the family is making for it land first (adopted)
++            while (gAccel && gAccel->familyPipeInFlight() && wf < 5000) { IOSleep(100); wf += 100; }
++            if (!gAccel) { bootArmFinish(0, "the accelerator went away before head 5 registration"); return; }
++            gAccel->triggerFromSysctl(3);
++            unsigned wp = 0;
++            while (!(gNvHeadsPiped & (1u << kNvExtHead)) && wp < 5000) { IOSleep(250); wp += 250; }
++            ALOG("boot-armed: X3 head %u (external display) %s after %u + %u ms (registered 0x%x piped 0x%x)",
++                 kNvExtHead, (gNvHeadsPiped & (1u << kNvExtHead)) ? "registered and piped" : "NOT piped", w5, wp,
++                 gNvHeadsRegistered, gNvHeadsPiped);
++        } else
++            ALOG("boot-armed: X3 armed but head %u (XeGfxExtFramebuffer) not ready after %u ms (published 0x%x) -- "
++                 "left out; the internal panel is unaffected", kNvExtHead, w5, gNvHeadsPublished);
++    }
+ 
+     // 5/6: iop=1 -- publish IOAccelDisplayPipeCapabilities so WindowServer may use the pipe
+     nvaccelSetIop(1);
+@@ -4246,7 +4306,7 @@
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_late);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h0);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h1);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h2);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h3);
+-    sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h4);      sysctl_register_oid(&sysctl__debug_nvaccel_igpu);
++    sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h4);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h5);      sysctl_register_oid(&sysctl__debug_nvaccel_igpu);
+ #ifdef NMX_XEGFX
+     { extern struct sysctl_oid sysctl__debug_nvaccel_scanout_copies; sysctl_register_oid(&sysctl__debug_nvaccel_scanout_copies); }
+     { extern struct sysctl_oid sysctl__debug_nvaccel_scanout_last_us, sysctl__debug_nvaccel_scanout_max_us,
+--- kexts/NVRM/accel/xegfx_accel_names.h	2026-12-15 01:46:25
++++ kexts/NVRM/accel/xegfx_accel_names.h	2026-12-15 18:01:54
+@@ -70,6 +70,8 @@
+ #define sysctl__debug_nvaccel_iop_ok_h3 sysctl__debug_xegfxaccel_iop_ok_h3
+ #define nvaccel_iop_ok_h4 xegfxaccel_iop_ok_h4
+ #define sysctl__debug_nvaccel_iop_ok_h4 sysctl__debug_xegfxaccel_iop_ok_h4
++#define nvaccel_iop_ok_h5 xegfxaccel_iop_ok_h5
++#define sysctl__debug_nvaccel_iop_ok_h5 sysctl__debug_xegfxaccel_iop_ok_h5
+ #define nvaccel_iop_src_res xegfxaccel_iop_src_res
+ #define sysctl__debug_nvaccel_iop_src_res sysctl__debug_xegfxaccel_iop_src_res
+ #define nvaccel_iop_src_surf xegfxaccel_iop_src_surf
+--- kexts/NVRM/accel/xe/Info.plist	2026-12-15 01:46:25
++++ kexts/NVRM/accel/xe/Info.plist	2026-12-15 17:57:33
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1</string>
+-	<key>CFBundleVersion</key><string>0.1</string>
++	<key>CFBundleShortVersionString</key><string>0.1.1</string>
++	<key>CFBundleVersion</key><string>0.1.1</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

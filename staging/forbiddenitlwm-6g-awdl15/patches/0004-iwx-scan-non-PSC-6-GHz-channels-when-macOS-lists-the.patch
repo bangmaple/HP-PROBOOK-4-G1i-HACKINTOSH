@@ -1,0 +1,23 @@
+diff -ruN a/itlwm/hal_iwx/ItlIwx.cpp b/itlwm/hal_iwx/ItlIwx.cpp
+--- a/itlwm/hal_iwx/ItlIwx.cpp	2026-12-15 04:10:45
++++ b/itlwm/hal_iwx/ItlIwx.cpp	2026-12-15 04:10:46
+@@ -18491,11 +18491,17 @@
+          * 6 GHz needs a band in the channel config. Without hints from a
+          * Reduced Neighbor Report only the preferred scanning channels are
+          * worth visiting (Linux skips the rest the same way), which also
+-         * keeps the list inside the 67 slots of a v12+ request.
++         * keeps the list inside the 67 slots of a v12+ request. A channel
++         * list macOS asked for explicitly is honoured as given.
+          */
++#ifdef AIRPORT_WCL
++        const bool explicitList = ic->ic_wcl_scan_requested && ic->ic_wcl_scan_restricted;
++#else
++        const bool explicitList = false;
++#endif
+         if (is6 && (!iwx_6ghz_usable(sc) ||
+                     !(scan_ver >= 14 && scan_ver != IWX_FW_CMD_VER_UNKNOWN) ||
+-                    !IEEE80211_6GHZ_IS_PSC(ieee80211_chan2number(ic, c))))
++                    (!explicitList && !IEEE80211_6GHZ_IS_PSC(ieee80211_chan2number(ic, c)))))
+             continue;
+         if (!is6 && scan_ver == 17 && !IEEE80211_IS_CHAN_2GHZ(c) &&
+             !IEEE80211_IS_CHAN_5GHZ(c))

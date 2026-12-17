@@ -1,0 +1,15 @@
+301799396e2896f5deb191aa648ae8f446441d3b4b857b7aa63931e26c7e703c  ./06-08-s0ixstandby-ssram-tcss.patch
+6492838874d1ccbd81b603b57f153e6402b9ab8c48c0def4d67542f4f998ec5c  ./06-s0ixstandby-ssram-mse.patch
+cd13fd105e8d7851b4e38e187321c479c351d28c5f077f0f394c69452dc200fd  ./README.md
+c7bcaeb76511b955f6829f882e0e588f3cea745db830f2839e3fb8debe9fa4cc  ./S0ixStandby.kext/Contents/Info.plist
+a69c53c702e2addc650399d1bce51736c8283234bdbc72cab6ac568d280726f9  ./S0ixStandby.kext/Contents/MacOS/S0ixStandby
+94a676fff33f19cf01b18586b3a91f5cc57e2e779cb16a52c782e2e5b090e4fb  ./install-s0ix-blockers.sh
+c7bcaeb76511b955f6829f882e0e588f3cea745db830f2839e3fb8debe9fa4cc  ./prev-06/S0ixStandby.kext/Contents/Info.plist
+7f2168f5f5598be327f3826752800fb85c7843d32f1e5d35673fcc6248947c35  ./prev-06/S0ixStandby.kext/Contents/MacOS/S0ixStandby
+b7d224eb01588286a7ec9ba2c596f2b0d5af8db9e16cf234d18031d3ecc30f62  ./prev-07/06-07-s0ixstandby-ssram-tcss.patch
+c7bcaeb76511b955f6829f882e0e588f3cea745db830f2839e3fb8debe9fa4cc  ./prev-07/S0ixStandby.kext/Contents/Info.plist
+7447c5b7aecf89aa6d9e0734c74b24b4d4d2661eed4664851ac4ac803013780e  ./prev-07/S0ixStandby.kext/Contents/MacOS/S0ixStandby
+d78eb84a5d3185621e042a2beaef6259187c76d052cbeb7a95b47781b0ddf8d1  ./ssdt/SSDT-TCSSD3.aml
+3a9b74694f43b26a464df2a4d53a19a4ed0dec6952fefd37753714d2a24a7701  ./ssdt/SSDT-TCSSD3.dsl
+0dd006ee3f9f9d318766e25590696e34de771e3100dd9f359aa34743e806b620  ./tools/S0ixArlTables.h
+0c6e2c3c64b16ac24e5c14b528fcc9903c8ac5188519cd8b687e16fb07b41ca0  ./tools/arl-req-decode.py

@@ -1,0 +1,146 @@
+--- kexts/NVRM/accel/nvrm-accel.cpp
++++ kexts/NVRM/accel/nvrm-accel.cpp
+@@ -48,6 +48,9 @@
+ #define NV_LOG_TAG "NVAccel: "
+ #endif
+ #define ALOG(fmt, ...) do { kprintf(NV_LOG_TAG fmt "\n", ##__VA_ARGS__); IOLog(NV_LOG_TAG fmt "\n", ##__VA_ARGS__); } while (0)
++// X8: per-resource lines (7 per new surface, ~350/s during 4K video): the first 64 of each, then every 1024th
++#define ALOG_RL(fmt, ...) do { static volatile SInt32 _n; const SInt32 _k = OSIncrementAtomic(&_n); \
++    if (_k < 64 || (_k & 1023) == 0) ALOG(fmt " [%d]", ##__VA_ARGS__, (int)_k + 1); } while (0)
+ #include <libkern/c++/OSSymbol.h>
+ #include "nvrm_vram_abi.h"
+ #include <IOKit/IODeviceMemory.h>
+@@ -1144,10 +1147,10 @@
+     OSObject *newSurface() APPLE_KEXT_OVERRIDE { NVSurface *o = OSTypeAlloc(NVSurface); ALOG("newSurface -> %p", o); return o; }
+     OSObject *new2DContext() APPLE_KEXT_OVERRIDE { NV2DContext *c = OSTypeAlloc(NV2DContext); ALOG("new2DContext -> %p", c); return c; }
+     OSObject *newVideoContext() APPLE_KEXT_OVERRIDE { NVVideoContext *c = OSTypeAlloc(NVVideoContext); ALOG("newVideoContext -> %p", c); return c; }
+-    OSObject *newSysMemory() APPLE_KEXT_OVERRIDE { NVSysMemory *m = OSTypeAlloc(NVSysMemory); ALOG("newSysMemory -> %p", m); return m; }
+-    OSObject *newVidMemory() APPLE_KEXT_OVERRIDE { NVVidMemory *m = OSTypeAlloc(NVVidMemory); ALOG("newVidMemory -> %p", m); return m; }
+-    OSObject *newResource() APPLE_KEXT_OVERRIDE { NVResource *r = OSTypeAlloc(NVResource); OSAddAtomic64(1, &gCntResNew); ALOG("newResource -> %p", r); return r; }
+-    OSObject *newMemoryMap() APPLE_KEXT_OVERRIDE { NVMemoryMap *m = OSTypeAlloc(NVMemoryMap); ALOG("newMemoryMap -> %p", m); return m; }
++    OSObject *newSysMemory() APPLE_KEXT_OVERRIDE { NVSysMemory *m = OSTypeAlloc(NVSysMemory); ALOG_RL("newSysMemory -> %p", m); return m; }
++    OSObject *newVidMemory() APPLE_KEXT_OVERRIDE { NVVidMemory *m = OSTypeAlloc(NVVidMemory); ALOG_RL("newVidMemory -> %p", m); return m; }
++    OSObject *newResource() APPLE_KEXT_OVERRIDE { NVResource *r = OSTypeAlloc(NVResource); OSAddAtomic64(1, &gCntResNew); ALOG_RL("newResource -> %p", r); return r; }
++    OSObject *newMemoryMap() APPLE_KEXT_OVERRIDE { NVMemoryMap *m = OSTypeAlloc(NVMemoryMap); ALOG_RL("newMemoryMap -> %p", m); return m; }
+ 
+     NVDisplayMachine *fDM = nullptr;
+     IOPCIDevice *fPCI = nullptr;
+@@ -2021,9 +2024,9 @@
+ bool NVResource::init(IOGraphicsAccelerator2 *accel, IOAccelShared2 *shared, unsigned int flags)
+ {
+     const bool trace = !shared && (flags & 0x40u);
+-    if (trace) ALOG("resource init BEGIN flags=0x%x shared=%p", flags, shared);
++    if (trace) ALOG_RL("resource init BEGIN flags=0x%x shared=%p", flags, shared);
+     bool ok = IOAccelResource2::init(accel, shared, flags);
+-    if (trace) ALOG("resource init END ok=%d", ok);
++    if (trace) ALOG_RL("resource init END ok=%d", ok);
+     return ok;
+ }
+ 
+@@ -2230,7 +2233,7 @@
+     fRmHandle = r.handle; fKva = r.kva; fPhys = r.phys; fBytes = r.actualSize; fAllocationCookie = r.allocationCookie;
+     OSAddAtomic64(1, &gCntVmAlloc); OSAddAtomic64((SInt64)fBytes, &gCntVmAllocBytes);
+     *(volatile unsigned long long *)((unsigned char *)this + 0xc8) = fPhys;
+-    ALOG("NVVidMemory::allocPhysical(%p): %llu bytes of REAL VRAM -- phys 0x%llx kva %p [BAR1 %llu]",
++    ALOG_RL("NVVidMemory::allocPhysical(%p): %llu bytes of REAL VRAM -- phys 0x%llx kva %p [BAR1 %llu]",
+          this, fBytes, fPhys, fKva, r.mappedTotal);
+     return true;
+ }
+@@ -2298,7 +2301,68 @@
+     unsigned long long  getBytesPerRow() const;
+     unsigned int        getPixelFormat() const;
+     unsigned int        getSurfaceID() const;
++    unsigned int        get_use_count() const;   // X8: IOSurface use count (IOSurfaceIsInUse); exported by IOSurface.kext
++};
++// ---- X8 (extdisp-extend, 12-16 04:0x: WindowServer allocates a new 4K display surface per LG frame) ------------------
++// Per head, one summary line per second: frames, how many of them came on a surface ID not seen among the last 16
++// (a pool that reuses its surfaces shows ~0), and the IOSurface use count / retain count at submit and when our worker
++// drops the frame (heads 5/6).  CoreDisplay's pool reuses a surface only when it is no longer "in use".
++// Boot-arg xegfxx8diag=0 turns it off.
++struct NVX8Head {
++    unsigned ring[16]; unsigned ringPos;
++    SInt64 frames, newIds; unsigned useSubMin, useSubMax, useRelMin, useRelMax, retMax, rel;
++    uint64_t winStart;
+ };
++static NVX8Head gX8[7];
++static IOLock *gX8Lock;
++static bool nvX8On(void)
++{
++    static int v = -1;
++    if (v < 0) { int x = 1; v = (PE_parse_boot_argn("xegfxx8diag", &x, sizeof x) && !x) ? 0 : 1; }
++    return v == 1;
++}
++static void nvX8Flush(unsigned head, NVX8Head *h, uint64_t now)
++{
++    uint64_t ns = 0;
++    absolutetime_to_nanoseconds(now - h->winStart, &ns);
++    if (ns < 1000000000ull) return;
++    if (h->frames || h->rel)
++        ALOG("X8: head %u: %lld frame(s)/%llu ms, %lld on a new surface ID; use count at submit %u..%u, after our release "
++             "%d..%d (%u released); max retain %u", head, (long long)h->frames, (unsigned long long)(ns / 1000000ull),
++             (long long)h->newIds, h->useSubMin == ~0u ? 0 : h->useSubMin, h->useSubMax,
++             h->useRelMin == ~0u ? -1 : (int)h->useRelMin, h->rel ? (int)h->useRelMax : -1, h->rel, h->retMax);
++    const unsigned keepPos = h->ringPos; unsigned ring[16]; memcpy(ring, h->ring, sizeof ring);
++    bzero(h, sizeof *h);
++    memcpy(h->ring, ring, sizeof ring); h->ringPos = keepPos;
++    h->winStart = now; h->useSubMin = h->useRelMin = ~0u;
++}
++// stage 0 = performTransaction (submit), 1 = our worker releases its reference (after completion)
++static void nvX8Note(unsigned head, IOSurface *s, int stage)
++{
++    if (!s || head >= 7 || !nvX8On()) return;
++    if (!gX8Lock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gX8Lock)) IOLockFree(l); }
++    if (!gX8Lock) return;
++    const unsigned id = s->getSurfaceID(), use = s->get_use_count(), ret = (unsigned)((OSObject *)s)->getRetainCount();
++    const uint64_t now = mach_absolute_time();
++    IOLockLock(gX8Lock);
++    NVX8Head *h = &gX8[head];
++    if (!h->winStart) { h->winStart = now; h->useSubMin = h->useRelMin = ~0u; }
++    if (stage == 0) {
++        bool seen = false;
++        for (unsigned i = 0; i < 16; i++) if (h->ring[i] == id) { seen = true; break; }
++        if (!seen) { h->newIds++; h->ring[h->ringPos++ & 15] = id; }
++        h->frames++;
++        if (use < h->useSubMin) h->useSubMin = use;
++        if (use > h->useSubMax) h->useSubMax = use;
++        if (ret > h->retMax) h->retMax = ret;
++    } else {
++        h->rel++;
++        if (use < h->useRelMin) h->useRelMin = use;
++        if (use > h->useRelMax) h->useRelMax = use;
++    }
++    nvX8Flush(head, h, now);
++    IOLockUnlock(gX8Lock);
++}
+ // §37.28: the colour state WindowServer attaches to a transaction (IOAcceleratorFamily2; Apple's Intel driver hands it to
+ // its framebuffer's PerformGammaTransaction / PerformCscTransaction / PerformPQTransaction).  Table entries are floats.
+ class IOAccelDisplayPipeGammaTable2 {
+@@ -4024,6 +4088,7 @@
+     IOSurface *s  = txn->getPlaneIOSurface(0, 0);
+     OSObject  *ro = txn->getPlaneResource(0, 0);
+     if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
++    nvX8Note(head, s, 0);   // X8
+ #ifdef NMX_XEGFX
+     // X3i: head 5's GPU wait, page-off and 8 MB copy run on a worker; WindowServer's display thread returns at once and
+     // the transaction completes (signalTransactionInterrupt) when the frame is on the external scanout.
+@@ -6545,6 +6610,7 @@
+         gX3WorkLastUs = (SInt64)nvIopUsBetween(t0, mach_absolute_time());
+         if (gX3WorkLastUs > gX3WorkMaxUs) gX3WorkMaxUs = gX3WorkLastUs;
+         OSAddAtomic64(1, &gCntX3Done);
++        { unsigned eh = 0; NVAccel *xa = NVAccel::gAccel; if (xa && xa->pipeFramebuffer(p.pipe, &eh)) nvX8Note(eh, p.s, 1); }   // X8
+         ((OSObject *)p.s)->release();
+         if (!gX3Signalled[w]) _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(p.pipe, nullptr);   // X7: else done at arming
+         ((OSObject *)p.pipe)->release();
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.18</string>
+-	<key>CFBundleVersion</key><string>0.1.18</string>
++	<key>CFBundleShortVersionString</key><string>0.1.19</string>
++	<key>CFBundleVersion</key><string>0.1.19</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

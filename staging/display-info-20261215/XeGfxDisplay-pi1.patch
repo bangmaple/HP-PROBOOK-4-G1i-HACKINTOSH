@@ -1,0 +1,208 @@
+--- /Users/bangmaple/hackintosh/src/NvGfx/kexts/XeGfxDisplay/src/XeGfxDisplay.cpp	2026-12-14 17:17:42
++++ XeGfxDisplay/src/XeGfxDisplay.cpp	2026-12-15 16:30:41
+@@ -142,6 +142,25 @@
+     }
+     options->release();
+     return ok;
++}
++
++/*
++ * PI1 gate: NVRAM xegfx-disp-panelinfo=1 (Apple GUID, like the other xegfx-disp-* gates).  Read once per boot,
++ * published as XeGfxPanelInfo on the framebuffer.  Absent or 0 = the previous behaviour.
++ */
++static int gXgPanelInfo = -1;
++
++static bool
++xgPanelInfoOn(IOService *fb)
++{
++    if (gXgPanelInfo < 0) {
++        uint32_t v = 0;
++        xgNvramU32("xegfx-disp-panelinfo", &v);
++        gXgPanelInfo = (v == 1) ? 1 : 0;
++        if (fb)
++            fb->setProperty("XeGfxPanelInfo", (unsigned long long)gXgPanelInfo, 32);
++    }
++    return gXgPanelInfo == 1;
+ }
+ 
+ /*
+@@ -513,6 +532,25 @@
+             info->flags |= kDisplayModeSafeFlag | kDisplayModeNotPresetFlag;
+         } else
+             *info = fMeasuredModes[si].info;
++        /*
++         * PI1 (opt-in, NVRAM xegfx-disp-panelinfo=1): report the panel's real size and mark its raster native.
++         * Without it the measured modes carry a hard-coded 340x220 mm (a 16" panel) and no native/default flag,
++         * so IOGraphicsLib picks a default by the override's target-default-ppmm (the pillarboxed 1600x1200,
++         * 250x188 mm after its aspect fix-up) and About This Mac shows that mode: "12.3-inch (1600 x 1200)".
++         * Info-only: no timing, raster or scanout changes.
++         */
++        if (xgPanelInfoOn(this)) {
++            if (fConn.panelWidthMm >= 100 && fConn.panelWidthMm <= 1000 &&
++                fConn.panelHeightMm >= 50 && fConn.panelHeightMm <= 1000) {
++                info->imageWidth  = (UInt16)fConn.panelWidthMm;
++                info->imageHeight = (UInt16)fConn.panelHeightMm;
++            }
++            if (si < XEGFX_A1_DT_INDEX && !fMeasuredModes[si].scaled) {
++                info->flags |= kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeNativeFlag;
++                if (si == 0)
++                    info->flags |= kDisplayModeDefaultFlag;
++            }
++        }
+         return kIOReturnSuccess;
+     }
+ 
+@@ -3999,7 +4037,7 @@
+     XLOG("S3: IOFramebuffer::start END");
+     fFbStarted = true;
+     setProperty("XeGfxDisplayVersion",
+-                fM3d ? "0.5-m3d" : "0.5-s3");
++                fM3d ? "0.5-m3d-pi1" : "0.5-s3-pi1");
+ 
+     /*
+      * Arm the watchdog even when the preflight failed: no aperture + open
+--- /Users/bangmaple/hackintosh/src/NvGfx/kexts/XeGfxDisplay/Info.plist	2026-12-14 16:50:29
++++ XeGfxDisplay/Info.plist	2026-12-15 16:30:41
+@@ -2,85 +2,69 @@
+ <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+ <plist version="1.0">
+ <dict>
+-	<key>CFBundleDevelopmentRegion</key><string>English</string>
+-	<key>CFBundleExecutable</key><string>XeGfxDisplay</string>
+-	<key>CFBundleIdentifier</key><string>org.watchthelight.XeGfxDisplay</string>
+-	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+-	<key>CFBundleName</key><string>XeGfxDisplay</string>
+-	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.5</string>
+-	<key>CFBundleVersion</key><string>0.5</string>
+-	<key>OSBundleRequired</key><string>Root</string>
+-	<key>OSBundleLibraries</key>
+-	<dict>
+-		<key>com.apple.iokit.IOGraphicsFamily</key><string>1.1</string>
+-		<key>com.apple.iokit.IOPCIFamily</key><string>1.1</string>
+-		<key>com.apple.kpi.bsd</key><string>8.0</string>
+-		<key>com.apple.kpi.iokit</key><string>8.0</string>
+-		<key>com.apple.kpi.libkern</key><string>8.0</string>
+-		<key>com.apple.kpi.mach</key><string>8.0</string>
+-	</dict>
++	<key>CFBundleDevelopmentRegion</key>
++	<string>English</string>
++	<key>CFBundleExecutable</key>
++	<string>XeGfxDisplay</string>
++	<key>CFBundleIdentifier</key>
++	<string>org.watchthelight.XeGfxDisplay</string>
++	<key>CFBundleInfoDictionaryVersion</key>
++	<string>6.0</string>
++	<key>CFBundleName</key>
++	<string>XeGfxDisplay</string>
++	<key>CFBundlePackageType</key>
++	<string>KEXT</string>
++	<key>CFBundleShortVersionString</key>
++	<string>0.5.1</string>
++	<key>CFBundleVersion</key>
++	<string>0.5.1</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+-
+-		<!-- ============================================================
+-		     The framebuffer itself.  Provider is the bare IOService nub
+-		     that XeGfx.kext publishes after its display overlay runs.
+-		     M1b publishes one nub per GPU with
+-		         xegfx-display-level / vbt-bdb-blocks / vbt-child-devices
+-		     M2c grows it to one nub per connector carrying
+-		         fb-index / xegfx-kms-kapi / xegfx-timing.
+-		     IOProviderClass must be the exact class name the core
+-		     publishes (XeGfxDisplayNub), not a guessed one.
+-
+-		     M2b probe() declines unless boot-args contain -xedisp=1
+-		     (or xedisp=1), so installing the kext alone changes nothing.
+-
+-		     Probe score is irrelevant across providers, but keep it high
+-		     so a future second nub vendor cannot win by accident.
+-		     ============================================================ -->
+-		<key>XeGfxFramebuffer</key>
++		<key>XeGfxFBClaim</key>
+ 		<dict>
+-			<key>CFBundleIdentifier</key><string>org.watchthelight.XeGfxDisplay</string>
+-			<!-- Must contain "Intel": CoreDisplay keys IOPresentment off the class name (see XeGfxDisplay.h). -->
+-			<key>IOClass</key><string>XeGfxIntelKMSFramebuffer</string>
+-			<key>IOProviderClass</key><string>XeGfxDisplayNub</string>
+-			<key>IOProbeScore</key><integer>10000</integer>
++			<key>CFBundleIdentifier</key>
++			<string>org.watchthelight.XeGfxDisplay</string>
++			<key>IOClass</key>
++			<string>XeGfxFBClaim</string>
++			<key>IOMatchCategory</key>
++			<string>IOFramebuffer</string>
++			<key>IONameMatch</key>
++			<string>display</string>
++			<key>IOPCIMatch</key>
++			<string>0x7d518086 0x7d678086 0x7d418086 0x7dd18086</string>
++			<key>IOProbeScore</key>
++			<integer>20100</integer>
++			<key>IOProviderClass</key>
++			<string>IOPCIDevice</string>
+ 		</dict>
+-
+-		<!-- ============================================================
+-		     The retire stub: claims the Intel display PCI device in the
+-		     IOFramebuffer category so the placeholder XeGfxIntelFB
+-		     (org.watchthelight.XeGfxIntelFB, score 20001) does not also
+-		     publish a framebuffer for the same BAR.
+-
+-		     It is a SEPARATE IOClass (XeGfxFBClaim) that never becomes an
+-		     IOFramebuffer; it only holds the match while the real driver
+-		     is on.  Identical in purpose to NVRMFBClaim.
+-
+-		     SCORES, measured from the installed personalities:
+-		       IGPUConsoleRange   65000   must run first, stay below it
+-		       XeGfxIntelFB       20001   the placeholder we retire
+-		       IONDRVFramebuffer  20000   Apple's fallback
+-		     so 20100 sits between the placeholder and IGPUConsoleRange.
+-
+-		     probe() declines unless -xedisp=1, so with the switch off the
+-		     placeholder keeps the display exactly as it does today.
+-		     M2b: even with -xedisp=1, start() declines until M3 - the
+-		     class exists so this personality never points at a missing
+-		     IOClass, not to take the bus over yet.
+-		     ============================================================ -->
+-		<key>XeGfxFBClaim</key>
++		<key>XeGfxFramebuffer</key>
+ 		<dict>
+-			<key>CFBundleIdentifier</key><string>org.watchthelight.XeGfxDisplay</string>
+-			<key>IOClass</key><string>XeGfxFBClaim</string>
+-			<key>IOProviderClass</key><string>IOPCIDevice</string>
+-			<key>IONameMatch</key><string>display</string>
+-			<key>IOPCIMatch</key><string>0x7d518086 0x7d678086 0x7d418086 0x7dd18086</string>
+-			<key>IOProbeScore</key><integer>20100</integer>
+-			<key>IOMatchCategory</key><string>IOFramebuffer</string>
++			<key>CFBundleIdentifier</key>
++			<string>org.watchthelight.XeGfxDisplay</string>
++			<key>IOClass</key>
++			<string>XeGfxIntelKMSFramebuffer</string>
++			<key>IOProbeScore</key>
++			<integer>10000</integer>
++			<key>IOProviderClass</key>
++			<string>XeGfxDisplayNub</string>
+ 		</dict>
+-
+ 	</dict>
++	<key>OSBundleLibraries</key>
++	<dict>
++		<key>com.apple.iokit.IOGraphicsFamily</key>
++		<string>1.1</string>
++		<key>com.apple.iokit.IOPCIFamily</key>
++		<string>1.1</string>
++		<key>com.apple.kpi.bsd</key>
++		<string>8.0</string>
++		<key>com.apple.kpi.iokit</key>
++		<string>8.0</string>
++		<key>com.apple.kpi.libkern</key>
++		<string>8.0</string>
++		<key>com.apple.kpi.mach</key>
++		<string>8.0</string>
++	</dict>
++	<key>OSBundleRequired</key>
++	<string>Root</string>
+ </dict>
+ </plist>

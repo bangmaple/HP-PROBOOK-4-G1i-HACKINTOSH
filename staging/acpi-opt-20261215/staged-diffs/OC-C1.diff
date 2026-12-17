@@ -1,0 +1,9 @@
+--- before
++++ after
+@@ -10,4 +10,4 @@
+   [x] SSDT-ALS0.aml  # SSDT-ALS0
+-  [x] SSDT-SBUS.aml  # SSDT-SBUS
+-  [x] SSDT-MCHC.aml  # SSDT-MCHC
++  [ ] SSDT-SBUS.aml  # SSDT-SBUS
++  [ ] SSDT-MCHC.aml  # SSDT-MCHC
+   [x] SSDT-PC02-OFF.aml  # SSDT-PC02-OFF

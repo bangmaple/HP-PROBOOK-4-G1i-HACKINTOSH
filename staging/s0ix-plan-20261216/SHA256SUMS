@@ -1,0 +1,6 @@
+dfb5f163b069dffb38e4d875b06e94e4dbc15238603f038e6995e035ca224e89  s0ix-arl-pmc/S0ixStandby.kext/Contents/MacOS/S0ixStandby
+43e4136de4442e8cd22a9c47d1a74e71f9ac1a724150c4b7b05271e3aed87fcf  s0ix-arl-pmc/S0ixStandby.kext/Contents/Info.plist
+d715841bbd79ff7897383141324d4a115c878f62c801e9521ea57fc47f04c5f5  s0ix-arl-pmc/02-s0ixstandby-arl-pmc-blocker-report.patch
+41abb76b550e998a632f4d09f51df91d5dd4a7589e388836a992f50ca288c83e  s0ix-arl-pmc/gen_arl_tables.py
+699be75a36c6f9ec918fd2a45fc11c07d40edc6fcb1f9797e3b5b99f2a22b58b  install-s0ix-plan.sh
+3d71328afaae90521ec7f6c8a1a1906fcfcdd34f29bc0fd5803ff09f27cb4e83  s0ix-report.sh

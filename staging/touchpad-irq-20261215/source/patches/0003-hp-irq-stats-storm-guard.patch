@@ -1,0 +1,242 @@
+diff -ru a/VoodooGPIO/VoodooGPIOIntel.cpp b/VoodooGPIO/VoodooGPIOIntel.cpp
+--- a/VoodooGPIO/VoodooGPIOIntel.cpp	2026-12-15 04:31:51
++++ b/VoodooGPIO/VoodooGPIOIntel.cpp	2026-12-15 04:33:10
+@@ -627,6 +627,15 @@
+ 
+     memset(&context, 0, sizeof(intel_pinctrl_context));
+ 
++    hp_stats_data = nullptr;
++    hp_snap_data = nullptr;
++    hp_stats = nullptr;
++    hp_snap = nullptr;
++    hp_tripped = false;
++    hp_win_start = 0;
++    hp_win_len = 0;
++    hp_win_count = 0;
++
+     return true;
+ }
+ 
+@@ -774,6 +783,7 @@
+     }
+     /* Match Linux pinctrl-intel intel_gpio_irq_init_hw(): mask & clear stale firmware GPI_IE/GPI_IS */
+     intel_gpio_irq_init();
++    hp_diag_init();
+ 
+     intel_pinctrl_pm_init();
+ 
+@@ -843,6 +853,11 @@
+ 
+     OSSafeReleaseNULL(workLoop);
+ 
++    hp_stats = nullptr;
++    hp_snap = nullptr;
++    OSSafeReleaseNULL(hp_stats_data);
++    OSSafeReleaseNULL(hp_snap_data);
++
+     PMstop();
+ 
+     IOService::stop(provider);
+@@ -1075,6 +1090,12 @@
+ 
+     unsigned communityidx = hw_pin - community->pin_base;
+     if (community->pinInterruptActionOwners[communityidx]) {
++        if (volatile hp_irq_stats *st = hp_stats) {
++            st->enables++;
++            st->since_enable = 0;
++        }
++        if (hp_tripped)
++            return kIOReturnSuccess;    /* storm guard fired: leave every pad masked */
+         intel_gpio_irq_set_type(hw_pin, community->interruptTypes[communityidx]);
+         intel_gpio_irq_mask_unmask(hw_pin, false);
+         return getProvider()->enableInterrupt(0);
+@@ -1112,6 +1133,31 @@
+ }
+ 
+ void VoodooGPIOIntel::InterruptOccurred(void *refCon, IOService *nub, int source) {
++    volatile hp_irq_stats *st = hp_stats;
++    if (st) {
++        st->total++;
++        UInt32 since = ++st->since_enable;
++        if (since > st->max_since_enable)
++            st->max_since_enable = since;
++        if (hp_tripped) {
++            /* Guard already fired: keep the controller line deasserted, service nobody. */
++            hp_mask_all();
++            return;
++        }
++        UInt64 now;
++        clock_get_uptime(&now);
++        if (now - hp_win_start > hp_win_len) {
++            hp_win_start = now;
++            hp_win_count = 0;
++        }
++        UInt32 inwin = ++hp_win_count;
++        if (inwin > st->max_per_window)
++            st->max_per_window = inwin;
++        if (st->limit && inwin > st->limit) {
++            hp_trip();
++            return;
++        }
++    }
+     bool any_registered_pending = false;
+     unsigned int reg_count = registered_pin_list->getCount();
+     for (unsigned int i = 0; i < reg_count; i++) {
+@@ -1123,6 +1169,8 @@
+                 UInt32 pend = readl(c->regs + intel_is_offset(c) + pg->reg_num * 4);
+                 UInt32 en = readl(c->regs + c->ie_offset + pg->reg_num * 4);
+                 if ((pend & en) & static_cast<UInt32>(BIT(hw_pin - pg->base))) {
++                    if (!any_registered_pending && st)
++                        st->handled++;
+                     any_registered_pending = true;
+                 }
+             }
+@@ -1152,10 +1200,110 @@
+                 }
+                 stray &= ~keep;
+                 if (stray) {
++                    if (st)
++                        st->stray++;
+                     writel(en & ~stray, c->regs + ie_addr_off);
+                     writel(stray, c->regs + is_addr_off);
+                 }
+             }
+         }
+     }
++}
++
++/*
++ * HP 0003 diagnostics. hp_diag_init() runs once from start() (thread context): it allocates two
++ * fixed-size OSData properties and keeps raw pointers to their bytes. Interrupt context only stores
++ * into those bytes (no allocation, no locks); ioreg serialises the current contents on demand.
++ */
++#define HP_SNAP_SIZE        192
++#define HP_GUARD_DEFAULT    2000    /* calls per 100 ms = 20k IRQ/s; touchpad reports are ~0.1-0.2k/s */
++
++void VoodooGPIOIntel::hp_diag_init() {
++    hp_irq_stats zero;
++    memset(&zero, 0, sizeof(zero));
++
++    char flag[8];
++    UInt32 limit = 0;
++    if (PE_parse_boot_argn("-vgpioguard", flag, sizeof(flag))) {
++        limit = HP_GUARD_DEFAULT;
++        UInt32 custom = 0;
++        if (PE_parse_boot_argn("vgpioguardlim", &custom, sizeof(custom)) && custom >= 16)
++            limit = custom;
++    }
++    zero.limit = limit;
++    nanoseconds_to_absolutetime(100ULL * 1000 * 1000, &hp_win_len);
++    hp_win_start = 0;
++    hp_win_count = 0;
++
++    hp_stats_data = OSData::withBytes(&zero, sizeof(zero));
++    char snap[HP_SNAP_SIZE];
++    memset(snap, 0, sizeof(snap));
++    size_t pos = 0;
++    if (limit) {
++        vg_put_str(snap, sizeof(snap), &pos, "armed limit=0x");
++        vg_put_hex(snap, sizeof(snap), &pos, limit);
++    } else {
++        vg_put_str(snap, sizeof(snap), &pos, "off");
++    }
++    hp_snap_data = OSData::withBytes(snap, sizeof(snap));
++    if (!hp_stats_data || !hp_snap_data) {
++        OSSafeReleaseNULL(hp_stats_data);
++        OSSafeReleaseNULL(hp_snap_data);
++        IOLog("%s::HP diag: allocation failed, statistics and storm guard disabled\n", getName());
++        return;
++    }
++    setProperty("HPGPIOIrqStats", hp_stats_data);
++    setProperty("HPGPIOStormGuard", hp_snap_data);
++    hp_snap = (char *)hp_snap_data->getBytesNoCopy();
++    hp_stats = (volatile hp_irq_stats *)hp_stats_data->getBytesNoCopy();
++    IOLog("%s::HP diag: irq stats on, storm guard %s (limit %u)\n", getName(), limit ? "armed" : "off", limit);
++}
++
++void VoodooGPIOIntel::hp_mask_all() {
++    for (size_t ci = 0; ci < ncommunities; ci++) {
++        struct intel_community *c = &communities[ci];
++        if (!c->regs)
++            continue;
++        for (unsigned gpp = 0; gpp < c->ngpps; gpp++) {
++            unsigned reg = c->gpps[gpp].reg_num;
++            writel(0, c->regs + c->ie_offset + reg * 4);
++            writel(0xffffffff, c->regs + intel_is_offset(c) + reg * 4);
++        }
++    }
++}
++
++/* Primary interrupt context: snapshot enabled+pending bits into the preallocated buffer, mask everything. */
++void VoodooGPIOIntel::hp_trip() {
++    char *snap = hp_snap;
++    if (snap) {
++        size_t pos = 0;
++        vg_put_str(snap, HP_SNAP_SIZE, &pos, "TRIPPED total=0x");
++        vg_put_hex(snap, HP_SNAP_SIZE, &pos, hp_stats ? hp_stats->total : 0);
++        for (size_t ci = 0; ci < ncommunities; ci++) {
++            struct intel_community *c = &communities[ci];
++            if (!c->regs)
++                continue;
++            for (unsigned gpp = 0; gpp < c->ngpps; gpp++) {
++                unsigned reg = c->gpps[gpp].reg_num;
++                UInt32 ie = readl(c->regs + c->ie_offset + reg * 4);
++                UInt32 is = readl(c->regs + intel_is_offset(c) + reg * 4);
++                if (!(ie | is))
++                    continue;
++                vg_put_str(snap, HP_SNAP_SIZE, &pos, " c");
++                vg_put_hex(snap, HP_SNAP_SIZE, &pos, (UInt32)ci);
++                vg_put_ch(snap, HP_SNAP_SIZE, &pos, 'g');
++                vg_put_hex(snap, HP_SNAP_SIZE, &pos, reg);
++                vg_put_ch(snap, HP_SNAP_SIZE, &pos, '=');
++                vg_put_hex(snap, HP_SNAP_SIZE, &pos, ie);
++                vg_put_ch(snap, HP_SNAP_SIZE, &pos, '/');
++                vg_put_hex(snap, HP_SNAP_SIZE, &pos, is);
++            }
++        }
++        while (pos < HP_SNAP_SIZE)
++            snap[pos++] = '\0';
++    }
++    hp_mask_all();
++    hp_tripped = true;
++    if (hp_stats)
++        hp_stats->tripped = 1;
+ }
+diff -ru a/VoodooGPIO/VoodooGPIOIntel.hpp b/VoodooGPIO/VoodooGPIOIntel.hpp
+--- a/VoodooGPIO/VoodooGPIOIntel.hpp	2026-12-15 04:31:51
++++ b/VoodooGPIO/VoodooGPIOIntel.hpp	2026-12-15 04:33:10
+@@ -211,6 +211,34 @@
+ 
+     void InterruptOccurred(void *refCon, IOService *nub, int source);
+ 
++    /*
++     * HP 0003: lock-free interrupt statistics (always on, read-only ioreg property HPGPIOIrqStats)
++     * and an opt-in storm guard (-vgpioguard). Both live in pre-allocated OSData buffers so the
++     * primary interrupt handler never allocates or takes a lock.
++     */
++    struct hp_irq_stats {
++        UInt32 total;            /* InterruptOccurred() calls */
++        UInt32 handled;          /* calls where a registered pin was pending */
++        UInt32 stray;            /* calls that masked unregistered stray bits (0002 path) */
++        UInt32 since_enable;     /* calls since the last client enableInterrupt() */
++        UInt32 max_since_enable; /* peak of since_enable: ~1-3 normally, thousands = storm */
++        UInt32 enables;          /* client enableInterrupt() calls (one per serviced event) */
++        UInt32 tripped;          /* 1 once the storm guard has masked everything */
++        UInt32 limit;            /* storm guard: max calls per 100 ms window; 0 = guard off */
++        UInt32 max_per_window;   /* peak calls seen in one 100 ms window (x10 = peak IRQ/s) */
++    };
++    OSData *hp_stats_data;
++    OSData *hp_snap_data;
++    volatile hp_irq_stats *hp_stats;
++    char *hp_snap;
++    volatile bool hp_tripped;
++    UInt64 hp_win_start;
++    UInt64 hp_win_len;
++    UInt32 hp_win_count;
++    void hp_diag_init();
++    void hp_mask_all();
++    void hp_trip();
++
+  public:
+     IOReturn getInterruptType(int pin, int *interruptType) override;
+     IOReturn registerInterrupt(int pin, OSObject *target, IOInterruptAction handler, void *refcon) override;

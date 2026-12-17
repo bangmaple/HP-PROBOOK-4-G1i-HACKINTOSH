@@ -1,0 +1,16 @@
+cb06d4064fc6ac90c94df9b3a5cf6007f4d9d60647c06b4a5b027d5816e2d23e  ./README.md
+26ad532a458e3d67ead84b59a8b32276d514657a5a557c9acc4ec5ec8082205d  ./blank-platforminfo.py
+69ff9b9952b3c3821e71455e1aec1e2322c5cc3821f5d95647572af6a230dd87  ./check-hib.sh
+39a77efde04e5bf490640e2f60b783ef79c13aacc0c3ed3bafa51bce0bca6762  ./config/OC.config.plist
+cfc1069ade9a989d6e0f95198bfaad69b33e1df4b83c748f6f9db9fc7161e766  ./config/OCXE.config.plist
+e68fb95379d742bf256b0c3cf2e336e96243639afbfc494a4132491f938da20f  ./config/config-diff.txt
+4b9b5ee417be01e6d71e6abbe2ced237eb42b5a66b5821fa7c5d4e7f0dbe30d2  ./evidence/hbfx-1.5.4-release.json
+380a93020a832e7f6095e2daf2a287208074bfc315e3bfcef806819ee237e82e  ./evidence/pmset-now.txt
+f13fb53fc9cfd1841e8bc899ca77903359256e5579463fa2c38771c86a5a3a9c  ./evidence/space-and-iopm.txt
+98d7e61f191f1fe2267804d14a3ffb03ddec29b47a0487ebfcab3dd37d05ed66  ./install.sh
+71c38b6381fde76c564f99e4ef941f6b70f7aa7780fd7b8f1405bb29de7e24e7  ./kexts-debug/HibernationFixup.kext/Contents/Info.plist
+e89b16e2337db1a9c8b62eb390956f9b13b677bc498930db10b184676adc52a7  ./kexts-debug/HibernationFixup.kext/Contents/MacOS/HibernationFixup
+71c38b6381fde76c564f99e4ef941f6b70f7aa7780fd7b8f1405bb29de7e24e7  ./kexts/HibernationFixup.kext/Contents/Info.plist
+b188829df4a24da1122e843bc1c7442681742bb42a34120226d692dbd4294630  ./kexts/HibernationFixup.kext/Contents/MacOS/HibernationFixup
+885e8548dcece38832eef31dd2879dd72995270fd33b6273b7e49ee0b26f1a57  ./make-config.py
+ea82de861981d1074b886a1290d71109406c4b631c844005096f0962b1e138f0  ./pmset-hibernate.sh

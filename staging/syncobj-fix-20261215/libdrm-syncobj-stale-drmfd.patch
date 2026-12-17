@@ -1,0 +1,57 @@
+--- ../drm-base/xf86drm_xegfx.c	2026-12-14 06:39:44
++++ xf86drm_xegfx.c	2026-12-15 14:39:46
+@@ -61,6 +61,7 @@
+     int kind;
+     int drm_fd;
+     uint32_t handle;    /* GEM handle for a dma-buf, syncobj otherwise */
++    uint64_t drm_id;    /* HP syncobj-fix: which open of the DRM node drm_fd named when the entry was made */
+ };
+ 
+ static struct xg_efd *xg_tab;
+@@ -574,10 +575,35 @@
+     return fstat(e->fd, &st) == 0 && S_ISFIFO(st.st_mode) && st.st_dev == e->dev && st.st_ino == e->ino;
+ }
+ 
+-/* with xg_lock held: forget entry i, and its syncobj */
++/*
++ * HP syncobj-fix (2026-12-15): which open of a DRM node fd names right now: a real devfs clone open by its
++ * per-open rdev (XeGfx hands out instance minors round-robin), an App Sandbox virtual fd by its XGDR minor;
++ * 0 = not a DRM file (closed, or the number now names something else).
++ */
++static uint64_t drm_file_id(int fd)
++{
++    struct stat st;
++    int minor;
++
++    if (fd < 0 || fstat(fd, &st) != 0)
++        return 0;
++    if (S_ISCHR(st.st_mode))
++        return (1ULL << 62) | (uint32_t)st.st_rdev;
++    if (S_ISFIFO(st.st_mode) && (minor = drmXeGfxVirtualMinor(fd)) >= 0)
++        return (1ULL << 63) | (uint32_t)minor;
++    return 0;
++}
++
++/*
++ * with xg_lock held: forget entry i, and its syncobj.
++ * HP syncobj-fix: the syncobj is destroyed only while drm_fd still names the DRM open that made it. When the app has
++ * closed that DRM fd (a Vulkan device destroyed), the kernel already freed the syncobj with the file, and the number
++ * is often reused by the next device's open: destroying there hit a handle the new file never had (XeGfx
++ * "idr_remove: item 1 not allocated", panic before core-idrfix) or, worse, a live syncobj of the new device.
++ */
+ static void drop(int i)
+ {
+-    if (xg_tab[i].kind != XG_DMABUF)
++    if (xg_tab[i].kind != XG_DMABUF && xg_tab[i].drm_id != 0 && drm_file_id(xg_tab[i].drm_fd) == xg_tab[i].drm_id)
+         syncobj_destroy(xg_tab[i].drm_fd, xg_tab[i].handle);
+     xg_tab[i] = xg_tab[--xg_n];
+ }
+@@ -595,7 +621,7 @@
+ 
+ static int new_efd(int kind, int drm_fd, uint32_t handle)
+ {
+-    struct xg_efd e = { .kind = kind, .drm_fd = drm_fd, .handle = handle };
++    struct xg_efd e = { .kind = kind, .drm_fd = drm_fd, .handle = handle, .drm_id = drm_file_id(drm_fd) };
+     struct stat st;
+     int p[2], i;
+ 

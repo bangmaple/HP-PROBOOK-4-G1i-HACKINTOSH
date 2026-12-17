@@ -1,0 +1,6 @@
+--- before
++++ after
+@@ -26,2 +26,2 @@
+ Kernel.Emulate: Cpuid1Data=55060a00000000000000000000000000 Cpuid1Mask=ffffffff000000000000000000000000
+-boot-args: keepsyms=1 -v debug=0x100 msgbuf=33554432 -amfipassbeta amfi_get_out_of_my_way=0x1 amfi=0x80 ipc_control_port_options=0 itlwm_cc=VN voodoo-layout-id=97 -ibtcompatbeta -cpufbeta -cputsbeta ctra2=unifypset ctra2_hwp=auto xegfxaccelboot=1 nmxintel itlwm_he=1 -vi2c-force-polling -s0ixd3 -s0ixnogpureset -s0ixwifipm -s0ixdbg xegfx.irqoff_check=0 -btleadv -itllog -itlfwcrashrec -itlawdlnocoexmulti -itlawdlfix4 -itlawdlfix5 -itlawdlfixdfs2 -itlawdlfixdfsapple -itlfixdfs2nosp hphwp_pl1=1024 hphwp_pl2=1024 arlhwp_epp=32
++boot-args: keepsyms=1 -v debug=0x100 msgbuf=33554432 -amfipassbeta amfi_get_out_of_my_way=0x1 amfi=0x80 ipc_control_port_options=0 itlwm_cc=VN voodoo-layout-id=97 -ibtcompatbeta -cpufbeta -cputsbeta ctra2=unifypset ctra2_hwp=auto xegfxaccelboot=1 nmxintel itlwm_he=1 -vi2c-force-polling -s0ixd3 -s0ixnogpureset -s0ixwifipm -s0ixdbg xegfx.irqoff_check=0 -btleadv -itllog -itlfwcrashrec -itlawdlnocoexmulti -itlawdlfix4 -itlawdlfix5 -itlawdlfixdfs2 -itlawdlfixdfsapple -itlfixdfs2nosp hphwp_pl1=1024 hphwp_pl2=1024 arlhwp_epp=32 -s0ixpcidump

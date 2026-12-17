@@ -1,0 +1,89 @@
+diff -ru a/ForbiddenItlwm/AirportItlwmV2.cpp b/ForbiddenItlwm/AirportItlwmV2.cpp
+--- a/ForbiddenItlwm/AirportItlwmV2.cpp	2026-12-15 23:02:04
++++ b/ForbiddenItlwm/AirportItlwmV2.cpp	2026-12-15 23:02:33
+@@ -2543,6 +2543,12 @@
+     auto self = OSDynamicCast(AirportItlwm, owner);
+     if (!self || !sender)
+         return;
++    // sleep-audit: no AW-start/end events to IO80211 while the card is powered off; poll at 1 Hz and resume after
++    // setPowerStateOn (the timer lives on fWatchdogWorkLoop, outside the command gate, and was never cancelled).
++    if (self->pmPowerState != kPowerStateOn) {
++        sender->setTimeoutMS(1000);
++        return;
++    }
+     uint8_t ev[36];
+     uint64_t next = 100000;
+     if ((itlAwStartPosted + itlAwStartIdle) % 4 == 0) {
+diff -ru a/itlwm/hal_iwx/ItlIwx.cpp b/itlwm/hal_iwx/ItlIwx.cpp
+--- a/itlwm/hal_iwx/ItlIwx.cpp	2026-12-15 23:02:04
++++ b/itlwm/hal_iwx/ItlIwx.cpp	2026-12-15 23:02:33
+@@ -738,6 +738,10 @@
+ static uint8_t awdlAirtimeSlot;   // the peer slot being measured (slot 0, or a further slot when slot 0 is empty)
+ static uint32_t awdlAirtimeOutOfGate;
+ static bool itlFwCrashRec;
++// sleep-audit: set by ItlIwx::disable (system sleep via setPowerStateOff, setPOWER off, Wi-Fi off) before the
++// interface is quiesced, cleared by ItlIwx::enable. iwx_stop clears IWX_FLAG_SHUTDOWN when it returns, so without
++// this nothing marks the NIC as stopped/D3 for the periodic AWDL work and the RF-kill poll.
++static volatile bool itlHalDown;
+ struct ItlFwCrashRecord {
+     uint64_t upUS;
+     int gen;
+@@ -1704,6 +1708,7 @@
+ IOReturn ItlIwx::enable(IONetworkInterface *netif)
+ {
+     XYLog("%s\n", __PRETTY_FUNCTION__);
++    itlHalDown = false;   // sleep-audit
+     struct _ifnet *ifp = &com.sc_ic.ic_ac.ac_if;
+     if (ifp->if_flags & IFF_UP) {
+         XYLog("%s already in activating state\n", __FUNCTION__);
+@@ -1719,6 +1724,7 @@
+ IOReturn ItlIwx::disable(IONetworkInterface *netif)
+ {
+     XYLog("%s\n", __FUNCTION__);
++    itlHalDown = true;    // sleep-audit: before QUIESCE, so AWDL ticks during iwx_leave_bss's gate release stay idle
+     if (itlFwCrashRec) {
+         ++itlFwDisables;
+         itlFwLastDisableUS = awdlUptimeUS();
+@@ -10066,7 +10072,8 @@
+ {
+     auto *sc = static_cast<struct iwx_softc *>(arg);
+     ItlIwx *that = container_of(sc, ItlIwx, com);
+-    if (awdlStopping || (sc->sc_flags & IWX_FLAG_SHUTDOWN) || !(sc->sc_flags & IWX_FLAG_RFKILL))
++    // sleep-audit: no MMIO while disabled (D3 reads all-ones = "released"); iwx_resume re-reads RF-kill on enable.
++    if (awdlStopping || itlHalDown || (sc->sc_flags & IWX_FLAG_SHUTDOWN) || !(sc->sc_flags & IWX_FLAG_RFKILL))
+         return;
+     if (that->iwx_check_rfkill(sc) == 0) {
+         XYLog("%s RF_KILL released (polled); restarting the card\n", __FUNCTION__);
+@@ -11364,6 +11371,13 @@
+     }
+     if (awdlStopping)
+         return;
++    if (itlHalDown) {
++        // sleep-audit: NIC disabled / powered off for sleep. Touch nothing, forget the awdl36 level-2 run (a sleep is
++        // not "router dead"), and idle at 1 Hz instead of 1-113 ms; the first tick after enable resumes as before.
++        awdlRebuild36Level2Dead = 0;
++        timeout_add_msec(&awdlCoexTxTimer, 1000);
++        return;
++    }
+     struct ieee80211com *ic = &sc->sc_ic;
+     const bool running = (IC2IFP(ic)->if_flags & IFF_RUNNING) && ic->ic_state == IEEE80211_S_RUN &&
+         ic->ic_opmode == IEEE80211_M_STA && !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL));
+@@ -13995,7 +14009,7 @@
+     struct ieee80211com *ic = &sc->sc_ic;
+     const bool running = ic->ic_opmode == IEEE80211_M_MONITOR && ic->ic_state == IEEE80211_S_RUN &&
+         (sc->sc_flags & IWX_FLAG_MAC_ACTIVE) && sc->sc_phyctxt[0].channel;
+-    if (running && awdlRadioProbe && !awdlBackgroundScanActive) {
++    if (running && !itlHalDown && awdlRadioProbe && !awdlBackgroundScanActive) {   // sleep-audit
+         static uint64_t lastRequestUS;
+         const uint64_t nowUS = awdlUptimeUS();
+         if (!lastRequestUS || nowUS - lastRequestUS >= 2000000) {
+@@ -17484,6 +17498,9 @@
+         return ENXIO;
+     if ((sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR)) ||
+         ring->ring_count == 0)
++        return ENXIO;
++    // sleep-audit backstop: no host command to a disabled (possibly D3) NIC; iwx_stop itself sends none.
++    if (itlHalDown && !(sc->sc_ic.ic_if.if_flags & IFF_UP))
+         return ENXIO;
+ 
+     code = hcmd->id;

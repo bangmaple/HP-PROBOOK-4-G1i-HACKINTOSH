@@ -1,0 +1,352 @@
+diff -ruN a/itlwm/hal_iwx/ItlIwx.cpp b/itlwm/hal_iwx/ItlIwx.cpp
+--- a/itlwm/hal_iwx/ItlIwx.cpp	2026-12-15 04:10:28
++++ b/itlwm/hal_iwx/ItlIwx.cpp	2026-12-15 04:10:44
+@@ -1726,16 +1726,18 @@
+    36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92,
+    96, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
+    149, 153, 157, 161, 165, 169, 173, 177, 181,
+-#ifdef notyet
+-   /* 6-7 GHz */
++   /*
++    * 6-7 GHz. These numbers repeat 2.4/5 GHz ones; iwx_init_channel_map()
++    * stores them at IEEE80211_6GHZ_CHAN2IDX() and only with -itlwm6g.
++    */
+    1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61, 65, 69,
+    73, 77, 81, 85, 89, 93, 97, 101, 105, 109, 113, 117, 121, 125, 129,
+    133, 137, 141, 145, 149, 153, 157, 161, 165, 169, 173, 177, 181, 185,
+    189, 193, 197, 201, 205, 209, 213, 217, 221, 225, 229, 233
+-#endif
+ };
+ 
+ #define IWX_NUM_2GHZ_CHANNELS    14
++#define IWX_NUM_5GHZ_CHANNELS    37    /* 36 .. 181 in both tables */
+ #define IWX_FIRST_2GHZ_HT_MINUS        5
+ #define IWX_LAST_2GHZ_HT_PLUS        9
+ 
+@@ -2054,7 +2056,30 @@
+     return isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_MLD_API_SUPPORT);
+ }
+ 
++/*
++ * 6 GHz is used only when asked for (-itlwm6g) on a UHB card whose firmware
++ * puts a band in the scan channel config (SCAN_EXT_CHAN_VER) and in received
++ * frames (BAND_IN_RX_DATA): without both the driver cannot tell 6 GHz channel
++ * N from 2.4/5 GHz channel N.
++ */
++bool ItlIwx::
++iwx_6ghz_usable(struct iwx_softc *sc)
++{
++    return sc->sc_6ghz_enabled && sc->sc_uhb_supported &&
++        isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_SCAN_EXT_CHAN_VER) &&
++        isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_BAND_IN_RX_DATA);
++}
++
++/* The firmware's PHY band for a channel (PHY context, link, scan). */
+ uint8_t ItlIwx::
++iwx_chan_band(const struct ieee80211_channel *c)
++{
++    if (IEEE80211_IS_CHAN_6GHZ(c))
++        return IWX_PHY_BAND_6;
++    return IEEE80211_IS_CHAN_2GHZ(c) ? IWX_PHY_BAND_24 : IWX_PHY_BAND_5;
++}
++
++uint8_t ItlIwx::
+ iwx_lookup_notif_ver(struct iwx_softc *sc, uint8_t grp, uint8_t cmd)
+ {
+     const struct iwx_fw_cmd_version *entry;
+@@ -5951,10 +5976,18 @@
+     int ch_idx;
+     struct ieee80211_channel *channel;
+     uint32_t ch_flags;
+-    int is_5ghz;
++    int is_5ghz, is_6ghz;
+     int flags, hw_value;
+     int nchan;
+     const uint8_t *nvm_channels;
++    /*
++     * The UHB profile layout (110 entries) follows the card's configuration;
++     * whether its 6 GHz part is used follows -itlwm6g and the firmware: the
++     * scan channel config must carry a band (API 58, SCAN_EXT_CHAN_VER) and
++     * received frames must say which band they came in on (API 59,
++     * BAND_IN_RX_DATA), since 6 GHz channel numbers repeat 2.4/5 GHz ones.
++     */
++    const bool use6ghz = iwx_6ghz_usable(sc);
+ 
+     if (sc->sc_uhb_supported) {
+         nchan = nitems(iwx_nvm_channels_uhb);
+@@ -5971,22 +6004,33 @@
+         else
+             ch_flags = le16_to_cpup(channel_profile_v3 + ch_idx);
+ 
+-        is_5ghz = ch_idx >= IWX_NUM_2GHZ_CHANNELS;
++        is_6ghz = ch_idx >= IWX_NUM_2GHZ_CHANNELS + IWX_NUM_5GHZ_CHANNELS;
++        is_5ghz = ch_idx >= IWX_NUM_2GHZ_CHANNELS && !is_6ghz;
+         if (is_5ghz && !data->sku_cap_band_52GHz_enable)
+             ch_flags &= ~IWX_NVM_CHANNEL_VALID;
++        if (is_6ghz && !use6ghz)
++            ch_flags &= ~IWX_NVM_CHANNEL_VALID;
+         
+-        if (ch_flags & IWX_NVM_CHANNEL_160MHZ)
++        if (!is_6ghz && (ch_flags & IWX_NVM_CHANNEL_160MHZ))
+             data->vht160_supported = true;
+ 
+         hw_value = nvm_channels[ch_idx];
+-        channel = &ic->ic_channels[hw_value];
+-        for (unsigned k = 0; k < nitems(kItlChanFlagsDiag); ++k)   // awdl13: raw flags for ITLAWDLChanFlags
+-            if (kItlChanFlagsDiag[k] == hw_value)
+-                itlChanFlagsRaw[k] = ch_flags | 0x80000000U;
+-        if ((ch_flags & IWX_NVM_CHANNEL_VALID) && (ch_flags & IWX_NVM_CHANNEL_GO_CONCURRENT))
+-            setbit(awdlCoexIrConcurrent, hw_value);
+-        else
+-            clrbit(awdlCoexIrConcurrent, hw_value);
++        if (is_6ghz) {
++            /*
++             * 6 GHz has no AWDL use: keep the 2.4/5 GHz IR-concurrent bits
++             * and the awdl13 raw-flag diagnostic (both keyed by number).
++             */
++            channel = &ic->ic_channels[IEEE80211_6GHZ_CHAN2IDX(hw_value)];
++        } else {
++            channel = &ic->ic_channels[hw_value];
++            for (unsigned k = 0; k < nitems(kItlChanFlagsDiag); ++k)   // awdl13: raw flags for ITLAWDLChanFlags
++                if (kItlChanFlagsDiag[k] == hw_value)
++                    itlChanFlagsRaw[k] = ch_flags | 0x80000000U;
++            if ((ch_flags & IWX_NVM_CHANNEL_VALID) && (ch_flags & IWX_NVM_CHANNEL_GO_CONCURRENT))
++                setbit(awdlCoexIrConcurrent, hw_value);
++            else
++                clrbit(awdlCoexIrConcurrent, hw_value);
++        }
+ 
+         if (!(ch_flags & IWX_NVM_CHANNEL_VALID)) {
+             channel->ic_freq = 0;
+@@ -5994,7 +6038,15 @@
+             continue;
+         }
+ 
+-        if (!is_5ghz) {
++        if (is_6ghz) {
++            /*
++             * HE only: no HT/VHT flags, so net80211 never offers HT/VHT
++             * elements here. ieee80211_setmode() keeps 6 GHz channels in
++             * the 11n/11ac/11ax active sets by their band flag.
++             */
++            flags = IEEE80211_CHAN_6GHZ;
++            channel->ic_flags = IEEE80211_CHAN_OFDM | IEEE80211_CHAN_6GHZ;
++        } else if (!is_5ghz) {
+             flags = IEEE80211_CHAN_2GHZ;
+             channel->ic_flags
+                 = IEEE80211_CHAN_CCK
+@@ -6010,10 +6062,12 @@
+         if (!(ch_flags & IWX_NVM_CHANNEL_ACTIVE))
+             channel->ic_flags |= IEEE80211_CHAN_PASSIVE;
+ 
+-        if (data->sku_cap_11n_enable)
++        if (data->sku_cap_11n_enable && !is_6ghz)
+             channel->ic_flags |= IEEE80211_CHAN_HT20;
+ 
+-        if (!is_5ghz && (ch_flags & IWX_NVM_CHANNEL_40MHZ)) {
++        if (is_6ghz) {
++            /* widths for 6 GHz come from the HE operation; nothing to set */
++        } else if (!is_5ghz && (ch_flags & IWX_NVM_CHANNEL_40MHZ)) {
+             if (hw_value <= IWX_LAST_2GHZ_HT_PLUS) {
+                 channel->ic_flags |= IEEE80211_CHAN_HT40U;
+             }
+@@ -6028,7 +6082,7 @@
+             }
+         }
+ 
+-        if (data->sku_cap_11ac_enable) {
++        if (data->sku_cap_11ac_enable && !is_6ghz) {
+             if (ch_flags & IWX_NVM_CHANNEL_80MHZ) {
+                 channel->ic_flags |= IEEE80211_CHAN_VHT80;
+             }
+@@ -6046,6 +6100,7 @@
+         DPRINTFN(3, ("Ch. %d Flags %x [%sGHz] - No traffic\n",
+               hw_value,
+               channel->ic_flags,
++              IEEE80211_IS_CHAN_6GHZ(channel) ? "6" :
+               (!IEEE80211_IS_CHAN_2GHZ(channel)) ? "5.2" : "2.4"));
+     }
+     // Which of the listener's candidate channels allow IR-concurrent use (diagnostic, set on every map).
+@@ -14954,7 +15009,19 @@
+     
+     len = le16toh(desc->mpdu_len);
+     const bool rxDescAx = sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210;
+-    const uint8_t rxDescChan = rxDescAx ? desc->v3.channel : desc->v1.channel;
++    /*
++     * rxDescChan is the index into ic_channels[]: the channel number on 2.4
++     * and 5 GHz, IEEE80211_6GHZ_CHAN2IDX() on 6 GHz. With BAND_IN_RX_DATA the
++     * firmware puts the band in mac_phy_idx bits 6-7 (Linux
++     * IWL_RX_MPDU_MAC_PHY_BAND_BAND_MASK); 6 GHz numbers repeat 2.4/5 GHz ones.
++     */
++    const uint8_t rxDescChanNum = rxDescAx ? desc->v3.channel : desc->v1.channel;
++    uint8_t rxDescChanIdx = rxDescChanNum;
++    if (rxDescAx && isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_BAND_IN_RX_DATA) &&
++        ((desc->mac_phy_idx & IWX_RX_MPDU_MAC_PHY_BAND_MASK) >> IWX_RX_MPDU_MAC_PHY_BAND_POS) == IWX_PHY_BAND_6)
++        rxDescChanIdx = IEEE80211_6GHZ_VALID_CHAN(rxDescChanNum) ?
++            uint8_t(IEEE80211_6GHZ_CHAN2IDX(rxDescChanNum)) : 0;
++    const uint8_t rxDescChan = rxDescChanIdx;
+     const uint32_t rxDescRate = le32toh(rxDescAx ? desc->v3.rate_n_flags : desc->v1.rate_n_flags);
+     const uint8_t rxDescMask = rxDescAx ? desc->v3.mac_context : 0;
+     if (ic->ic_opmode == IEEE80211_M_MONITOR) {
+@@ -15170,7 +15237,7 @@
+     awdlRxPhyInfo = phy_info;
+     if (sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210) {
+         rate_n_flags = le32toh(desc->v3.rate_n_flags);
+-        chanidx = desc->v3.channel;
++        chanidx = rxDescChan;
+         device_timestamp = desc->v3.gp2_on_air_rise;
+         rxi.rxi_tstamp = (uint32_t)le64toh(desc->v3.tsf_on_air_rise);
+     } else {
+@@ -16175,9 +16242,8 @@
+     cmd.action = htole32(action);
+     cmd.lmac_id = htole32(iwx_lmac_id(sc, chan));
+     
+-    cmd.ci.band = IEEE80211_IS_CHAN_2GHZ(chan) ?
+-    IWX_PHY_BAND_24 : IWX_PHY_BAND_5;
+-    cmd.ci.channel = htole32(ieee80211_chan2ieee(ic, chan));
++    cmd.ci.band = iwx_chan_band(chan);
++    cmd.ci.channel = htole32(ieee80211_chan2number(ic, chan));
+     cmd.ci.width = iwx_get_channel_width(ic, chan);
+     cmd.ci.ctrl_pos = iwx_get_ctrl_pos(ic, chan);
+ 
+@@ -16264,9 +16330,8 @@
+     cmd.action = htole32(action);
+     cmd.apply_time = htole32(apply_time);
+     
+-    cmd.ci.band = IEEE80211_IS_CHAN_2GHZ(chan) ?
+-    IWX_PHY_BAND_24 : IWX_PHY_BAND_5;
+-    cmd.ci.channel = htole32(ieee80211_chan2ieee(ic, chan));
++    cmd.ci.band = iwx_chan_band(chan);
++    cmd.ci.channel = htole32(ieee80211_chan2number(ic, chan));
+     cmd.ci.width = iwx_get_channel_width(ic, chan);
+     cmd.ci.ctrl_pos = iwx_get_ctrl_pos(ic, chan);
+ 
+@@ -16363,9 +16428,8 @@
+     cmd.action = htole32(action);
+     cmd.apply_time = htole32(apply_time);
+     
+-    cmd.ci.band = IEEE80211_IS_CHAN_2GHZ(chan) ?
+-    IWX_PHY_BAND_24 : IWX_PHY_BAND_5;
+-    cmd.ci.channel = ieee80211_chan2ieee(ic, chan);
++    cmd.ci.band = iwx_chan_band(chan);
++    cmd.ci.channel = ieee80211_chan2number(ic, chan);
+     cmd.ci.width = iwx_get_channel_width(ic, chan);
+     cmd.ci.ctrl_pos = iwx_get_ctrl_pos(ic, chan);
+     
+@@ -18422,18 +18486,27 @@
+                 ieee80211_chan2ieee(ic, c)))
+             continue;
+ #endif
+-        /* No 6 GHz representation here; don't mislabel it as 5 GHz in v17. */
+-        if (scan_ver == 17 && !IEEE80211_IS_CHAN_2GHZ(c) &&
++        const bool is6 = IEEE80211_IS_CHAN_6GHZ(c);
++        /*
++         * 6 GHz needs a band in the channel config. Without hints from a
++         * Reduced Neighbor Report only the preferred scanning channels are
++         * worth visiting (Linux skips the rest the same way), which also
++         * keeps the list inside the 67 slots of a v12+ request.
++         */
++        if (is6 && (!iwx_6ghz_usable(sc) ||
++                    !(scan_ver >= 14 && scan_ver != IWX_FW_CMD_VER_UNKNOWN) ||
++                    !IEEE80211_6GHZ_IS_PSC(ieee80211_chan2number(ic, c))))
++            continue;
++        if (!is6 && scan_ver == 17 && !IEEE80211_IS_CHAN_2GHZ(c) &&
+             !IEEE80211_IS_CHAN_5GHZ(c))
+             continue;
+ 
+-        channel_num = ieee80211_mhz2ieee(c->ic_freq, 0);
++        channel_num = ieee80211_chan2number(ic, c);
+         chan->flags = 0;
+         if ((scan_ver >= 14 && scan_ver != IWX_FW_CMD_VER_UNKNOWN) ||
+             isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_SCAN_EXT_CHAN_VER)) {
+             chan->v2.channel_num = channel_num;
+-            const uint8_t band = IEEE80211_IS_CHAN_2GHZ(c) ?
+-                IWX_PHY_BAND_24 : IWX_PHY_BAND_5;
++            const uint8_t band = iwx_chan_band(c);
+             if (scan_ver == 17)
+                 chan->flags = htole32((uint32_t)band << IWX_CHAN_CFG_FLAGS_BAND_POS);
+             else
+@@ -18457,6 +18530,13 @@
+             chan->flags = (chan->flags & ~htole32(0xffffu)) |
+                 htole32(ItlNativeScan::ssidMask(nativeScan.request) & 0xffffu);
+ #endif
++        /*
++         * 6 GHz: listen only. Probing there has its own rules (short SSID,
++         * 20 TU wait for unsolicited probe responses, no HT/VHT elements)
++         * that this request does not carry yet.
++         */
++        if (is6)
++            chan->flags &= ~htole32(0xfffffu);
+         chan++;
+         nchan++;
+     }
+@@ -18797,7 +18877,8 @@
+     for (c = &ic->ic_channels[1], nchan = 0;
+          c <= &ic->ic_channels[IEEE80211_CHAN_MAX] &&
+          nchan < sc->sc_capa_n_scan_channels; c++) {
+-        if (c->ic_flags == 0)
++        /* The legacy (non-reduced) scan config has no band: 2.4/5 GHz only. */
++        if (c->ic_flags == 0 || IEEE80211_IS_CHAN_6GHZ(c))
+             continue;
+         scan_config->channel_array[nchan++] =
+         ieee80211_mhz2ieee(c->ic_freq, 0);
+@@ -22204,7 +22285,7 @@
+     /* Channel 44 was flagged passive in an earlier run; record what we join. */
+     if (in->in_ni.ni_chan && in->in_ni.ni_chan != IEEE80211_CHAN_ANYC) {
+         sc->sc_pcitag->setProperty("ItlwmMldAuthChan",
+-            ieee80211_chan2ieee(&sc->sc_ic, in->in_ni.ni_chan), 32);
++            ieee80211_chan2number(&sc->sc_ic, in->in_ni.ni_chan), 32);
+         sc->sc_pcitag->setProperty("ItlwmMldAuthChanFlags",
+             in->in_ni.ni_chan->ic_flags, 32);
+     }
+@@ -32135,6 +32216,11 @@
+     sc->sc_xtal_latency = sc->sc_cfg_params->xtal_latency;
+     sc->sc_tx_with_siso_diversity = sc->sc_cfg->tx_with_siso_diversity;
+     sc->sc_uhb_supported = sc->sc_cfg->uhb_supported;
++    {
++        int dummy;
++        sc->sc_6ghz_enabled = sc->sc_uhb_supported &&
++            PE_parse_boot_argn("-itlwm6g", &dummy, sizeof(dummy));
++    }
+     
+     /* Allocate DMA memory for loading firmware. */
+     ItlStartupStage(sc->sc_pcitag, "hal:dma-firmware-context");
+diff -ruN a/itlwm/hal_iwx/ItlIwx.hpp b/itlwm/hal_iwx/ItlIwx.hpp
+--- a/itlwm/hal_iwx/ItlIwx.hpp	2026-12-15 04:10:28
++++ b/itlwm/hal_iwx/ItlIwx.hpp	2026-12-15 04:10:44
+@@ -552,6 +552,8 @@
+     int    iwx_run(struct iwx_softc *);
+     int    iwx_run_stop(struct iwx_softc *);
+     bool    iwx_use_mld_api(struct iwx_softc *);
++    bool    iwx_6ghz_usable(struct iwx_softc *);
++    uint8_t iwx_chan_band(const struct ieee80211_channel *);
+     void    iwx_mld_probe(struct iwx_softc *, uint32_t, int);
+     int    iwx_mld_mac_config_cmd(struct iwx_softc *, struct iwx_node *, uint32_t, int);
+     int    iwx_mld_link_config_cmd(struct iwx_softc *, struct iwx_node *, uint32_t,
+diff -ruN a/itlwm/hal_iwx/if_iwxreg.h b/itlwm/hal_iwx/if_iwxreg.h
+--- a/itlwm/hal_iwx/if_iwxreg.h	2026-12-15 04:10:28
++++ b/itlwm/hal_iwx/if_iwxreg.h	2026-12-15 04:10:44
+@@ -3385,6 +3385,11 @@
+ /* Supported bands */
+ #define IWX_PHY_BAND_5  (0)
+ #define IWX_PHY_BAND_24 (1)
++#define IWX_PHY_BAND_6  (2)
++
++/* iwx_rx_mpdu_desc.mac_phy_idx: band of the received frame (BAND_IN_RX_DATA). */
++#define IWX_RX_MPDU_MAC_PHY_BAND_POS   6
++#define IWX_RX_MPDU_MAC_PHY_BAND_MASK  0xc0
+ 
+ /* Supported channel width, vary if there is VHT support */
+ #define IWX_PHY_VHT_CHANNEL_MODE20    (0x0)
+diff -ruN a/itlwm/hal_iwx/if_iwxvar.h b/itlwm/hal_iwx/if_iwxvar.h
+--- a/itlwm/hal_iwx/if_iwxvar.h	2026-12-15 04:10:28
++++ b/itlwm/hal_iwx/if_iwxvar.h	2026-12-15 04:10:44
+@@ -860,6 +860,8 @@
+     int sc_low_latency_xtal;
+     
+     int sc_uhb_supported;
++    /* -itlwm6g: build 6 GHz channels from the UHB profile (needs firmware APIs 58 and 59). */
++    int sc_6ghz_enabled;
+ 
+ #if NBPFILTER > 0
+ 	caddr_t			sc_drvbpf;

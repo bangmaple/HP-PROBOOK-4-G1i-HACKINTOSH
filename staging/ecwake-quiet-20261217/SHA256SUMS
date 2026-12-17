@@ -1,0 +1,17 @@
+ad497f67a5f48a6f33595fdc89d61c9c7cfd4d06874038972b5751fa7920f9f8  ./HPECWake.kext/Contents/Info.plist
+47fd4aa940002a66f19857b135b08f4e021bd89bd5a84de99651b2dbb936c667  ./HPECWake.kext/Contents/MacOS/HPECWake
+6686de10a28a2fe11b36cbb86dcbacc827cfc4ea116b4dabf1845e5aee629e9b  ./HPECWake.kext/Contents/_CodeSignature/CodeResources
+409c1e07a43182ea0c5b8e4548d622bc42fd9b7c757023740f23ca1051c29801  ./README.md
+1e4333f3aaf20b9131f22ea731f6905884b1881432afbdfcbf6621c19f519ae9  ./dw-report.sh
+978c2237bb76d32bb79d08aecb36f8b4a12be57f06169b34121467831e125734  ./evidence/aml-btp.txt
+378a9b241f959a648e7490a2751c5b8c314387d38fff169f0bc5b1b54c4cc2d2  ./evidence/darkwake-0119.txt
+fab683305c86a816bfa147ccdd18f96f55223e5731320135d4bd1bc0ff7e8c89  ./install.sh
+a36ecb6cea99560459c2e5259f6bf8aaf1f437e3f274cce26836aea348b7e7c9  ./rollback.sh
+b7dea09a6fe75b2c4f87af36fe4f23c2609c9f649c18d83018ac3e50154d71c6  ./src/HPECWake-1.2.1-to-1.2.3.diff
+4dbccb51ad2733dc2886728c1ccadb2647e19d3e53f9aade9a3f698f8ecc9774  ./src/HPECWake.cpp
+b1075268d3b2a0a78b2fa08c2aa048e415144945f0e06fa4f7dc404bfb1cc88f  ./src/HPECWake.hpp
+ad497f67a5f48a6f33595fdc89d61c9c7cfd4d06874038972b5751fa7920f9f8  ./src/Info.plist
+425de818c2b5a1a4e1bdfe6396e740d49eae52e6b7773af195d3332baec9da75  ./src/build.sh
+92bc0310d0b545bcd81f11b3c9191af7f818e2c7bb4326d7661c5c67f16908f1  ./src/kmod.c
+521ca160ed2fe3ff8fb06b62067d48f61809cd39bdb2d1f336904b51df22e2cb  ./tests/results-btp.txt
+16e9b809ee2a908162c3e0ee79a68e4077cdb9df01df230384886add16aaadef  ./tests/run_btp.py

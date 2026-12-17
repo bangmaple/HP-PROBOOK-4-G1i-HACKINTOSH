@@ -1,0 +1,36 @@
+--- a/xe_vtoop_hook.c (integrated 80f0ca25)
++++ b/xe_vtoop_hook.c (video-prores-mp4v)
+@@ -254,10 +254,33 @@
+ 	});
+ }
+ 
++/*
++ * libxevtcompute.dylib (~/hackintosh/usb/video-prores-mp4v-20261215): ProRes 422/4444 on Vulkan compute (FFmpeg's
++ * ProRes hwaccel on the render GT, CPU fallback) and MPEG-4 Part 2 on the CPU (libavcodec into IOSurfaces). Neither is
++ * fixed-function decode. Same gate as libxejpegdec above: root-owned flag file enable-vt-prores and/or enable-vt-mp4v,
++ * root-owned regular library in the root-owned directory, never WindowServer, per-process kill switches XECOMPUTE_OFF,
++ * XEPRORES_OFF, XEMP4V_OFF; loaded and attached on a queue, never inside dlopen. No flag: nothing is loaded.
++ */
++#define XE_COMPUTE_LIB XE_MEDIA_DIR "/libxevtcompute.dylib"
++static void xe_compute_chain(const char *me)
++{
++	if (!me || !strcmp(me, "WindowServer") || getenv("XECOMPUTE_OFF")) return;
++	bool pr = media_root_only(XE_MEDIA_DIR "/enable-vt-prores", true) && !getenv("XEPRORES_OFF");
++	bool mp = media_root_only(XE_MEDIA_DIR "/enable-vt-mp4v", true) && !getenv("XEMP4V_OFF");
++	if (!pr && !mp) return;
++	if (!media_root_only(XE_MEDIA_DIR, false) || !media_root_only(XE_COMPUTE_LIB, true)) return;
++	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++		void *h = dlopen(XE_COMPUTE_LIB, RTLD_NOW | RTLD_LOCAL);
++		int (*attach)(void) = h ? (int (*)(void))dlsym(h, "XeCompute_Attach") : NULL;
++		if (attach) attach();
++	});
++}
++
+ __attribute__((constructor)) static void xe_vtoop_init(void)
+ {
+ 	const char *me = getprogname();
+ 	xe_media_chain(me);
++	xe_compute_chain(me);
+ 	if (!me || (strcmp(me, "VTDecoderXPCService") && strcmp(me, "VTDecoderXPCServiceZonto"))) return;
+ 	g_log = os_log_create("com.hp.xegfx", "vtoop");
+ 	if (getenv("XE_VTOOP_OFF")) { os_log(g_log, "vtoop: XE_VTOOP_OFF set"); return; }

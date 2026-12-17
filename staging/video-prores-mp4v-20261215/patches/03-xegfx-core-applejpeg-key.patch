@@ -1,0 +1,20 @@
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -1345,6 +1345,17 @@
+ 		nub->setProperty("IOAVDAV1DecodeCapabilities", d);
+ 		d->release();
+ 	}
++	/*
++	 * MFX JPEG (libxejpegdec.dylib, ~/hackintosh/usb/video-jpeg-20261215): Apple's JPEGVideoDecoder.bundle item
++	 * jpeg.ajpeg ('jpeg'/'dmb1', VTIsHardwareAccelerated) is eligible only with IORegistryRequiredKey AppleJPEGNumCores
++	 * on a listed device. Its x86_64 slice has no code, so it is useful only when VTDecoderXPCService points the item at
++	 * the MFX decoder (XeMedia_Attach, flag /Library/GPUBundles/xemtl/enable-vt-jpeg). No x86_64 framework reads this key
++	 * (dyld shared cache: 0 occurrences). Separate gate: NVRAM xegfx-vt-jpeg=1.
++	 */
++	if (xg_nvram_u32("xegfx-vt-jpeg") == 1) {
++		nub->setProperty("AppleJPEGNumCores", 1ULL, 32);
++		IOLog("XeGfx V2: VT nub carries AppleJPEGNumCores (xegfx-vt-jpeg=1)\n");
++	}
+ 	if ((d = OSDictionary::withCapacity(4)) != nullptr) {
+ 		xg_put(d, "gate", gate);
+ 		xg_put(d, "gts", (uint32_t)st.gts);

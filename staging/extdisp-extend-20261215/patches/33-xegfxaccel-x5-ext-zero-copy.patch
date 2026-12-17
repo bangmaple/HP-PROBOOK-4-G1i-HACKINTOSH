@@ -1,0 +1,228 @@
+--- kexts/NVRM/accel/nvrm-accel.cpp
++++ kexts/NVRM/accel/nvrm-accel.cpp
+@@ -3008,7 +3008,7 @@
+             OSAddAtomic64(1, &gCntXeFlipFail);
+             return (false);
+         }
+-        gXeFlipSlots = n; gXeFlipBytes = slotBytes; gXeFlipNext = 0;
++        gXeFlipSlots = n > 3 ? 3 : n; gXeFlipBytes = slotBytes; gXeFlipNext = 0;   /* X5: slots 3.. are the external heads' */
+         ALOG("iop: zero-copy flip: %u GGTT slots x %llu bytes (first 0x%llx)", n, slotBytes, gXeFlipGgtt[0]);
+     }
+     unsigned int slot = gXeFlipNext % gXeFlipSlots;
+@@ -3485,7 +3485,7 @@
+                     rc = kIOReturnNotReady;
+                     break;
+                 }
+-                gXeFlipSlots = n; gXeFlipBytes = slotBytes; gXeFlipNext = 0;
++                gXeFlipSlots = n > 3 ? 3 : n; gXeFlipBytes = slotBytes; gXeFlipNext = 0;   /* X5: slots 3.. are the external heads' */
+                 ALOG("present: reserved %u zero-copy GGTT slots x %llu bytes for adapter frames", n, bytes);
+             } else if (bytes > gXeFlipBytes) {
+                 rc = kIOReturnBadArgument;
+@@ -6224,6 +6224,140 @@
+ }
+ static bool nvX3AsyncBusyH(unsigned head) { return __atomic_load_n(&gX3Running[head == kNvExtHead2 ? 1 : 0], __ATOMIC_ACQUIRE) != 0; }
+ static bool nvX3AsyncBusy(void) { return nvX3AsyncBusyH(kNvExtHead) || nvX3AsyncBusyH(kNvExtHead2); }
++// ---- X5 (extdisp-extend, hardware 12-16 02:24: the 4K LG on head 6 ran at ~20-30 fps) ------------------------------
++// The CPU copy of a 3840x2160 frame (33 MB) took 27 ms, plus the page-off, on the worker.  Now a frame whose geometry is
++// the plane's (no rotation, same size, pitch == PLANE_STRIDE, linear plane) is scanned where it is: its system pages go
++// into a GGTT flip slot of the core's (slots 3-4 head 5, 5-6 head 6; the panel keeps 0-2), the core is told first
++// ("xgX3Flip": its keepalive and post-commit reapply then keep this frame), PLANE_SURF_1_B/C is written and the worker
++// waits for PLANE_SURFLIVE to show it before the transaction completes.  The two newest surfaces stay retained.
++// Anything else (rotation, a mode the frame does not match, a refused map, no latch) copies as before; the core puts
++// the adapter's scanout back first.  Boot-arg xegfxx3copy=1 keeps the copy path only.
++static unsigned long long gX3FlipGgtt[8];
++static unsigned gX3FlipN;
++static volatile UInt32 gX3FlipBroken;
++static int gX3FlipLive[2] = { -1, -1 };
++static bool gX3Flipping[2];
++static IOSurface *gX3FlipFront[2], *gX3FlipPrev[2], *gX3Retire[2][2];
++static unsigned long long gX3FlipPhys[2][NV_XE_FLIP_MAX_PAGES];
++struct NVX3HeadStat {
++    SInt64 flips, copies, refused, latchMiss, flipLastUs, flipMaxUs, copyLastUs, copyMaxUs;
++    SInt64 winFrames; uint64_t winStart; SInt64 fps;
++    const char *lastWhy;
++};
++static NVX3HeadStat gX3Stat[2];
++static bool nvX3ZeroCopyOn(void)
++{
++    static int v = -1;
++    if (v < 0) { int x = 0; v = (PE_parse_boot_argn("xegfxx3copy", &x, sizeof x) && x) ? 0 : 1; }
++    return v == 1 && !gX3FlipBroken;
++}
++static void nvX3StatFrame(unsigned w)
++{
++    NVX3HeadStat *st = &gX3Stat[w];
++    const uint64_t now = mach_absolute_time();
++    if (!st->winStart) st->winStart = now;
++    st->winFrames++;
++    const SInt64 us = (SInt64)nvIopUsBetween(st->winStart, now);
++    if (us >= 1000000) { st->fps = st->winFrames * 1000000 / us; st->winFrames = 0; st->winStart = now; }
++}
++static void nvX3Retire(unsigned w)
++{
++    for (unsigned k = 0; k < 2; k++)
++        if (gX3Retire[w][k]) { ((OSObject *)gX3Retire[w][k])->release(); gX3Retire[w][k] = nullptr; }
++}
++// Back to the adapter's scanout (the copy path): the core rewrites PLANE_SURF at once; the two flipped surfaces are
++// released one frame later (nvX3Retire), when the plane no longer reads them.
++static void nvX3FlipStop(unsigned head, unsigned w, const char *why)
++{
++    gX3Stat[w].lastWhy = why;
++    if (!gX3Flipping[w]) return;
++    gX3Flipping[w] = false; gX3FlipLive[w] = -1;
++    (void)nvAccelResidentCall("xgX3Flip", (void *)(uintptr_t)(head == kNvExtHead2 ? 2u : 1u), nullptr, nullptr, nullptr);
++    nvX3Retire(w);
++    gX3Retire[w][0] = gX3FlipFront[w]; gX3Retire[w][1] = gX3FlipPrev[w];
++    gX3FlipFront[w] = nullptr; gX3FlipPrev[w] = nullptr;
++    ALOG("X5: head %u zero-copy off (%s): back to the copy path", head, why);
++}
++static void nvX3FlipKeep(unsigned w, IOSurface *s, unsigned slot)
++{
++    ((OSObject *)s)->retain();
++    if (gX3FlipPrev[w]) ((OSObject *)gX3FlipPrev[w])->release();
++    gX3FlipPrev[w] = gX3FlipFront[w]; gX3FlipFront[w] = s;
++    gX3FlipLive[w] = (int)slot;
++    gX3Flipping[w] = true;
++}
++static bool nvX3Flip(unsigned head, unsigned w, IOSurface *s, unsigned long long W, unsigned long long H,
++                     unsigned long long P)
++{
++    if (!gDispMmio || !nvX3ZeroCopyOn()) { gX3Stat[w].lastWhy = "off"; return false; }
++    const unsigned pipe = head == kNvExtHead2 ? 2u : 1u;
++    const uint32_t base = 0x1000u * pipe;
++    if ((nvXeRd(0x70180u + base) & (7u << 10)) != 0) { nvX3FlipStop(head, w, "plane not linear"); return false; }
++    const unsigned long long stride = (unsigned long long)(nvXeRd(0x70188u + base) & 0x3fffu) * 64ull;
++    if (stride != P) { nvX3FlipStop(head, w, "pitch != plane stride"); return false; }
++    if (nvSurfLayoutGet((unsigned)s->getSurfaceID())) { nvX3FlipStop(head, w, "tiled frame"); return false; }
++    const unsigned long long bytes = P * H;
++    if (!bytes || bytes > NV_XE_FLIP_SLOT_BYTES) { nvX3FlipStop(head, w, "frame too large"); return false; }
++    if (gX3FlipN < 7) {
++        unsigned int n = 0;
++        if (nvAccelResidentCall("xgFlipInit", (void *)(uintptr_t)NV_XE_FLIP_SLOT_BYTES, (void *)(uintptr_t)7, gX3FlipGgtt, &n)
++                != kIOReturnSuccess || n < 7) {
++            OSCompareAndSwap(0, 1, &gX3FlipBroken);
++            ALOG("X5: zero-copy needs 7 GGTT flip slots, the core gave %u: copy path only this boot", n);
++            return false;
++        }
++        gX3FlipN = n;
++        ALOG("X5: zero-copy flip slots 3-6 for the external heads (0x%llx .. 0x%llx, %llu bytes each)", gX3FlipGgtt[3],
++             gX3FlipGgtt[6], (unsigned long long)NV_XE_FLIP_SLOT_BYTES);
++    }
++    const unsigned first = 3u + 2u * w, slot = gX3FlipLive[w] == (int)first ? first + 1u : first;
++    IOMemoryDescriptor *md = s->getMemoryDescriptor();
++    if (!md || md->getLength() < bytes || md->prepare(kIODirectionNone) != kIOReturnSuccess) {
++        OSAddAtomic64(1, &gX3Stat[w].refused); nvX3FlipStop(head, w, "no memory descriptor"); return false;
++    }
++    unsigned long long *phys = gX3FlipPhys[w];
++    const unsigned int need = (unsigned int)((bytes + 4095ull) >> 12);
++    unsigned int npages = 0;
++    IOByteCount off = 0;
++    while (off < (IOByteCount)bytes && npages < need && npages < NV_XE_FLIP_MAX_PAGES) {
++        IOByteCount segLen = 0;
++        addr64_t pa = md->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
++        if (!pa || !segLen) break;
++        IOByteCount remain = (IOByteCount)bytes - off;
++        for (IOByteCount q = 0; q < segLen && npages < need && q < remain; q += 4096)
++            phys[npages++] = ((unsigned long long)pa + q) & ~0xfffull;
++        off += segLen;
++    }
++    const IOReturn mapRc = npages < need ? kIOReturnNoSpace :
++        nvAccelResidentCall("xgFlipMap", (void *)(uintptr_t)slot, phys, (void *)(uintptr_t)npages, (void *)(uintptr_t)bytes);
++    md->complete(kIODirectionNone);
++    if (mapRc != kIOReturnSuccess) { OSAddAtomic64(1, &gX3Stat[w].refused); nvX3FlipStop(head, w, "GGTT map refused"); return false; }
++    const uint32_t ggtt = (uint32_t)gX3FlipGgtt[slot];
++    if (nvAccelResidentCall("xgX3Flip", (void *)(uintptr_t)pipe, (void *)(uintptr_t)ggtt, nullptr, nullptr) != kIOReturnSuccess) {
++        OSAddAtomic64(1, &gX3Stat[w].refused); nvX3FlipStop(head, w, "core refused (pipe off)"); return false;
++    }
++    const uint64_t t0 = mach_absolute_time();
++    gDispMmio[(0x7019cu + base) / 4] = ggtt;
++    bool latched = false;
++    for (unsigned i = 0; i < 60; i++) {   // PLANE_SURFLIVE: the plane scans the new frame (<= one refresh, 16.7 ms at 60 Hz)
++        if ((nvXeRd(0x701acu + base) & ~0xfffu) == ggtt) { latched = true; break; }
++        IOSleep(1);
++    }
++    const bool wasOn = gX3Flipping[w];
++    nvX3FlipKeep(w, s, slot);
++    if (!latched) {
++        // armed but not seen live (pipe going off?): the slot before may still be scanned, so go back to the scanout
++        OSAddAtomic64(1, &gX3Stat[w].latchMiss);
++        nvX3FlipStop(head, w, "no latch in 60 ms");
++        return true;
++    }
++    if (!wasOn) ALOG("X5: head %u zero-copy ON: %llux%llu pitch %llu on pipe %c", head, W, H, P, (char)('A' + pipe));
++    const SInt64 us = (SInt64)nvIopUsBetween(t0, mach_absolute_time());
++    gX3Stat[w].flipLastUs = us; if (us > gX3Stat[w].flipMaxUs) gX3Stat[w].flipMaxUs = us;
++    OSAddAtomic64(1, &gX3Stat[w].flips);
++    gX3Stat[w].lastWhy = "flip";
++    return true;
++}
+ static void nvX3CopyOne(NVDisplayPipe *pipe, IOSurface *s)
+ {
+     if (__atomic_load_n(&gXeSysSleep, __ATOMIC_ACQUIRE)) { OSAddAtomic64(1, &gCntX3SleepSkip); return; }   // S1
+@@ -6251,6 +6385,16 @@
+     const bool swap = (rot & 0x10u) != 0;
+     if (rot != 0 && rot != 0x30u && rot != 0x60u && rot != 0x50u) return;
+     if ((swap ? (W != PH || H != PW) : (W != PW || H != PH))) return;   // the frame is the logical (rotated) desktop
++    const unsigned xw = head == kNvExtHead2 ? 1u : 0u;   // X5
++    nvX3Retire(xw);
++    if (rot == 0) {
++        if (nvX3Flip(head, xw, s, W, H, P)) {
++            nvX3StatFrame(xw);
++            OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
++            return;
++        }
++    } else
++        nvX3FlipStop(head, xw, "rotated");
+     IOMemoryDescriptor *md = s->getMemoryDescriptor();
+     if (!md) return;
+     const unsigned char *src = (const unsigned char *)pipe->iopMapSurface(id, md, H * P);
+@@ -6291,6 +6435,11 @@
+         if (!noSurf) { const uint32_t reg = nvExtSurfReg(head), cur = nvXeRd(reg); if (cur & ~0xfffu) { gDispMmio[reg / 4] = cur; OSAddAtomic64(1, &gCntX3SurfWrites); } }
+     }
+     nvIopStat(&gIopCopyLastUs, &gIopCopyMaxUs, &gIopCopySumUs, nvIopUsBetween(c0, mach_absolute_time()));
++    {   // X5: per-head copy stats
++        const SInt64 cu = (SInt64)nvIopUsBetween(c0, mach_absolute_time());
++        gX3Stat[xw].copyLastUs = cu; if (cu > gX3Stat[xw].copyMaxUs) gX3Stat[xw].copyMaxUs = cu;
++        OSAddAtomic64(1, &gX3Stat[xw].copies); nvX3StatFrame(xw);
++    }
+     OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
+ }
+ static void nvX3AsyncRun(void *p0, void *)
+@@ -6345,12 +6494,20 @@
+ }
+ static int nvX3StatText(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
+-    char b[320];
+-    snprintf(b, sizeof b, "X3i async %s: queued %lld done %lld dropped %lld late %lld; work last %lld us max %lld us; copy last %lld us; "
+-             "surf rewrites %lld; sleep skips %lld wait %lld us", nvX3AsyncOn() ? "on" : "off (xegfxx3sync)", (long long)gCntX3Queued, (long long)gCntX3Done,
++    char b[768];
++    int n = snprintf(b, sizeof b, "X3i async %s: queued %lld done %lld dropped %lld late %lld; work last %lld us max %lld us; copy last %lld us; "
++             "surf rewrites %lld; sleep skips %lld wait %lld us; X5 zero-copy %s", nvX3AsyncOn() ? "on" : "off (xegfxx3sync)", (long long)gCntX3Queued, (long long)gCntX3Done,
+              (long long)gCntX3Dropped, (long long)gCntX3Late, (long long)gX3WorkLastUs, (long long)gX3WorkMaxUs,
+              (long long)gIopCopyLastUs, (long long)gCntX3SurfWrites,
+-             (long long)gCntX3SleepSkip, (long long)gCntX3SleepWaitUs);
++             (long long)gCntX3SleepSkip, (long long)gCntX3SleepWaitUs, nvX3ZeroCopyOn() ? "on" : "off (xegfxx3copy)");
++    for (unsigned w = 0; w < 2 && n > 0 && (size_t)n < sizeof b; w++) {
++        const NVX3HeadStat *st = &gX3Stat[w];
++        n += snprintf(b + n, sizeof b - (size_t)n, " | head %u: %lld fps, flips %lld (last %lld us max %lld us), copies %lld "
++                      "(last %lld us max %lld us), refused %lld, latch miss %lld, last %s", 5u + w, (long long)st->fps,
++                      (long long)st->flips, (long long)st->flipLastUs, (long long)st->flipMaxUs, (long long)st->copies,
++                      (long long)st->copyLastUs, (long long)st->copyMaxUs, (long long)st->refused, (long long)st->latchMiss,
++                      st->lastWhy ? st->lastWhy : "-");
++    }
+     return SYSCTL_OUT(req, b, strlen(b) + 1);
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xegfxaccel_x3, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, nvX3StatText, "A",
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.14</string>
+-	<key>CFBundleVersion</key><string>0.1.14</string>
++	<key>CFBundleShortVersionString</key><string>0.1.15</string>
++	<key>CFBundleVersion</key><string>0.1.15</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

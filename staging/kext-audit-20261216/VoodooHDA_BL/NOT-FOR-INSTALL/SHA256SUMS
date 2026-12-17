@@ -1,0 +1,6 @@
+9b2d08980ce34ab9cf53f875c224e0f396942561176b05441d88e35a98b76d2d  ./README.md
+e4d1998cbdc6d78a37e42f634400e1fc37d867a80a8e638841a9e25565d3df81  ./VoodooHDA_BL.kext/Contents/Info.plist
+9aca80aaed70989f3f2fe5d4e5b081dd6385768ba6ecc672afa66b3205bdc7b4  ./VoodooHDA_BL.kext/Contents/MacOS/VoodooHDA_BL
+916d94cd80e1b617ce9cb6df66dab262a1666de702797c3c7a54590868aeb1b2  ./install.sh
+38ada0ad0dfc0e41ee02178615e1ad93476577dce4ea4793a1c415657a81250c  ./rollback.sh
+49db68ec7c8e367f94287a4597d965163f3c955617d8f5db94f8196f8c5c639d  ./voodoohda-x3k-a1-vs-aaf007d6.patch

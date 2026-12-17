@@ -1,0 +1,197 @@
+--- kexts/NVRM/accel/nvrm-accel.cpp
++++ kexts/NVRM/accel/nvrm-accel.cpp
+@@ -2302,6 +2302,8 @@
+     unsigned int        getPixelFormat() const;
+     unsigned int        getSurfaceID() const;
+     unsigned int        get_use_count() const;   // X8: IOSurface use count (IOSurfaceIsInUse); exported by IOSurface.kext
++    void                increment_use_count();   // X10: exported by IOSurface.kext (T in BootKernelExtensions.kc, 26.7.3)
++    void                decrement_use_count();
+ };
+ // ---- X8 (extdisp-extend, 12-16 04:0x: WindowServer allocates a new 4K display surface per LG frame) ------------------
+ // Per head, one summary line per second: frames, how many of them came on a surface ID not seen among the last 16
+@@ -2532,11 +2534,16 @@
+ static SInt64 gCntX3SleepSkip, gCntX3SleepWaitUs;
+ static bool nvX3AsyncBusy(void);
+ static uint64_t gXeE2LastQueue;		// when the last compositor transaction was queued
++// X10 (accel 0.1.22): the same display-reconfiguration holds as E2 (first compositor transaction, mode change, adapter
++// present), but not the 1 s after every compositor pause: that one would leave the first second of every animation that
++// starts from an idle desktop (Mission Control, a scroll, a window drag) on the latch-signalled path.
++static uint64_t gX10HoldUntil;
+ static void nvXeE2Hold(unsigned ms, const char *why)
+ {
+     uint64_t now = mach_absolute_time(), d = 0;
+     nanoseconds_to_absolutetime((uint64_t)ms * 1000000ull, &d);
+     if (now + d > gXeE2HoldUntil) gXeE2HoldUntil = now + d;
++    if (now + d > gX10HoldUntil) gX10HoldUntil = now + d;
+     gXeFlipRingRun = 0;
+     static SInt32 said;
+     if (gIopXeEarly && OSIncrementAtomic(&said) < 24) ALOG("iop: E2 held for %u ms (%s)", ms, why);
+@@ -3282,7 +3289,83 @@
+     nvXeTlNote(&NVXeTl::sig);	// §37.9
+     OSAddAtomic64(1, &gCntXeDeferSignals);
+     _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(sg->pipe, nullptr);
++}
++/* X10 (accel 0.1.22, HP ui-smooth-20261216): two frames in flight on the built-in panel (head 4).
++   Measured 12-16 16:45 with 0.1.21 (debug.nvaccel_iop_xe_tl, 200 frames): composite 0.8 ms median, then the worker waits
++   10.8 ms median (p90 15 ms) for the latch before it signals the transaction, so WindowServer cannot start the next frame
++   for most of each refresh; frame gaps median 19 ms, p90 32 ms (60 -> 30 fps drops) while the GPU is mostly idle.
++   X10 signals the transaction right after the arming write (like E2), and makes that safe without E2's three-surface
++   condition: the surface the panel scans (the front) and the one armed but not yet latched are held "in use" with the
++   IOSurface use count (IOSurfaceIsInUse) until a later frame replaced them on the panel.  CoreDisplay's surface pool does
++   not hand out a surface that is in use, so WindowServer draws the next frame into a third surface instead of the one
++   still being scanned (triple buffering), and the worker still arms one frame at a time, after the previous latch.
++   Gate: boot-arg xegfxx10=1 or sysctl debug.xegfxaccel_x10_on=1 (default 0 = 0.1.21 behaviour).  Auto-off: 8 frames that
++   arrive on the surface scanned during their predecessor's early-signalled arm (WindowServer ignored the use count). */
++static int gIopXeX10 = -1;			// -1: boot-arg not read yet
++static IOSurface *gX10Front, *gX10Pend, *gX10Stale;	// use-count holds (worker only): scanned, armed-not-latched, armed-not-confirmed
++static SInt64 gCntX10Early, gCntX10Holds, gCntX10Releases, gCntX10Hazards, gCntX10Frames;
++static const char *gX10OffWhy = "-";
++static bool nvX10On(void)
++{
++    if (gIopXeX10 < 0) { int x = 0; gIopXeX10 = (PE_parse_boot_argn("xegfxx10", &x, sizeof x) && x == 1) ? 1 : 0;
++        ALOG("X10: two frames in flight on head 4 %s at start", gIopXeX10 ? "ON (boot-arg xegfxx10=1)" : "off (xegfxx10=1 or debug.xegfxaccel_x10_on=1 enables)"); }
++    return gIopXeX10 == 1;
++}
++static void nvX10Use(IOSurface **slot, IOSurface *s)
++{
++    if (!s) return;
++    ((OSObject *)s)->retain(); s->increment_use_count(); *slot = s;
++    OSAddAtomic64(1, &gCntX10Holds);
+ }
++static void nvX10Unuse(IOSurface **slot)
++{
++    IOSurface *s = *slot;
++    if (!s) return;
++    *slot = nullptr;
++    s->decrement_use_count(); ((OSObject *)s)->release();
++    OSAddAtomic64(1, &gCntX10Releases);
++}
++static void nvX10ReleaseAll(void) { nvX10Unuse(&gX10Stale); nvX10Unuse(&gX10Pend); nvX10Unuse(&gX10Front); }
++struct NVX10Arm { NVXeFlipSignal *sg; IOSurface *s; bool held; };
++// armed callback (flip worker, right after the arming write, no lock held): hold the scanned front and the armed frame,
++// then complete the transaction
++static void nvX10Armed(void *arg)
++{
++    NVX10Arm *x = (NVX10Arm *)arg;
++    if (gX10Front != gXeFlipFront) {	// first X10 frame, or the front changed behind X10 (adapter present, synchronous flip)
++        nvX10Unuse(&gX10Front);
++        nvX10Use(&gX10Front, gXeFlipFront);
++    }
++    nvX10Unuse(&gX10Pend);
++    nvX10Use(&gX10Pend, x->s);
++    x->held = true;
++    nvAccelXeFlipSignal(x->sg);
++}
++static int nvX10StatText(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++    char b[512];
++    snprintf(b, sizeof b, "X10 %s: frames %lld, early signals %lld, use holds %lld released %lld (held now %d%d%d), hazards %lld, "
++             "queue max depth %lld, last off reason %s", gIopXeX10 == 1 ? "on" : "off", (long long)gCntX10Frames,
++             (long long)gCntX10Early, (long long)gCntX10Holds, (long long)gCntX10Releases, gX10Front ? 1 : 0, gX10Pend ? 1 : 0,
++             gX10Stale ? 1 : 0, (long long)gCntX10Hazards, (long long)gXeDeferQMaxDepth, gX10OffWhy);
++    return SYSCTL_OUT(req, b, strlen(b) + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, xegfxaccel_x10, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, nvX10StatText, "A",
++            "X10: head-4 transactions signalled at the arming write, scanned surfaces held in use");
++static int nvX10OnSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++    (void)nvX10On();
++    int v = gIopXeX10 == 1 ? 1 : 0;
++    const int err = sysctl_handle_int(oidp, &v, 0, req);
++    if (err || !req->newptr) return err;
++    if (v != 0 && v != 1) return EINVAL;
++    gIopXeX10 = v;	// holds are released by the worker at its next frame when off
++    if (!v) gX10OffWhy = "sysctl";
++    ALOG("X10: %s by sysctl", v ? "ON" : "off");
++    return 0;
++}
++SYSCTL_PROC(_debug, OID_AUTO, xegfxaccel_x10_on, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, nvX10OnSysctl, "I",
++            "X10: 1 = two frames in flight on the built-in panel, 0 = signal after the latch (0.1.21)");
+ // Deferred flip worker: pops one queued frame at a time, maps its pages and waits for GT idle in this thread (not
+ // WindowServer's), arms the plane and signals the display-pipe transaction interrupt -- after the latch, or (E2) right
+ // after the arming write once WindowServer is seen rotating at least three surfaces.  One signal per frame WindowServer
+@@ -3321,18 +3404,35 @@
+                 ALOG("iop: E2 frame on the surface that was scanned during the last early-signalled arm (%lld so far) -- latch signal again",
+                      (long long)n + 1);
+         }
++        const bool x10 = nvX10On() && !gXeE2Halt && mach_absolute_time() >= gX10HoldUntil &&
++                         __atomic_load_n(&gXePresentActive, __ATOMIC_ACQUIRE) == 0;
++        if (!x10 && (gX10Front || gX10Pend || gX10Stale)) nvX10ReleaseAll();	// X10 off or held: nothing of ours stays in use
+         gXeFlipRingRun = (p.s == gXeFlipFront || p.s == gXeFlipPrev) ? 0 : gXeFlipRingRun + 1;
+-        const bool early = gIopXeEarly && !gXeE2Halt && gXeFlipRingRun >= NV_XE_EARLY_RUN &&
++        const bool early = x10 || (gIopXeEarly && !gXeE2Halt && gXeFlipRingRun >= NV_XE_EARLY_RUN &&
+                            mach_absolute_time() >= gXeE2HoldUntil &&
+-                           __atomic_load_n(&gXePresentActive, __ATOMIC_ACQUIRE) == 0;	// §37.13
++                           __atomic_load_n(&gXePresentActive, __ATOMIC_ACQUIRE) == 0);	// §37.13
+         NVXeFlipSignal sg = { p.pipe, gen, false };
++        NVX10Arm xa = { &sg, p.s, false };
+         NVXeTl *tl = &gXeTl[gXeTlN % 256];	// §37.9
+         bzero(tl, sizeof *tl); tl->q = p.tq; tl->pop = mach_absolute_time(); tl->sid = p.s->getSurfaceID(); tl->early = early;
+         gXeTlCur = tl;
+         gXeArmSeq = p.seq;	// §37.30
+-        const bool ok = nvAccelXeFlipArm(p.s, p.w, p.h, p.pitch, true, early ? nvAccelXeFlipSignal : nullptr, &sg, p.snap);
++        const bool ok = x10 ? nvAccelXeFlipArm(p.s, p.w, p.h, p.pitch, true, nvX10Armed, &xa, p.snap)
++                            : nvAccelXeFlipArm(p.s, p.w, p.h, p.pitch, true, early ? nvAccelXeFlipSignal : nullptr, &sg, p.snap);
+         gXeArmSeq = 0;
+         tl->ok = ok;
++        if (x10) {
++            OSAddAtomic64(1, &gCntX10Frames);
++            if (sg.done) OSAddAtomic64(1, &gCntX10Early);
++            if (ok && xa.held) {	// latched: the old front is no longer scanned; the frame just armed is the front now
++                nvX10Unuse(&gX10Front); nvX10Unuse(&gX10Stale);
++                gX10Front = gX10Pend; gX10Pend = nullptr;
++            } else if (xa.held) {	// armed but not confirmed live (the plane went back to the old front): keep it held until the next latch
++                nvX10Unuse(&gX10Stale);
++                gX10Stale = gX10Pend; gX10Pend = nullptr;
++            }
++            if (!gIopXeDefer) nvX10ReleaseAll();	// the arm failed for good (latch timeout): no more deferred frames to release them
++        }
+         nvAccelXeSnapFree(p.snap);
+         gXeFlipLastEarly = ok && sg.done;
+         if (gXeFlipLastEarly) OSAddAtomic64(1, &gCntXeEarlySignals);
+@@ -3369,9 +3469,20 @@
+         const uint64_t now = mach_absolute_time(), last = gXeE2LastQueue;
+         uint64_t gapNs = 0; if (last && now > last) absolutetime_to_nanoseconds(now - last, &gapNs);
+         if (!last) nvXeE2Hold(60000, "first compositor transaction");
+-        else if (gapNs > 500000000ull) nvXeE2Hold(1000, "compositor paused");
++        else if (gapNs > 500000000ull) { const uint64_t x10 = gX10HoldUntil; nvXeE2Hold(1000, "compositor paused"); gX10HoldUntil = x10; }   // X10: not this hold
+         gXeE2LastQueue = now;
+     }
++    // X10 hazard: WindowServer hands over the surface the panel still scans (the old front, held in use, while the next
++    // frame waits for its latch) -- it drew into a surface marked in use.  8 of them switch X10 off for this boot.
++    // Pointer compares only (the worker owns the holds); a stale read can only miss or add one count.
++    if (gIopXeX10 == 1) {
++        IOSurface *const f = __atomic_load_n(&gX10Front, __ATOMIC_ACQUIRE), *const pd = __atomic_load_n(&gX10Pend, __ATOMIC_ACQUIRE);
++        if (pd && f && s == f && s != pd) {
++            const SInt64 n = OSAddAtomic64(1, &gCntX10Hazards);
++            if (n < 8) ALOG("X10: frame on surface %u still scanned and held in use (%lld so far)", (unsigned)s->getSurfaceID(), (long long)n + 1);
++            if (n + 1 >= 8) { gIopXeX10 = 0; gX10OffWhy = "8 hazards"; ALOG("X10: 8 frames on a surface held in use -- X10 off for this boot"); }
++        }
++    }
+     ((OSObject *)s)->retain();
+     ((OSObject *)pipe)->retain();
+     void *snap = nvAccelXeSnapTake();	// §32.14: everything submitted up to this transaction, the composite included
+@@ -5080,7 +5191,9 @@
+       extern struct sysctl_oid sysctl__debug_nvaccel_iop_xe_locks, sysctl__debug_nvaccel_iop_xe_po, sysctl__debug_nvaccel_iop_xe_tl;
+       sysctl_register_oid(&sysctl__debug_nvaccel_iop_xe_locks); sysctl_register_oid(&sysctl__debug_nvaccel_iop_xe_po);
+       { extern struct sysctl_oid sysctl__debug_xegfxaccel_x3; sysctl_register_oid(&sysctl__debug_xegfxaccel_x3); }
+-      sysctl_register_oid(&sysctl__debug_nvaccel_iop_xe_tl); }
++      sysctl_register_oid(&sysctl__debug_nvaccel_iop_xe_tl);
++      { extern struct sysctl_oid sysctl__debug_xegfxaccel_x10, sysctl__debug_xegfxaccel_x10_on;   // X10
++        sysctl_register_oid(&sysctl__debug_xegfxaccel_x10); sysctl_register_oid(&sysctl__debug_xegfxaccel_x10_on); (void)nvX10On(); } }
+     { extern struct sysctl_oid sysctl__debug_nvaccel_iop_surf_repeat, sysctl__debug_nvaccel_iop_same_refresh,
+           sysctl__debug_nvaccel_iop_copy_overrun, sysctl__debug_nvaccel_iop_copy_cross,
+           sysctl__debug_nvaccel_iop_src_changed, sysctl__debug_nvaccel_iop_map_last_us,
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.21</string>
+-	<key>CFBundleVersion</key><string>0.1.21</string>
++	<key>CFBundleShortVersionString</key><string>0.1.22</string>
++	<key>CFBundleVersion</key><string>0.1.22</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

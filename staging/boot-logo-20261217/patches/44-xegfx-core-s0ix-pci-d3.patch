@@ -1,0 +1,164 @@
+--- a/gpu/xegfx/shim/src/xnu/xg_pm.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_pm.cpp
+@@ -8,6 +8,13 @@
+  *   wake:  run i915's resume sequence, open the gate.
+  * Boot argument xegfxpm=0 leaves the driver out of the power tree (behaviour before this file).
+  *
++ * HP S0ix (xegfxpcipm=1, default off): on macOS the PCI function's D-state at system sleep belongs to IOPCIFamily,
++ * not to the driver.  S0ixStandby saw 00:02.0 in D0 at the Deep Idle sleep action although i915's suspend_late had
++ * asked for D3hot.  With the flag the GPU nub gets enablePCIPowerManagement(D3) from kIOMessageSystemWillSleep to
++ * kIOMessageSystemHasPoweredOn only, so IOPCIFamily itself writes D3hot when the IOPCIDevice powers down for the sleep
++ * (and D0 + its config restore before XeGfxResident's resume), as -s0ixwifipm does for the Wi-Fi function.  Outside
++ * system sleep (restart, shutdown, idle) PCI power management stays off, exactly as before.
++ *
+  * v2 (after five hard boot freezes with v1, gone with xegfxpm=0):
+  *   - the gate is lock-free while open: v1 took an IOLock on every xg* call, and those calls can come from contexts
+  *     that must not block;
+@@ -40,6 +47,7 @@
+ 
+ static IOLock *gPmLock;
+ static volatile SInt32 gPmClosed, gPmActive, gPmSysSleep;
++static int gPmPciPm;		/* xegfxpcipm=1 */
+ static IOService *gPmDriver;
+ static IOPCIDevice *gPmPci;
+ static IONotifier *gPmSleepNotifier;
+@@ -128,7 +136,7 @@
+ static void
+ xg_pm_publish(const char *what)
+ {
+-	char b[256], t[200];
++	char b[320], t[256];
+ 
+ 	xg_i915_pm_text(t, sizeof(t));
+ 	snprintf(b, sizeof(b), "%s | %s", what, t);
+@@ -153,8 +161,12 @@
+ 			IOLog("XeGfx: pm: %d GPU calls still in flight after 3 s, suspending anyway\n", left);
+ 		int rc = xg_i915_pm_suspend();
+ 		xg_pm_publish(rc ? "suspend FAILED" : "suspended");
+-		if (rc)
++		if (rc) {
++			/* i915 did not suspend: IOPCIFamily must not put the running device in D3hot under it */
++			if (gPmPciPm)
++				gPmPci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
+ 			xg_pm_open();	/* the device stayed up: let the clients run */
++		}
+ 	} else {
+ 		int rc = xg_i915_pm_resume();
+ 		xg_pm_publish(rc ? "resume FAILED" : "resumed");
+@@ -170,10 +182,17 @@
+ 	switch (type) {
+ 	case kIOMessageSystemWillSleep:
+ 		OSCompareAndSwap(0, 1, (volatile UInt32 *)&gPmSysSleep);
++		if (gPmPciPm && gPmPci)
++			gPmPci->enablePCIPowerManagement(kPCIPMCSPowerStateD3);
+ 		break;
+ 	case kIOMessageSystemWillPowerOn:
++		OSCompareAndSwap(1, 0, (volatile UInt32 *)&gPmSysSleep);
++		break;
+ 	case kIOMessageSystemHasPoweredOn:
+ 		OSCompareAndSwap(1, 0, (volatile UInt32 *)&gPmSysSleep);
++		/* after the wake (IOPCIFamily already wrote D0 and restored config): PCI PM off again until the next sleep */
++		if (gPmPciPm && gPmPci)
++			gPmPci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
+ 		break;
+ 	default:
+ 		break;
+@@ -255,7 +274,8 @@
+ 	gPmPci->joinPMtree(gPmDriver);
+ 	gPmDriver->registerPowerDriver(gPmDriver, gPmStates, 2);
+ 	gPmDriver->changePowerStateTo(1);
+-	xg_pm_publish("attached under the GPU IOPCIDevice");
++	xg_pm_publish(gPmPciPm ? "attached under the GPU IOPCIDevice, xegfxpcipm=1 (IOPCIFamily D3hot at sleep)"
++	    : "attached under the GPU IOPCIDevice");
+ }
+ 
+ /* from XeGfxResident::start */
+@@ -268,6 +288,8 @@
+ 		IOLog("XeGfx: pm: off (boot argument xegfxpm=0)\n");
+ 		return;
+ 	}
++	if (!PE_parse_boot_argn("xegfxpcipm", &gPmPciPm, sizeof(gPmPciPm)))
++		gPmPciPm = 0;
+ 	gPmStartAbs = mach_absolute_time();
+ 	gPmLock = IOLockAlloc();
+ 	gPmDriver = resident;
+--- a/gpu/xkpi/src/i915/xg_i915_pm.c
++++ b/gpu/xkpi/src/i915/xg_i915_pm.c
+@@ -18,6 +18,8 @@
+ #include "i915_drv.h"
+ #include "i915_driver.h"
+ #include "gt/intel_gt.h"
++#include "intel_dmc.h"
++#include "i915_reg.h"
+ 
+ #include "xg_i915.h"
+ #include "xg_display_hook.h"
+@@ -42,6 +44,10 @@
+ 	unsigned int	sus_us, res_us;
+ 	unsigned int	post_wedged;		/* bit per GT wedged after resume */
+ 	unsigned int	count;
++	/* HP S0ix: read back right after suspend_late (PMCSR from config space; display regs only if still D0) */
++	u16		late_pmcsr;
++	u32		late_dc, late_pw2;
++	int		late_dmc;
+ };
+ 
+ static struct xg_i915_pm_trace xg_pm_tr;
+@@ -60,6 +66,37 @@
+ 	return ((unsigned int)((ktime_get_ns() - t0) / 1000ull));
+ }
+ 
++/*
++ * HP S0ix: did suspend_late's pci_set_power_state(D3hot) reach PMCSR, and did the display reach DC9?  Read-only.
++ * PMCSR & 3 == 3: D3hot (BAR reads would be all-ones, so the display registers are skipped).  Still D0: DC_STATE_EN
++ * (bit 3 = DC9) and PWR_WELL_CTL2 (driver request bits; 0 = every well released) are readable and recorded.
++ */
++static void
++xg_pm_late_probe(struct drm_i915_private *i915, struct pci_dev *pdev)
++{
++	u16 pmcsr = 0xffff;
++	u8 pm = 0, id = 0;
++	int guard;
++
++	/* walk the legacy capability list by hand (pci_find_capability needs a newbus method the shim lacks) */
++	pci_read_config_byte(pdev, 0x34, &pm);
++	for (guard = 0; pm >= 0x40 && guard < 48; guard++) {
++		pci_read_config_byte(pdev, pm, &id);
++		if (id == 0x01) {	/* power management: PMCSR at + 4 */
++			pci_read_config_word(pdev, pm + 4, &pmcsr);
++			break;
++		}
++		pci_read_config_byte(pdev, pm + 1, &pm);
++	}
++	xg_pm_tr.late_pmcsr = pmcsr;
++	xg_pm_tr.late_dmc = intel_dmc_has_payload(&i915->display);
++	xg_pm_tr.late_dc = xg_pm_tr.late_pw2 = ~0u;
++	if ((pmcsr & 3) == 0) {
++		xg_pm_tr.late_dc = intel_uncore_read_fw(&i915->uncore, DC_STATE_EN);
++		xg_pm_tr.late_pw2 = intel_uncore_read_fw(&i915->uncore, _MMIO(0x45404));
++	}
++}
++
+ int
+ xg_i915_pm_suspend(void)
+ {
+@@ -91,6 +128,7 @@
+ 	if (pm->suspend_late && (rc = pm->suspend_late(kdev)) != 0)
+ 		goto undo_suspend;
+ 
++	xg_pm_late_probe(i915, pdev);
+ 	xg_pm_suspended = 1;
+ 	__atomic_store_n(&xg_pm_transition, 0, __ATOMIC_SEQ_CST);
+ 	xg_pm_tr.sus_us = xg_us_since(t0);
+@@ -169,7 +207,9 @@
+ xg_i915_pm_text(char *out, int max)
+ {
+ 	return (snprintf(out, max,
+-	    "count %u suspended %d | suspend rc %d step %d %u us | resume rc %d step %d %u us wedged 0x%x",
++	    "count %u suspended %d | suspend rc %d step %d %u us | resume rc %d step %d %u us wedged 0x%x"
++	    " | late pmcsr 0x%04x dc 0x%08x pw2 0x%08x dmc %d",
+ 	    xg_pm_tr.count, xg_pm_suspended, xg_pm_tr.sus_rc, xg_pm_tr.sus_step, xg_pm_tr.sus_us,
+-	    xg_pm_tr.res_rc, xg_pm_tr.res_step, xg_pm_tr.res_us, xg_pm_tr.post_wedged));
++	    xg_pm_tr.res_rc, xg_pm_tr.res_step, xg_pm_tr.res_us, xg_pm_tr.post_wedged,
++	    xg_pm_tr.late_pmcsr, xg_pm_tr.late_dc, xg_pm_tr.late_pw2, xg_pm_tr.late_dmc));
+ }

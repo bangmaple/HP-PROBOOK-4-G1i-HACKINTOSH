@@ -1,0 +1,120 @@
+--- kexts/NVRM/accel/nvrm-accel.cpp
++++ kexts/NVRM/accel/nvrm-accel.cpp
+@@ -1016,6 +1016,18 @@
+              gGsShownMhz, gGsLastAct, gGsRpnMhz, gGsMemUsed, gGsMemBudget,
+              gVgtRaw, gVgtN, gVgtNonZero, gVgtPlaus, gVgtPlaus ? gVgtMin : 0, gVgtMax, gVgtActLo == 100000 ? 0 : gVgtActLo,
+              gVgtMvLo, gVgtActHi, gVgtMvHi, gVgtGate, gVgtPublishedMv);
++    {   // X7: why PCODE holds the GT clock below the request (GT0_PERF_LIMIT_REASONS, MTL+; bits 15:0 now, 31:16 logged)
++        const uint32_t r = gsGtRd(0x1381a8);
++        static const struct { uint32_t bit; const char *n; } kLim[] = { { 0, "PROCHOT" }, { 1, "THERMAL" }, { 5, "RATL" },
++            { 6, "VR_THERMALERT" }, { 7, "VR_TDC" }, { 8, "PL4" }, { 10, "PL1" }, { 11, "PL2" } };
++        size_t n = strlen(b);
++        n += (size_t)snprintf(b + n, sizeof b - n, " | X7 GT limit 0x1381a8 0x%08x now:", r);
++        for (unsigned i = 0; i < sizeof kLim / sizeof kLim[0] && n < sizeof b; i++)
++            if (r != 0xFFFFFFFFu && (r & (1u << kLim[i].bit))) n += (size_t)snprintf(b + n, sizeof b - n, " %s", kLim[i].n);
++        if (n < sizeof b) n += (size_t)snprintf(b + n, sizeof b - n, " logged:");
++        for (unsigned i = 0; i < sizeof kLim / sizeof kLim[0] && n < sizeof b; i++)
++            if (r != 0xFFFFFFFFu && (r & (1u << (16 + kLim[i].bit)))) n += (size_t)snprintf(b + n, sizeof b - n, " %s", kLim[i].n);
++    }
+     return SYSCTL_OUT(req, b, strlen(b) + 1);
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xegfxaccel_gpu_sensors_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
+@@ -3849,6 +3861,7 @@
+ static bool nvX3AsyncBusy(void);
+ static bool nvX3AsyncBusyH(unsigned head);
+ static bool nvX3AsyncQueue(NVDisplayPipe *pipe, IOSurface *s, unsigned head);
++static bool nvX3InLatchH(unsigned head);
+ #endif
+ bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
+ {
+@@ -3858,7 +3871,8 @@
+     if (nvX3AsyncOn()) {
+         unsigned h = 0;
+         NVAccel *a = NVAccel::gAccel;
+-        if (a && a->pipeFramebuffer(this, &h) && nvIsExtHead(h)) return gNvIop != 0 && !nvX3AsyncBusyH(h);
++        if (a && a->pipeFramebuffer(this, &h) && nvIsExtHead(h))   // X7: a frame only waiting for its latch is complete
++            return gNvIop != 0 && (!nvX3AsyncBusyH(h) || nvX3InLatchH(h));
+     }
+ #endif
+     return gNvIop != 0 && !nvAccelIopAsyncBusy(this) && !nvAccelXeFlipBusy();
+@@ -6316,9 +6330,18 @@
+     gX3FlipPrev[w] = gX3FlipFront[w]; gX3FlipFront[w] = s;
+     gX3FlipLive[w] = (int)slot;
+     gX3Flipping[w] = true;
++}
++static bool gX3Signalled[2];   // X7: nvX3Flip completed the transaction at its arming write (per worker)
++static volatile UInt32 gX3InLatch[2];   // X7: the worker only waits for that frame's latch
++static bool nvX3InLatchH(unsigned head) { return __atomic_load_n(&gX3InLatch[head == kNvExtHead2 ? 1 : 0], __ATOMIC_ACQUIRE) != 0; }
++static int nvX3PipeliningOn(void)
++{
++    static int v = -1;
++    if (v < 0) { int x = 0; v = (PE_parse_boot_argn("xegfxx3latchwait", &x, sizeof x) && x) ? 0 : 1; }
++    return v;
+ }
+ static bool nvX3Flip(unsigned head, unsigned w, IOSurface *s, unsigned long long W, unsigned long long H,
+-                     unsigned long long P)
++                     unsigned long long P, NVDisplayPipe *dpipe)
+ {
+     if (!gDispMmio || !nvX3ZeroCopyOn()) { gX3Stat[w].lastWhy = "off"; return false; }
+     const unsigned pipe = head == kNvExtHead2 ? 2u : 1u;
+@@ -6367,13 +6390,23 @@
+     if (nvAccelResidentCall("xgX3Flip", (void *)(uintptr_t)pipe, (void *)(uintptr_t)ggtt, nullptr, nullptr) != kIOReturnSuccess) {
+         OSAddAtomic64(1, &gX3Stat[w].refused); nvX3FlipStop(head, w, "core refused (pipe off)"); return false;
+     }
++    // X7: one frame in flight per head.  The frame before this one has latched (the worker waited for it), so the slot
++    // just mapped was not being scanned.  Complete WindowServer's transaction now, at the arming write, as the panel's
++    // K9 flip does (its `armed` callback): WindowServer composes the next frame while this one waits for the vblank.
++    // The latch wait below then only paces this worker.  Boot-arg xegfxx3latchwait=1 completes after the latch (X5).
+     const uint64_t t0 = mach_absolute_time();
+     gDispMmio[(0x7019cu + base) / 4] = ggtt;
++    if (dpipe && nvX3PipeliningOn()) {
++        __atomic_store_n(&gX3InLatch[w], 1, __ATOMIC_RELEASE);
++        _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(dpipe, nullptr);
++        gX3Signalled[w] = true;
++    }
+     bool latched = false;
+     for (unsigned i = 0; i < 60; i++) {   // PLANE_SURFLIVE: the plane scans the new frame (<= one refresh, 16.7 ms at 60 Hz)
+         if ((nvXeRd(0x701acu + base) & ~0xfffu) == ggtt) { latched = true; break; }
+         IOSleep(1);
+     }
++    __atomic_store_n(&gX3InLatch[w], 0, __ATOMIC_RELEASE);
+     const bool wasOn = gX3Flipping[w];
+     nvX3FlipKeep(w, s, slot);
+     if (!latched) {
+@@ -6419,7 +6452,7 @@
+     const unsigned xw = head == kNvExtHead2 ? 1u : 0u;   // X5
+     nvX3Retire(xw);
+     if (rot == 0) {
+-        if (nvX3Flip(head, xw, s, W, H, P)) {
++        if (nvX3Flip(head, xw, s, W, H, P, pipe)) {
+             nvX3StatFrame(xw);
+             OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
+             return;
+@@ -6483,12 +6516,13 @@
+         if (!p.s) { __atomic_store_n(&gX3Running[w], 0, __ATOMIC_RELEASE); IOLockUnlock(gX3Lock); return; }
+         IOLockUnlock(gX3Lock);
+         const uint64_t t0 = mach_absolute_time();
++        gX3Signalled[w] = false;
+         nvX3CopyOne(p.pipe, p.s);
+         gX3WorkLastUs = (SInt64)nvIopUsBetween(t0, mach_absolute_time());
+         if (gX3WorkLastUs > gX3WorkMaxUs) gX3WorkMaxUs = gX3WorkLastUs;
+         OSAddAtomic64(1, &gCntX3Done);
+         ((OSObject *)p.s)->release();
+-        _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(p.pipe, nullptr);
++        if (!gX3Signalled[w]) _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(p.pipe, nullptr);   // X7: else done at arming
+         ((OSObject *)p.pipe)->release();
+     }
+ }
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.16</string>
+-	<key>CFBundleVersion</key><string>0.1.16</string>
++	<key>CFBundleShortVersionString</key><string>0.1.17</string>
++	<key>CFBundleVersion</key><string>0.1.17</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

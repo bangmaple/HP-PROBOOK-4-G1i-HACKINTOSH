@@ -1,0 +1,23 @@
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -1355,6 +1355,20 @@
+ 	if (xg_nvram_u32("xegfx-vt-jpeg") == 1) {
+ 		nub->setProperty("AppleJPEGNumCores", 1ULL, 32);
+ 		IOLog("XeGfx V2: VT nub carries AppleJPEGNumCores (xegfx-vt-jpeg=1)\n");
++	}
++	/*
++	 * ProRes on Vulkan compute (libxevtcompute.dylib, ~/hackintosh/usb/video-prores-mp4v-20261215): Apple's
++	 * AppleAfterburnerProResDecoder.bundle item prores.afterburner (x86_64, VTIsHardwareAccelerated, ProRes 422/4444/RAW)
++	 * is eligible only with IORegistryRequiredKey IOAfterburnerProResDecode on a listed device. With the key every client
++	 * sees a hardware ProRes decoder (VTIsHardwareDecodeSupported('apcn') = YES); VTDecoderXPCService serves the item with
++	 * the compute decoder (XeCompute_Attach, flag /Library/GPUBundles/xemtl/enable-vt-prores). Without that, Apple's own
++	 * Afterburner factory fails cleanly (no Afterburner card: err 45) and VideoToolbox takes Apple's software decoder.
++	 * No x86_64 framework or bundle binary reads this key (dyld shared cache and plug-in scan: 0 occurrences; only the
++	 * bundle's Info.plist names it). Separate gate: NVRAM xegfx-vt-prores = 4-byte 1.
++	 */
++	if (xg_nvram_u32("xegfx-vt-prores") == 1) {
++		nub->setProperty("IOAfterburnerProResDecode", kOSBooleanTrue);
++		IOLog("XeGfx V2: VT nub carries IOAfterburnerProResDecode (xegfx-vt-prores=1)\n");
+ 	}
+ 	if ((d = OSDictionary::withCapacity(4)) != nullptr) {
+ 		xg_put(d, "gate", gate);

@@ -1,0 +1,5 @@
+4e3c1bd796a736a960005b1318a49fca2f0d392f357e39cc86373ddb02f743f0  battery-sensors/SSDT-HPBATS.aml
+add54e9bbb4d9d3de973fc4cd589f5f4d4103fd54912b304d290893136311c45  battery-sensors/SSDT-HPBATS.dsl
+a689bc295704b764aa4be71227f78fe9b4bbadde1a88f085785b9ba3c725a3d6  battery-sensors/tests/SSDT-TEST-BATSET.dsl
+f3cfb368b93b943335863a1accda0ce67ad2429e884544fea16cc9f4d2c7eb21  battery-sensors/tests/acpiexec-result.txt
+fb9e632803876096e3b4cc24a100461b276ae85aa74027065d200faf030318fb  battery-sensors/tests/run_acpiexec.sh

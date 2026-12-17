@@ -1,0 +1,75 @@
+--- x/Info.plist	2026-12-17 01:37:50
++++ x/Info.plist	2026-12-17 01:37:50
+@@ -15,9 +15,9 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>1.2.0</string>
++	<string>1.2.1</string>
+ 	<key>CFBundleVersion</key>
+-	<string>1.2.0</string>
++	<string>1.2.1</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>ThinkBookHWPFix</key>
+--- x/ThinkBookHWPFix.cpp	2026-12-17 01:37:50
++++ x/ThinkBookHWPFix.cpp	2026-12-17 01:37:50
+@@ -63,6 +63,11 @@
+ //  * 1.2.0-hp (core-monitor-perf 2026-12-16): opt-in root-only sysctls pl3 (MSR 0x615), pl4 (AC only, MSR 0x601 +
+ //    MCHBAR 0x59B0, <= 127 W), bdprochot (MSR 0x1FC bit 0, lazy per core in the hook, 2 s temperature guard while off,
+ //    -hphwpnobdp kill switch), bd_templimit; status line TS:. Nothing is written unless those sysctls are written.
++//  * 1.2.1-hp (ac-unplug 2026-12-17): ACPI AC device notifier (Notify(AC) from EC _Q06). (a) read-only AC/DC event
++//    recorder debug.hphwp.unplug (+ UNPLUG: status line, debug.hphwp.unplug_arm): 0x1B1/0x19C/0x64F/0x1FC/PL4/PL1/PL2/
++//    GT0 limit reasons every 50 ms for 3 s, PROCHOT log bits cleared per sample (hphwp_unplug=0 off, 1 no clearing).
++//    (b) DC limits react to the notify: dc_pl4 + PL1/PL2 re-apply burst over 3 s instead of the 15 s / 30 s ticks
++//    (DCFAST: status line; kill switch hphwp_dcfast=0). No new imports, no IPI.
+ //  * boot-arg arlhwp_epp=<0..255> = initial EPP override (default -1 = keep XCPM/CPUFriend EPP).
+ //
+ 
+@@ -2040,7 +2045,7 @@
+     uint32_t plLock = static_cast<uint32_t>((pl610 >> 63) & 1u);
+ 
+     int off = snprintf(buf, 8192,
+-        "v1.2.0-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu\n"
++        "v1.2.1-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu\n"
+         "HWP_PKG=0x%08llx(min=%u,max=%u,des=%u,epp=0x%02x) MSR_610=0x%016llx(PL1=%uW,PL2=%uW,lock=%u)\n"
+         "POWER_CTL(1FC)=0x%llx PKG_THERM(1B1)=0x%llx LIMIT_REASONS(64F)=0x%llx\n",
+         __atomic_load_n(&gHooked, __ATOMIC_RELAXED),
+@@ -2145,7 +2150,7 @@
+     return err;
+ }
+ 
+-static int gVersion = 120;   // debug.hphwp.version: lets scripts check they talk to the rendezvous-free build
++static int gVersion = 121;   // debug.hphwp.version: lets scripts check they talk to the rendezvous-free build
+ 
+ SYSCTL_NODE(_debug, OID_AUTO, hphwp, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
+             "Arrow Lake-H XCPM HWP unit scaling fix");
+@@ -2174,7 +2179,7 @@
+             nullptr, 0, sysctlMaxFloorHandler, "I",
+             "1 = raise per-core HWP max below the core's highest to highest (drops XCPM per-core caps)");
+ SYSCTL_INT(_debug_hphwp, OID_AUTO, version, CTLFLAG_RD | CTLFLAG_LOCKED, &gVersion, 0,
+-           "120 = 1.2.0-hp (pl3/pl4/bdprochot; 1.1.9 sleep quiesce; no runtime mp_rendezvous; PSys + MMIO RAPL + E2/cTDP/D-state readout, psys_pl, mmio_pl1/2, msr_pl1/2, d3_unused, edp, dc_pl4)");
++           "121 = 1.2.1-hp (unplug recorder, dcfast; 1.2.0 pl3/pl4/bdprochot; 1.1.9 sleep quiesce; no runtime mp_rendezvous; PSys + MMIO RAPL + E2/cTDP/D-state readout, psys_pl, mmio_pl1/2, msr_pl1/2, d3_unused, edp, dc_pl4)");
+ SYSCTL_PROC(_debug_hphwp, OID_AUTO, psys_pl,
+             CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+             nullptr, 0, sysctlPsysHandler, "I",
+--- x/build.sh	2026-12-17 01:37:50
++++ x/build.sh	2026-12-17 01:37:50
+@@ -57,7 +57,7 @@
+   -DDRIVER_PRIVATE
+   -D__APPLE_API_PRIVATE
+   -DPRODUCT_NAME=ThinkBookHWPFix
+-  -DMODULE_VERSION=1.2.0
++  -DMODULE_VERSION=1.2.1
+   -isystem "$LILU_INC"
+   -I"$SDK/Headers"
+   -isystem "$RES/include"
+@@ -81,7 +81,7 @@
+ #include <mach/mach_types.h>
+ extern kern_return_t ThinkBookHWPFix_kern_start(kmod_info_t *ki, void *d);
+ extern kern_return_t ThinkBookHWPFix_kern_stop(kmod_info_t *ki, void *d);
+-__attribute__((visibility("default"))) KMOD_EXPLICIT_DECL(com.thinkbook.HWPFix, "1.2.0", ThinkBookHWPFix_kern_start, ThinkBookHWPFix_kern_stop)
++__attribute__((visibility("default"))) KMOD_EXPLICIT_DECL(com.thinkbook.HWPFix, "1.2.1", ThinkBookHWPFix_kern_start, ThinkBookHWPFix_kern_stop)
+ __private_extern__ kmod_start_func_t *_realmain = ThinkBookHWPFix_kern_start;
+ __private_extern__ kmod_stop_func_t  *_antimain = ThinkBookHWPFix_kern_stop;
+ __private_extern__ int _kext_apple_cc = __APPLE_CC__;

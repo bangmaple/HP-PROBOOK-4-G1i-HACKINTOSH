@@ -1,0 +1,182 @@
+diff --git a/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.cpp b/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.cpp
+index 52b1076..20554eb 100644
+--- a/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.cpp
++++ b/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.cpp
+@@ -104,6 +104,14 @@ void VoodooI2CMultitouchHIDEventDriver::handleInterruptReport(AbsoluteTime times
+     if (!readyForReports() || report_type != kIOHIDReportTypeInput)
+         return;
+ 
++    // HP: reports read between our sleep and our wake are stale (latched before/at sleep): drop them
++    if (hp_suspended)
++        return;
++
++    // HP: first report after wake: end the touches that were still down at sleep before parsing new ones
++    if (hp_lift_mask)
++        hpSendLift(timestamp);
++
+     if (digitiser.contact_count && digitiser.contact_count->getValue()) {
+         digitiser.current_contact_count = digitiser.contact_count->getValue();
+         
+@@ -789,9 +797,104 @@ void VoodooI2CMultitouchHIDEventDriver::setDigitizerProperties() {
+ }
+ 
+ IOReturn VoodooI2CMultitouchHIDEventDriver::setPowerState(unsigned long whichState, IOService* whatDevice) {
++    if (whatDevice == this)
++        hpPowerChange(whichState != 0);
+     return kIOPMAckImplied;
+ }
+ 
++/*
++ * HP: wake phantom-gesture fix (-vi2chidnorelease = off).
++ * A finger or palm that is on the surface when the device is put to sleep (lid close) never gets its
++ * break-touch: the HID transducer keeps tip_switch = 1, VoodooInput keeps touch_active[] set and the
++ * MultitouchSupport stack keeps the finger down at its old position. After wake the first new touch
++ * reuses that identifier as an already-active finger that jumps from the old spot (phantom scroll),
++ * and stale + new fingers add up to 3/4-finger gestures (Mission Control).
++ * Fix (same idea as Linux input_dev_release_keys / hid-multitouch mt_release_contacts on resume):
++ *  - sleep: stop accepting reports, remember which transducers were down, reset their HID state;
++ *  - wake:  accept reports again; the first report sends one lift frame for the remembered contacts
++ *           before it is parsed. That is the earliest point where the whole input stack (VoodooInput,
++ *           AppleMultitouch, our PM children) is awake again.
++ * Runs on the work loop gate, serialised with handleInterruptReport.
++ */
++void VoodooI2CMultitouchHIDEventDriver::hpPowerChangeGated(bool *on) {
++    hp_suspended = !*on;
++    if (*on)
++        return;
++
++    OSArray *all = digitiser.transducers;
++    if (!all)
++        return;
++
++    AbsoluteTime now;
++    clock_get_uptime(&now);
++    for (unsigned int i = 0; i < all->getCount(); i++) {
++        VoodooI2CDigitiserTransducer *t = OSDynamicCast(VoodooI2CDigitiserTransducer, all->getObject(i));
++        if (!t)
++            continue;
++        if (t->type != kDigitiserTransducerStylus && i < 32 && (t->tip_switch.value() || t->physical_button.value()))
++            hp_lift_mask |= (1U << i);
++        t->tip_switch.update(0, now);
++        t->physical_button.update(0, now);
++        t->tip_pressure.update(0, now);
++        t->coordinates.x.update(t->coordinates.x.value(), now);   // no motion in the lift frame
++        t->coordinates.y.update(t->coordinates.y.value(), now);
++        if (t->type == kDigitiserTransducerStylus)
++            t->in_range = false;
++    }
++    digitiser.current_report = 1;
++    digitiser.report_count = 1;
++}
++
++void VoodooI2CMultitouchHIDEventDriver::hpSendLift(AbsoluteTime timestamp) {
++    UInt32 mask = hp_lift_mask;
++    hp_lift_mask = 0;
++
++    OSArray *all = digitiser.transducers;
++    if (!all || !all->getCount() || !multitouch_interface)
++        return;
++
++    VoodooI2CDigitiserTransducer *first = OSDynamicCast(VoodooI2CDigitiserTransducer, all->getObject(0));
++    OSArray *lift = OSArray::withCapacity(all->getCount());
++    if (!lift)
++        return;
++    // keep the engine's index layout (it skips slot 0 when the first transducer is a stylus)
++    if (first && first->type == kDigitiserTransducerStylus)
++        lift->setObject(first);
++
++    UInt8 lifted = 0;
++    for (unsigned int i = 0; i < all->getCount() && i < 32 && lifted < 10 /* VOODOO_INPUT_MAX_TRANSDUCERS */; i++) {
++        VoodooI2CDigitiserTransducer *t = OSDynamicCast(VoodooI2CDigitiserTransducer, all->getObject(i));
++        if (!t || !(mask & (1U << i)))
++            continue;
++        t->is_valid = true;   // tip_switch/physical_button are 0 since sleep: the engine sends break-touch
++        lift->setObject(t);
++        lifted++;
++    }
++
++    if (lifted) {
++        VoodooI2CMultitouchEvent event;
++        event.contact_count = lifted;
++        event.transducers = lift;
++        // straight to the interface: the touchscreen forwardReport() does not forward 0/1-contact frames
++        // VoodooInput stamps its trailing no-touch frames +10/+20 ms: start 30 ms back so the
++        // MT timestamps stay monotonic when the real report (at `timestamp`) follows
++        uint64_t back;
++        nanoseconds_to_absolutetime(30000000ULL, &back);
++        AbsoluteTime lift_ts = timestamp > back ? timestamp - back : timestamp;
++        multitouch_interface->handleInterruptReport(event, lift_ts);
++        hp_lift_count += lifted;
++        setProperty("HPWakeLiftedContacts", hp_lift_count, 32);
++        IOLog("%s::%s released %u contact(s) left down at sleep\n", getName(), name, lifted);
++    }
++    OSSafeReleaseNULL(lift);
++}
++
++void VoodooI2CMultitouchHIDEventDriver::hpPowerChange(bool on) {
++    if (hp_release_disabled || !command_gate)
++        return;
++    command_gate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &VoodooI2CMultitouchHIDEventDriver::hpPowerChangeGated), &on);
++}
++
+ bool VoodooI2CMultitouchHIDEventDriver::start(IOService* provider) {
+     if (!super::start(provider))
+         return false;
+@@ -809,6 +912,12 @@ bool VoodooI2CMultitouchHIDEventDriver::start(IOService* provider) {
+     }
+     work_loop->addEventSource(command_gate);
+ 
++    {
++        char dummy[8];
++        hp_release_disabled = PE_parse_boot_argn("-vi2chidnorelease", dummy, sizeof(dummy));
++        setProperty("HPWakeContactRelease", hp_release_disabled ? "off (-vi2chidnorelease)" : "on");
++    }
++
+     attached_hid_pointer_devices = OSSet::withCapacity(1);
+     registerHIDPointerNotifications();
+ 
+diff --git a/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.hpp b/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.hpp
+index 60b9558..f250714 100644
+--- a/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.hpp
++++ b/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.hpp
+@@ -272,7 +272,19 @@ class EXPORT VoodooI2CMultitouchHIDEventDriver : public IOHIDEventService {
+      */
+     virtual IOReturn parseElements(UInt32 usage);
+ 
++    /* HP: called from setPowerState (base and PTP). Going down: stop accepting reports and lift every
++     * contact that is still down. Coming up: lift/reset again, then accept reports. -vi2chidnorelease = off.
++     */
++    void hpPowerChange(bool on);
++
+  private:
++    bool hp_suspended = false;
++    bool hp_release_disabled = false;
++    UInt32 hp_lift_mask = 0;    // transducer indices that were down when we went to sleep
++    UInt32 hp_lift_count = 0;   // contacts released after wake (ioreg HPWakeLiftedContacts)
++    void hpPowerChangeGated(bool *on);
++    void hpSendLift(AbsoluteTime timestamp);
++
+     SInt32 absolute_axis_removal_percentage = 15;
+     
+     bool ignore_all;
+diff --git a/VoodooI2CHID/VoodooI2CPrecisionTouchpadHIDEventDriver.cpp b/VoodooI2CHID/VoodooI2CPrecisionTouchpadHIDEventDriver.cpp
+index ddc5e7b..ec8ff6a 100644
+--- a/VoodooI2CHID/VoodooI2CPrecisionTouchpadHIDEventDriver.cpp
++++ b/VoodooI2CHID/VoodooI2CPrecisionTouchpadHIDEventDriver.cpp
+@@ -50,12 +50,15 @@ IOReturn VoodooI2CPrecisionTouchpadHIDEventDriver::setPowerState(unsigned long w
+     if (whatDevice != this)
+         return kIOReturnInvalid;
+     if (!whichState) {
+-        if (awake)
++        if (awake) {
++            hpPowerChange(false);
+             awake = false;
++        }
+     } else {
+         if (!awake) {
+             IOSleep(10);
+             enterPrecisionTouchpadMode();
++            hpPowerChange(true);
+ 
+             awake = true;
+         }

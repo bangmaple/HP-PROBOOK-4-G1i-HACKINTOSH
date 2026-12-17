@@ -1,0 +1,42 @@
+diff --git a/Sensors/SMCBatteryManager/ACPIBattery.cpp b/Sensors/SMCBatteryManager/ACPIBattery.cpp
+index b6f555c..7122c89 100644
+--- a/Sensors/SMCBatteryManager/ACPIBattery.cpp
++++ b/Sensors/SMCBatteryManager/ACPIBattery.cpp
+@@ -154,10 +154,19 @@ bool ACPIBattery::getBatteryInfo(BatteryInfo &bi, bool extended) {
+ 						averageRateAvailable = true;
+ 					if (!(supplementConfig & (1U << BSSTemperatureSMBusOnly)))
+ 						bi.state.publishTemperatureKey = true;
++					supplementManufactureDate = bi.manufactureDate;
++					supplementManufacturerData = bi.batteryManufacturerData;
+ 				}
+ 			}
+ 			supplement->release();
+ 		}
++	} else if (supplementConfig > 0) {
++		// Later static refreshes: re-apply the values read from CBIS on the first pass.
++		if (supplementConfig & (1U << BISManufactureDate))
++			bi.manufactureDate = supplementManufactureDate;
++		bi.batteryManufacturerData = supplementManufacturerData;
++		if (!(supplementConfig & (1U << BSSTemperatureSMBusOnly)))
++			bi.state.publishTemperatureKey = true;
+ 	}
+ 	DBGLOG("acpib", "supplement config %x", supplementConfig);
+ 
+diff --git a/Sensors/SMCBatteryManager/ACPIBattery.hpp b/Sensors/SMCBatteryManager/ACPIBattery.hpp
+index 32d131b..0fe05d0 100644
+--- a/Sensors/SMCBatteryManager/ACPIBattery.hpp
++++ b/Sensors/SMCBatteryManager/ACPIBattery.hpp
+@@ -124,6 +124,13 @@ public:
+ 	 */
+ 	bool averageRateAvailable {false};
+ 
++	/**
++	 *  Static supplement (CBIS) values. CBIS is evaluated only once, but every static refresh
++	 *  starts from a fresh BatteryInfo, so keep them here and re-apply them on each refresh.
++	 */
++	uint16_t supplementManufactureDate {0};
++	BatteryInfo::BatteryManufacturerData supplementManufacturerData {};
++
+ private:
+ 	uint32_t getNumberFromArray(OSArray *array, uint32_t index);
+ 

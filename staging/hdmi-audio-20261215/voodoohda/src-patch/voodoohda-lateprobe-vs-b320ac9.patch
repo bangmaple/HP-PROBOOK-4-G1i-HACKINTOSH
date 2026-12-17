@@ -1,0 +1,259 @@
+diff -ru -x S VoodooHDA-b320ac9-pristine/tranc/Parser.cpp VoodooHDA-b320ac9/tranc/Parser.cpp
+--- VoodooHDA-b320ac9-pristine/tranc/Parser.cpp	2026-12-15 04:43:24
++++ VoodooHDA-b320ac9/tranc/Parser.cpp	2026-12-15 05:46:58
+@@ -79,6 +79,7 @@
+ 			codec->numVerbsSent = 0;
+ 			codec->numFuncGroups = 0;
+ 			codec->intelVendorNid = 0;
++			codec->lateProbed = false;
+ 			codec->cad = i;
+ 			mCodecs[i] = codec;
+ 			probeCodec(codec);
+@@ -313,7 +314,8 @@
+ 				((control->ossmask == 0) ? " [UNUSED]" : ""));
+ 	}
+ */	
+-	createPrefPanelMemoryBuf(funcGroup);
++	if (!mLateProbing)
++		createPrefPanelMemoryBuf(funcGroup);
+ }
+ 
+ void VoodooHDADevice::powerup(FunctionGroup *funcGroup)
+@@ -1856,7 +1858,32 @@
+ 		errorMsg("Wrong channels number %d!\n", cnt);
+ 		return;
+ 	}
+-	if (mNumChannels == 0) {
++	if (mLateProbeMode && mNumChannels + cnt <= mChannelsCap) {
++		/* hdmi-audio: room reserved, mChannels stays where the engines point */
++	} else if (mLateProbeMode && mStarted) {
++		/* cannot happen (lateProbeCodecs checks the room first); never realloc under live engines */
++		errorMsg("VoodooHDA HDMI: no channel room for late codec (%d + %d > %d)\n", mNumChannels, cnt, mChannelsCap);
++		for (int j = 0; j < funcGroup->audio.numAssocs; j++)
++			assocs[j].enable = 0;
++		return;
++	} else if (mLateProbeMode) {
++		/* hdmi-audio: boot-time binds: reserve 64 spare channels so a late codec never moves mChannels */
++		int cap = mNumChannels + cnt + 64;
++		Channel *ch = (Channel *) allocMem(sizeof (Channel) * cap);
++		if (!ch) {
++			errorMsg("Channels memory allocation failed!\n");
++			return;
++		}
++		bzero(ch, sizeof (Channel) * cap);
++		if (mNumChannels) {
++			memcpy(ch, mChannels, sizeof (Channel) * mNumChannels);
++			freeMem(mChannels);
++			for (int j = 0; j < mNumChannels; j++)
++				ch[j].caps.formats = ch[j].formats;
++		}
++		mChannels = ch;
++		mChannelsCap = cap;
++	} else if (mNumChannels == 0) {
+ 		mChannels = (Channel *) allocMem(sizeof (Channel) * cnt);
+ 		if (!mChannels) {
+ 			errorMsg("Channels memory allocation failed!\n");
+diff -ru -x S VoodooHDA-b320ac9-pristine/tranc/Private.h VoodooHDA-b320ac9/tranc/Private.h
+--- VoodooHDA-b320ac9-pristine/tranc/Private.h	2026-12-15 04:43:24
++++ VoodooHDA-b320ac9/tranc/Private.h	2026-12-15 05:46:50
+@@ -326,6 +326,7 @@
+ 	FunctionGroup *funcGroups;
+ 	int	numFuncGroups;
+ 	nid_t intelVendorNid;	/* Intel display codec vendor widget, 0 if none */
++	bool lateProbed;	/* hdmi-audio: found by lateProbeCodecs() after start (vhda-lateprobe) */
+ } Codec;
+ 
+ /* ATI HDMI codec: vendor ID 0x1002 (all known ATI/AMD HDMI codec IDs) */
+diff -ru -x S VoodooHDA-b320ac9-pristine/tranc/VoodooHDADevice.cpp VoodooHDA-b320ac9/tranc/VoodooHDADevice.cpp
+--- VoodooHDA-b320ac9-pristine/tranc/VoodooHDADevice.cpp	2026-12-15 04:43:24
++++ VoodooHDA-b320ac9/tranc/VoodooHDADevice.cpp	2026-12-15 05:49:15
+@@ -210,6 +210,17 @@
+ 	mNotificationObj = NULL;
+ 	mNumHDMIEngines = 0;
+ 	bzero(mHDMIEngines, sizeof(mHDMIEngines));
++	mLateProbeMode = 0;
++	mLateProbeTicks = 0;
++	mChannelsCap = 0;
++	mLateProbing = false;
++	mStarted = false;
++	if (PE_parse_boot_argn("vhda-lateprobe", &boot_arg, sizeof boot_arg))
++		mLateProbeMode = (boot_arg > 2U) ? 2U : boot_arg;
++	else if (PE_parse_boot_argn("-vhdalateprobe", &boot_arg, sizeof boot_arg))
++		mLateProbeMode = 1U;
++	if (mLateProbeMode)
++		IOLog("VoodooHDA HDMI: late codec probe enabled, mode %u\n", (unsigned)mLateProbeMode);
+ //	IOLog("VoodooHDA DBG: init() called, dict=%p\n", dict);
+ 	if (!super::init(dict)) {
+ 		IOLog("VoodooHDA DBG: super::init() FAILED\n");
+@@ -856,6 +867,15 @@
+ 	}
+ 	UNLOCK();
+ 
++	if (mLateProbeMode && mTimerSource) {
++		/* hdmi-audio: poll STATESTS every 2 s for 5 min for codecs that come up after start
++		 * (the Intel display codec appears only once the display driver powers it) */
++		mLateProbeTicks = 150;
++		mStarted = true;
++		mTimerSource->setTimeoutMS(2000);
++		mTimerSource->enable();
++	}
++
+ 	result = true;
+ done:
+ 	if (!result)
+@@ -1221,10 +1241,18 @@
+ 	writeData32(HDAC_INTCTL, HDAC_INTCTL_CIE | HDAC_INTCTL_GIE);
+ 	IODelay(1000);
+ 
++	UInt16 resumeStateStatus = mLateProbeMode ? readData16(HDAC_STATESTS) : 0;
+ 	for (int codecNum = 0; codecNum < HDAC_CODEC_MAX; codecNum++) {
+ 		Codec *codec = mCodecs[codecNum];
+ 		if (!codec)
+ 			continue;
++		if (codec->lateProbed && !HDAC_STATESTS_SDIWAKE(resumeStateStatus, codecNum)) {
++			/* hdmi-audio: the display codec is not up yet after wake; skip it rather than
++			 * time out on every restore verb */
++			errorMsg("VoodooHDA HDMI: late codec #%d absent after resume (STATESTS 0x%04x), not restored\n",
++					codecNum, (unsigned)resumeStateStatus);
++			continue;
++		}
+ 		for (int funcGroupNum = 0; funcGroupNum < codec->numFuncGroups; funcGroupNum++) {
+ 			FunctionGroup *funcGroup = &codec->funcGroups[funcGroupNum];
+ 			if (funcGroup->nodeType != HDA_PARAM_FCT_GRP_TYPE_NODE_TYPE_AUDIO) {
+@@ -2800,11 +2828,16 @@
+     device->logMsg("total interrupts: %lld (%lld channel interrupts)\n", device->mTotalInt,
+ 			device->mTotalChanInt);
+ 
++	if (device->mLateProbeTicks > 0) {
++		device->mLateProbeTicks--;
++		device->lateProbeCodecs();
++	}
++
+ 	device->lock(__FUNCTION__);
+ 	device->intelHdmiPollPresence();
+ 	device->unlock(__FUNCTION__);
+ 
+-	source->setTimeoutMS(10000);
++	source->setTimeoutMS(device->mLateProbeTicks > 0 ? 2000 : 10000);
+ }
+ 
+ /********************************************************************************************/
+@@ -3142,6 +3175,13 @@
+ 	for (int i = 0; i < mNumChannels && i < chid; i++)
+ 		if (channel->direction == mChannels[i].direction)
+ 			ord++;
++	if (mLateProbing && ord >= ((direction == PCMDIR_PLAY) ? mOutStreamsSup : mInStreamsSup)) {
++		/* hdmi-audio: late codec, no free stream descriptor of this direction */
++		errorMsg("VoodooHDA HDMI: late channel %d: no free %s stream (ord %d)\n", chid,
++				(direction == PCMDIR_PLAY) ? "output" : "input", ord);
++		channel->numBlocks = 0;
++		return NULL;
++	}
+ 	if (direction == PCMDIR_PLAY)
+ 		channel->off = (mInStreamsSup + ord) << 5;
+ 	else
+@@ -3447,6 +3487,86 @@
+ 		sendCommand(HDA_CMD_SET_POWER_STATE(cad, channel->io[i], HDA_CMD_POWER_STATE_D0), cad);
+ 	if (pin != (nid_t)-1)
+ 		sendCommand(HDA_CMD_SET_POWER_STATE(cad, pin, HDA_CMD_POWER_STATE_D0), cad);
++}
++
++/*
++ * hdmi-audio (opt-in, boot-arg vhda-lateprobe=1|2 or -vhdalateprobe; off by default).
++ * scanCodecs() reads STATESTS once, about a second into boot. On Meteor/Arrow Lake the
++ * Intel display codec (8086:281D, codec address 2) only answers once the display driver has
++ * powered the audio well and pulsed codec wake, which XeGfx does later, so it is never probed.
++ * Called from the timer (workloop thread, mLock not held): probe codecs that have signalled
++ * STATESTS since start (mode 2: also try address 2 directly), then create their engines.
++ * mChannels has room reserved at boot (audioBindAssociation) so live engines never see it move.
++ */
++void VoodooHDADevice::lateProbeCodecs()
++{
++	int oldNumChannels, n;
++	UInt16 stateStatus, mask;
++
++	LOCK();
++	stateStatus = readData16(HDAC_STATESTS);
++	mask = stateStatus & HDAC_STATESTS_SDIWAKE_MASK;
++	if (mLateProbeMode >= 2)
++		mask |= (1U << 2);
++	for (n = 0; n < HDAC_CODEC_MAX; n++)
++		if (mCodecs[n])
++			mask &= ~(1U << n);
++	if (!mask) {
++		UNLOCK();
++		return;
++	}
++	if (mChannelsCap - mNumChannels < 50) {
++		errorMsg("VoodooHDA HDMI: late probe: no channel room (%d of %d used)\n", mNumChannels, mChannelsCap);
++		mLateProbeTicks = 0;
++		UNLOCK();
++		return;
++	}
++	oldNumChannels = mNumChannels;
++	enableMsgBuffer(true);
++	mLateProbing = true;
++	for (n = 0; n < HDAC_CODEC_MAX; n++) {
++		if (!(mask & (1U << n)))
++			continue;
++		Codec *codec = (Codec *) allocMem(sizeof (*codec));
++		if (!codec)
++			continue;
++		bzero(codec, sizeof (*codec));
++		codec->cad = n;
++		codec->lateProbed = true;
++		mCodecs[n] = codec;
++		UInt32 id = sendCommand(HDA_CMD_GET_PARAMETER(n, 0, HDA_PARAM_VENDOR_ID), n);
++		if (id == HDAC_INVALID || id == 0) {
++			/* not there (mode 2 guess, or a stale bit): forget it, try again next tick */
++			mCodecs[n] = NULL;
++			freeMem(codec);
++			continue;
++		}
++		IOLog("VoodooHDA HDMI: late codec #%d (STATESTS 0x%04x) id 0x%08x, probing\n", n,
++				(unsigned)stateStatus, (unsigned)id);
++		/* clear only this codec's status bit, once it answers (a codec that signals before it
++		 * responds is retried on the next tick) */
++		writeData16(HDAC_STATESTS, (UInt16)(1U << n));
++		probeCodec(codec);
++		dumpMsg("Codec #%d: %s (vendor ID: %04x, device ID: %04x) [late]\n", codec->cad,
++				findCodecName(codec), codec->vendorId, codec->deviceId);
++		if (codec->vendorId == INTEL_VENDORID)
++			mLateProbeTicks = 0;	/* the display codec is what we were waiting for */
++	}
++	mLateProbing = false;
++	enableMsgBuffer(false);
++	UNLOCK();
++
++	for (n = oldNumChannels; n < mNumChannels; n++) {
++		Channel *channel = &mChannels[n];
++		if (!channel->pcmDevice || !channel->buffer || !channel->numBlocks) {
++			logMsg("VoodooHDA HDMI: late channel %d not usable, no engine\n", n);
++			continue;
++		}
++		if (!createAudioEngine(channel))
++			errorMsg("VoodooHDA HDMI: createAudioEngine for late channel %d failed\n", n);
++	}
++	IOLog("VoodooHDA HDMI: late probe done, channels %d -> %d, HDMI engines %d\n",
++			oldNumChannels, mNumChannels, mNumHDMIEngines);
+ }
+ 
+ void VoodooHDADevice::streamSetup(Channel *channel)
+diff -ru -x S VoodooHDA-b320ac9-pristine/tranc/VoodooHDADevice.h VoodooHDA-b320ac9/tranc/VoodooHDADevice.h
+--- VoodooHDA-b320ac9-pristine/tranc/VoodooHDADevice.h	2026-12-15 04:43:24
++++ VoodooHDA-b320ac9/tranc/VoodooHDADevice.h	2026-12-15 05:46:50
+@@ -456,6 +456,14 @@
+   void intelHdmiPollPresence();
+   void intelHdmiPrepareStream(Channel *channel);
+   void intelHdmiFinishStream(Channel *channel);
++	/* hdmi-audio: opt-in late codec probe (boot-arg vhda-lateprobe=1|2 or -vhdalateprobe).
++	 * 0 (default) = behaviour of the stock 3.7.0 build. */
++	UInt32 mLateProbeMode;
++	int mLateProbeTicks;	/* timer ticks left in the probe window */
++	int mChannelsCap;	/* mChannels capacity when mLateProbeMode != 0 (no realloc after start) */
++	bool mLateProbing;	/* inside lateProbeCodecs() */
++	bool mStarted;	/* initHardware() has created the boot-time engines */
++	void lateProbeCodecs();
+ 	void* mNotificationObj;
+ 	void* installVoodooHDAMatchedNotificationHandlers(void);
+ 	void uninstallVoodooHDAMatchedNotificationHandlers(void* obj);

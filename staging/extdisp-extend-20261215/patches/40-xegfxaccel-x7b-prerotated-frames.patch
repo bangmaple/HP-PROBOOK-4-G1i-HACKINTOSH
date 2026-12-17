@@ -1,0 +1,55 @@
+--- kexts/NVRM/accel/nvrm-accel.cpp
++++ kexts/NVRM/accel/nvrm-accel.cpp
+@@ -6445,11 +6445,35 @@
+         if (sym) sym->release();
+         if (sr != kIOReturnSuccess || !si.kva || si.pitch < 4ull * si.width || !si.width || !si.height) return;
+     }
+-    const unsigned rot = si.reserved & 0xf0u, PW = si.width, PH = si.height, DP = si.pitch;
+-    const bool swap = (rot & 0x10u) != 0;
+-    if (rot != 0 && rot != 0x30u && rot != 0x60u && rot != 0x50u) return;
+-    if ((swap ? (W != PH || H != PW) : (W != PW || H != PH))) return;   // the frame is the logical (rotated) desktop
++    unsigned rot = si.reserved & 0xf0u;
++    const unsigned PW = si.width, PH = si.height, DP = si.pitch;
+     const unsigned xw = head == kNvExtHead2 ? 1u : 0u;   // X5
++    if (rot != 0 && rot != 0x30u && rot != 0x60u && rot != 0x50u) return;
++    {
++        // X7b (hardware 12-16 03:48, DELL at 90 degrees: frames silently dropped, picture frozen unrotated): with
++        // IOFBTransform selected WindowServer may hand over frames it already rotated to the plane's own orientation.
++        // A 90/270 frame of the plane's size is shown as it is (and may flip zero-copy); the logical (axis-swapped) frame
++        // is still rotated here.  180 cannot be told apart by size: it follows what the 90/270 frames showed.
++        static bool preRot[2];
++        const bool swapRot = (rot & 0x10u) != 0;
++        if (rot != 0 && swapRot && PW != PH && W == PW && H == PH) {
++            if (!preRot[xw]) ALOG("X7b: head %u: WindowServer rotates the frames itself (%llux%llu on a %ux%u plane, transform 0x%x)",
++                                  head, W, H, PW, PH, rot);
++            preRot[xw] = true;
++            rot = 0;
++        } else if (rot == 0x60u && preRot[xw])
++            rot = 0;
++        const bool swap = (rot & 0x10u) != 0;
++        if (swap ? (W != PH || H != PW) : (W != PW || H != PH)) {   // fits neither way: say so instead of dropping silently
++            static SInt64 miss[2];
++            const SInt64 n = OSAddAtomic64(1, &miss[xw]);
++            if (n < 8 || (n & 0x3ff) == 0)
++                ALOG("X7b: head %u frame %llux%llu fits neither the %ux%u plane nor its rotation 0x%x -- not shown (%lld)",
++                     head, W, H, PW, PH, rot, (long long)n + 1);
++            gX3Stat[xw].lastWhy = "frame/plane size mismatch";
++            return;
++        }
++    }
+     nvX3Retire(xw);
+     if (rot == 0) {
+         if (nvX3Flip(head, xw, s, W, H, P, pipe)) {
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.17</string>
+-	<key>CFBundleVersion</key><string>0.1.17</string>
++	<key>CFBundleShortVersionString</key><string>0.1.18</string>
++	<key>CFBundleVersion</key><string>0.1.18</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

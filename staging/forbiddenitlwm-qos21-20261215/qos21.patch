@@ -1,0 +1,628 @@
+diff -ruN -x .git a/include/ItlQosGuard.hpp b/include/ItlQosGuard.hpp
+--- a/include/ItlQosGuard.hpp	1970-01-01 08:00:00
++++ b/include/ItlQosGuard.hpp	2026-12-15 16:13:26
+@@ -0,0 +1,144 @@
++//
++//  ItlQosGuard.hpp
++//  wifiperf qos21 (2026-12-15): -itlmldqos, router uplink aggregation the way Linux iwlmld does it, with a guard.
++//
++//  iwlmld (drivers/net/wireless/intel/iwlwifi/mld) sets IEEE80211_HW_TX_AMPDU_SETUP_IN_HW for every device and its
++//  ampdu_action WARNs on any TX action: on MLD firmware the FIRMWARE negotiates and runs TX block ack. The host only
++//  (1) sends unicast data as QoS data with its TID, (2) puts it on the per-TID queue made for the station with
++//  SCD_QUEUE_CONFIG (sta mask, tid), (3) lets the firmware pick the rate (no IWX_TX_FLAGS_CMD_RATE for data).
++//  The host never sends ADDBA itself and sends no per-TID aggregation command (none exists in the MLD API).
++//
++//  -itlmldtxagg (wifiperf b31cd6c5 .. awdl20) did the opposite: the HOST negotiated the session (net80211 ADDBA)
++//  and accepted it. On hardware (15:57 boot) every data frame then failed (0 ok / 2093 failed, 0 BA notifs).
++//  It is ignored from qos21 on.
++//
++//  The guard (pure logic here, unit-tested in tests/qos_guard.cpp) turns the QoS path off for the association, so
++//  frames go back to plain data on the management queue (the behaviour that worked: stage 16, 258/28 Mbit/s), when:
++//   - start:  3 s after the first QoS frame, at least 4 sent and none acknowledged      (kNoAckAfterStart)
++//             ... and also none completed at all (queue never served)                    (kNoCompletions)
++//   - steady: any 2 s window with >= 16 failures and no success                           (kWindowAllFailed)
++//             any 3 s with >= 8 frames sent and no completion of any kind                 (kNoCompletions)
++//  After 2 trips in one boot it stays off for the boot (kDisabledForBoot).
++//
++#ifndef ITL_QOS_GUARD_HPP
++#define ITL_QOS_GUARD_HPP
++
++#include <stdint.h>
++
++namespace ItlQosGuard {
++
++enum Reason : uint32_t {
++    kKeep = 0,
++    kNoAckAfterStart = 1,
++    kNoCompletions = 2,
++    kWindowAllFailed = 3,
++};
++
++constexpr uint64_t kStartUS = 3000000;      // grace after the first QoS frame
++constexpr uint64_t kWindowUS = 2000000;     // steady-state window
++constexpr uint64_t kStallUS = 3000000;      // nothing completed for this long while frames were sent
++constexpr uint32_t kStartMinSent = 4;
++constexpr uint32_t kWindowMinFails = 16;
++constexpr uint32_t kStallMinSent = 8;
++constexpr uint32_t kMaxTripsPerBoot = 2;
++
++// Cumulative counters (they only grow): data frames to the router.
++struct Sample {
++    uint32_t sent;      // QoS frames put on a per-TID queue
++    uint32_t ok;        // data frames acknowledged (single-frame OK + MPDUs acked in block acks)
++    uint32_t failed;    // data frames that hit a retry limit / lifetime / other failure
++};
++
++struct State {
++    bool enabled;       // the flag is on and the firmware is MLD
++    bool active;        // QoS path in use for this association
++    bool armed;         // first QoS frame seen
++    bool disabledForBoot;
++    uint32_t trips, lastReason;
++    uint64_t armUS, winUS, lastProgressUS;
++    uint32_t sentAtProgress;
++    Sample atArm, atWin, last;
++};
++
++inline uint32_t delta(uint32_t now, uint32_t then) { return now - then; }   // wraps correctly
++
++// A new association reached RUN with every data TID queue in place. `now`: the counters at that moment.
++inline void startAssociation(State &s, const Sample &now) {
++    s.active = s.enabled && !s.disabledForBoot;
++    s.armed = false;
++    s.last = now;
++}
++inline void stopAssociation(State &s) {
++    s.active = false;
++    s.armed = false;
++}
++
++// Once per second while active. Returns the reason to leave the QoS path (kKeep: stay).
++inline Reason tick(State &s, const Sample &now, uint64_t nowUS) {
++    if (!s.active)
++        return kKeep;
++    if (!s.armed) {
++        if (now.sent == s.last.sent) {   // no QoS frame yet
++            s.last = now;
++            return kKeep;
++        }
++        s.armed = true;
++        s.armUS = s.winUS = s.lastProgressUS = nowUS;
++        s.atArm = s.atWin = s.last;      // counters from before the first QoS frame
++        s.sentAtProgress = s.last.sent;
++    }
++    if (delta(now.ok, s.last.ok) || delta(now.failed, s.last.failed)) {
++        s.lastProgressUS = nowUS;
++        s.sentAtProgress = now.sent;
++    }
++    Reason r = kKeep;
++    const uint32_t sentA = delta(now.sent, s.atArm.sent), okA = delta(now.ok, s.atArm.ok);
++    const uint32_t failA = delta(now.failed, s.atArm.failed);
++    if (nowUS - s.armUS >= kStartUS && okA == 0 && sentA >= kStartMinSent)
++        r = failA ? kNoAckAfterStart : kNoCompletions;
++    if (r == kKeep && nowUS - s.winUS >= kWindowUS) {
++        if (delta(now.failed, s.atWin.failed) >= kWindowMinFails && delta(now.ok, s.atWin.ok) == 0)
++            r = kWindowAllFailed;
++        s.atWin = now;
++        s.winUS = nowUS;
++    }
++    if (r == kKeep && nowUS - s.lastProgressUS >= kStallUS && delta(now.sent, s.sentAtProgress) >= kStallMinSent)
++        r = kNoCompletions;
++    s.last = now;
++    if (r != kKeep) {
++        s.active = false;
++        s.armed = false;
++        s.lastReason = r;
++        if (++s.trips >= kMaxTripsPerBoot)
++            s.disabledForBoot = true;
++    }
++    return r;
++}
++
++// net80211 encapsulation of unicast data (ieee80211_encap). baAgreed: a host block ack agreement exists (never on MLD
++// firmware from qos21 on). qosPath: -itlmldqos active for this association. noHostAddba: MLD firmware with -itlmldqos,
++// where the firmware sets up TX block ack itself (iwlmld TX_AMPDU_SETUP_IN_HW) and a host ADDBA would compete with it.
++struct Encap {
++    bool qos;           // build a QoS data header with the TID
++    bool hostAddba;     // let net80211 ask the router for a block ack session
++};
++inline Encap encap(bool baAgreed, bool qosPath, bool noHostAddba, bool toBss, bool portValid, bool canAmpdu) {
++    if (baAgreed)
++        return {true, false};
++    if (qosPath && toBss && portValid)
++        return {true, false};
++    return {false, canAmpdu && !noHostAddba};
++}
++
++inline const char *reasonName(uint32_t r) {
++    switch (r) {
++    case kNoAckAfterStart: return "no ACK after start";
++    case kNoCompletions: return "no completions";
++    case kWindowAllFailed: return "window all failed";
++    default: return "none";
++    }
++}
++
++}  // namespace ItlQosGuard
++
++#endif
+diff -ruN -x .git a/itl80211/openbsd/net80211/ieee80211_output.c b/itl80211/openbsd/net80211/ieee80211_output.c
+--- a/itl80211/openbsd/net80211/ieee80211_output.c	2026-12-15 14:38:23
++++ b/itl80211/openbsd/net80211/ieee80211_output.c	2026-12-15 16:13:57
+@@ -44,6 +44,7 @@
+  */
+ 
+ #include <He6Ghz.hpp>
++#include <ItlQosGuard.hpp>
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/mbuf.h>
+@@ -643,12 +644,20 @@
+         struct ieee80211_tx_ba *ba;
+         tid = ieee80211_classify(ic, m);
+         ba = &ni->ni_tx_ba[tid];
+-        /* We use QoS data frames for aggregation only. */
+-        if (ba->ba_state != IEEE80211_BA_AGREED) {
++        /*
++         * We use QoS data frames for aggregation only, except with
++         * -itlmldqos on MLD firmware, which runs TX block ack itself
++         * (ItlQosGuard.hpp): then QoS data to the router, no host ADDBA.
++         */
++        const ItlQosGuard::Encap qe = ItlQosGuard::encap(
++            ba->ba_state == IEEE80211_BA_AGREED, ic->ic_mld_qos != 0,
++            ic->ic_no_host_addba != 0, ni == ic->ic_bss, ni->ni_port_valid != 0,
++            (ic->ic_caps & IEEE80211_C_TX_AMPDU_SETUP_IN_RS) == 0 &&
++            ieee80211_can_use_ampdu(ic, ni));
++        if (!qe.qos) {
+             hdrlen = sizeof(struct ieee80211_frame);
+             addqos = 0;
+-            if ((ic->ic_caps & IEEE80211_C_TX_AMPDU_SETUP_IN_RS) == 0 &&
+-                ieee80211_can_use_ampdu(ic, ni))
++            if (qe.hostAddba)
+                 ieee80211_node_trigger_addba_req(ni, tid);
+         } else {
+             hdrlen = sizeof(struct ieee80211_qosframe);
+diff -ruN -x .git a/itl80211/openbsd/net80211/ieee80211_var.h b/itl80211/openbsd/net80211/ieee80211_var.h
+--- a/itl80211/openbsd/net80211/ieee80211_var.h	2026-12-15 14:50:39
++++ b/itl80211/openbsd/net80211/ieee80211_var.h	2026-12-15 16:13:57
+@@ -583,6 +583,9 @@
+ 	/* wifiperf: -itltxrate (report the firmware's real TX rate), -itlmldhe (HE on every band with MLD firmware) */
+ 	int			ic_fw_txrate;
+ 	int			ic_he_mld;
++	/* qos21 -itlmldqos: QoS data on the per-TID queues without a host block ack session (iwlmld model), and no host ADDBA */
++	int			ic_mld_qos;
++	int			ic_no_host_addba;
+ 	CTimeout*		ic_rsn_timeout;
+ 	int			ic_tkip_micfail;
+ 	u_int64_t		ic_tkip_micfail_last_tsc;
+diff -ruN -x .git a/itlwm/hal_iwx/ItlIwx.cpp b/itlwm/hal_iwx/ItlIwx.cpp
+--- a/itlwm/hal_iwx/ItlIwx.cpp	2026-12-15 16:04:08
++++ b/itlwm/hal_iwx/ItlIwx.cpp	2026-12-15 16:15:09
+@@ -181,6 +181,7 @@
+ #include <AWDLServiceMerge.hpp>
+ #include <AWDLSameChannelProbe.hpp>
+ #include <ItlInfraPerf.hpp>
++#include <ItlQosGuard.hpp>
+ 
+ // The firmware station for the AWDL peer, used by -itlawdlba.
+ constexpr uint8_t kAwdlBaStationId = 3;
+@@ -196,7 +197,8 @@
+ static uint32_t iwx_new_rate_from_v1(uint32_t rate_v1);
+ static bool itlPerfDiag;      // -itlperfdiag: publish ITLInfraPerf
+ static bool itlTxRateFw;      // -itltxrate: report the firmware's real TX rate
+-static bool itlMldTxAgg;      // -itlmldtxagg: accept TX Block Ack on MLD firmware
++static bool itlMldTxAgg;      // -itlmldtxagg: IGNORED from qos21 on (host-negotiated BA killed TX on hardware)
++static bool itlMldQos;        // -itlmldqos: iwlmld model, QoS data on per-TID queues, firmware-run TX BA, guarded
+ static bool itlMldHe;         // -itlmldhe: HE on 2.4/5 GHz with MLD firmware
+ static bool itlPerfFlagsRead;
+ static ItlPerf::Counters itlPerf;
+@@ -207,7 +209,9 @@
+     int dummy;
+     itlPerfDiag = PE_parse_boot_argn("-itlperfdiag", &dummy, sizeof(dummy));
+     itlTxRateFw = PE_parse_boot_argn("-itltxrate", &dummy, sizeof(dummy));
++    // qos21: -itlmldtxagg is read only to show it is ignored; the host never accepts a TX session on MLD firmware.
+     itlMldTxAgg = PE_parse_boot_argn("-itlmldtxagg", &dummy, sizeof(dummy));
++    itlMldQos = PE_parse_boot_argn("-itlmldqos", &dummy, sizeof(dummy));
+     itlMldHe = PE_parse_boot_argn("-itlmldhe", &dummy, sizeof(dummy));
+     itlPerfFlagsRead = true;
+ }
+@@ -222,6 +226,38 @@
+     str->release();
+     return ok;
+ }
++// qos21 -itlmldqos: guard state (ItlQosGuard.hpp) and what it did.
++static ItlQosGuard::State itlQos;
++static uint32_t itlQosStarts, itlQosRefusedNoQueues, itlQosDelbas, itlQosTidMask, itlQosTicks;
++static uint64_t itlQosLastTripUS;
++static CTimeout *itlQosTimer;
++static ItlQosGuard::Sample itlQosSample()
++{
++    ItlQosGuard::Sample c;
++    c.sent = itlPerf.txQosTidQueue;
++    c.ok = itlPerf.txOk + itlPerf.baDone;
++    c.failed = itlPerf.txFailShort + itlPerf.txFailLong + itlPerf.txFailLife + itlPerf.txFailOther;
++    return c;
++}
++static bool itlQosSerialize(void *, void *, OSSerialize *serializer)
++{
++    char text[512];
++    const ItlQosGuard::Sample c = itlQosSample();
++    snprintf(text, sizeof(text),
++             "flag %d (mldtxagg %s); active %d armed %d; associations started %u, not started (queues missing) %u; "
++             "trips %u last \"%s\" at %llu ms, off for boot %d; delba sent %u; tids used 0x%02x; ticks %u; "
++             "qos sent %u ok %u failed %u",
++             itlMldQos, itlMldTxAgg ? "set but ignored" : "off", itlQos.active, itlQos.armed, itlQosStarts,
++             itlQosRefusedNoQueues, itlQos.trips, ItlQosGuard::reasonName(itlQos.lastReason),
++             (unsigned long long)(itlQosLastTripUS / 1000), itlQos.disabledForBoot, itlQosDelbas, itlQosTidMask,
++             itlQosTicks, c.sent, c.ok, c.failed);
++    OSString *str = OSString::withCString(text);
++    if (!str)
++        return false;
++    const bool ok = str->serialize(serializer);
++    str->release();
++    return ok;
++}
+ // -itltxrate: a rate the firmware used for a frame to the router (v2 layout), as macOS's MCS/rate.
+ static void itlPerfNoteTxRate(struct ieee80211com *ic, uint32_t rate)
+ {
+@@ -7069,20 +7105,8 @@
+ 
+     /* MLD aggregation queues are not implemented; refuse the session. */
+     if (that->iwx_use_mld_api(sc)) {
+-        /*
+-         * wifiperf -itlmldtxagg: the run path gave every data TID of the router's station its own firmware queue
+-         * (ItlwmMldDataQueues), and MLD firmware has no per-TID aggregation command (Linux iwlmld sends none: its
+-         * TX_START is IEEE80211_AMPDU_TX_START_IMMEDIATE). So accept the agreement the router just confirmed:
+-         * net80211 then sends QoS data for this TID with the SSN of our ADDBA request, iwx_tx puts it on the TID's
+-         * queue, and the firmware may aggregate there. Without the flag: refused, as before.
+-         */
+-        if (itlMldTxAgg && tid < IWX_MAX_TID_COUNT && ic->ic_opmode == IEEE80211_M_STA && ni == ic->ic_bss &&
+-            sc->sc_tid_data[tid].qid > 0 && sc->sc_tid_data[tid].qid != IWX_INVALID_QUEUE &&
+-            sc->sc_tid_data[tid].qid < int(nitems(sc->txq))) {
+-            ++itlPerf.ampduAccepted;
+-            ba->ba_timeout_val = 0;   // no inactivity teardown from our side, as the non-MLD path
+-            return 0;
+-        }
++        // qos21: never accepted any more. On hardware (15:57 boot) a host-accepted session left every data frame
++        // failing. iwlmld sets TX_AMPDU_SETUP_IN_HW: the firmware owns TX block ack (see -itlmldqos).
+         ++itlPerf.ampduRefused;
+         return ENOSPC;
+     }
+@@ -11081,6 +11105,79 @@
+     return true;
+ }
+ 
++// qos21 -itlmldqos: once a second while the QoS uplink is on. On a trip: back to plain data on the management queue
++// for this association (ic_mld_qos = 0), flush what is left on the data TIDs' queues, and send DELBA as originator for
++// every TID that carried QoS frames, so the router drops any session the firmware made for them.
++static void itlQosTimeout(void *arg)
++{
++    auto *sc = static_cast<struct iwx_softc *>(arg);
++    ItlIwx *that = container_of(sc, ItlIwx, com);
++    struct ieee80211com *ic = &sc->sc_ic;
++    if (awdlStopping || !itlQos.active)
++        return;
++    if (ic->ic_state != IEEE80211_S_RUN || !ic->ic_bss ||
++        (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_RFKILL))) {
++        ItlQosGuard::stopAssociation(itlQos);
++        ic->ic_mld_qos = 0;
++        return;
++    }
++    ++itlQosTicks;
++    const uint64_t now = awdlUptimeUS();
++    const ItlQosGuard::Reason r = ItlQosGuard::tick(itlQos, itlQosSample(), now);
++    if (r == ItlQosGuard::kKeep) {
++        timeout_add_msec(&itlQosTimer, 1000);
++        return;
++    }
++    ic->ic_mld_qos = 0;   // the next frame is plain data on the management queue again
++    itlQosLastTripUS = now;
++    XYLog("itlmldqos: QoS uplink off for this association (%s; trips %u%s)\n", ItlQosGuard::reasonName(r),
++          itlQos.trips, itlQos.disabledForBoot ? ", off for this boot" : "");
++    const int gen = sc->sc_generation;
++    const uint16_t mask = uint16_t(itlQosTidMask & 0xff);
++    if (mask) {
++        // As the MLD stop path: TXFLUSH set around TXPATH_FLUSH for the data TIDs only (management stays).
++        sc->sc_flags |= IWX_FLAG_TXFLUSH;
++        (void)that->iwx_flush_sta_tids(sc, IWX_STATION_ID, mask);
++        if (gen != sc->sc_generation)
++            return;
++        sc->sc_flags &= ~IWX_FLAG_TXFLUSH;
++    }
++    if (ic->ic_state != IEEE80211_S_RUN || !ic->ic_bss)
++        return;
++    for (int tid = 0; tid < IWX_MAX_TID_COUNT; tid++) {
++        if (!(mask & (1 << tid)))
++            continue;
++        ieee80211_delba_request(ic, ic->ic_bss, IEEE80211_REASON_UNSPECIFIED, 1, uint8_t(tid));
++        ++itlQosDelbas;
++    }
++    itlQosTidMask = 0;
++}
++
++// qos21 -itlmldqos: the router's station reached RUN on MLD firmware with `allocated` data TID queues.
++static void itlQosStart(struct iwx_softc *sc, uint32_t allocated)
++{
++    struct ieee80211com *ic = &sc->sc_ic;
++    ic->ic_mld_qos = 0;
++    if (!itlMldQos || ic->ic_opmode != IEEE80211_M_STA)
++        return;
++    ic->ic_no_host_addba = 1;   // the firmware runs TX block ack; a host ADDBA would compete (iwlmld)
++    itlQos.enabled = true;
++    if ((allocated & 0xff) != 0xff) {
++        ++itlQosRefusedNoQueues;   // a QoS frame must never land on the management TID's queue
++        return;
++    }
++    ItlQosGuard::startAssociation(itlQos, itlQosSample());
++    if (!itlQos.active)
++        return;
++    ++itlQosStarts;
++    itlQosTidMask = 0;
++    ic->ic_mld_qos = 1;
++    if (!itlQosTimer)
++        timeout_set(&itlQosTimer, itlQosTimeout, sc);
++    if (!awdlStopping)
++        timeout_add_msec(&itlQosTimer, 1000);
++}
++
+ static void awdlStopTimers()
+ {
+     // Set first; every arm site checks it inside the command gate, and the frees below run in the gate,
+@@ -11093,6 +11190,8 @@
+     timeout_free(&awdlFixDfs2Timer);
+     timeout_free(&mccProbeTimer);
+     timeout_free(&rfkillPollTimer);
++    timeout_free(&itlQosTimer);
++    ItlQosGuard::stopAssociation(itlQos);
+     task_del(systq, &awdlSchedFollowTaskEntry);
+     task_del(systq, &awdlFixDfs2TaskEntry);
+     task_del(systq, &awdlCoexTxTaskEntry);
+@@ -18103,8 +18202,10 @@
+     // -itlperfdiag: unicast data to the router, QoS on its TID's queue or plain on the management queue.
+     if (monitorQueue < 0 && type == IEEE80211_FC0_TYPE_DATA && ic->ic_opmode == IEEE80211_M_STA &&
+         !IEEE80211_IS_MULTICAST(wh->i_addr1)) {
+-        if (ieee80211_has_qos(wh) && qid != sc->first_data_qid)
++        if (ieee80211_has_qos(wh) && qid != sc->first_data_qid) {
+             ++itlPerf.txQosTidQueue;
++            itlQosTidMask |= 1u << (ieee80211_get_qos(wh) & IEEE80211_QOS_TID & 7);
++        }
+         else
+             ++itlPerf.txNonQos;
+     }
+@@ -23147,6 +23248,7 @@
+             allocated |= 1 << t;
+         }
+         sc->sc_pcitag->setProperty("ItlwmMldDataQueues", allocated, 32);
++        itlQosStart(sc, allocated);
+     }
+ 
+     iwx_mld_probe(sc, step, 0);
+@@ -33271,6 +33373,12 @@
+         if (itlPerfDiag) {
+             if (OSSerializer *live = OSSerializer::forTarget(nullptr, itlPerfSerialize)) {
+                 IORegistryEntry::getRegistryRoot()->setProperty("ITLInfraPerf", live);
++                live->release();
++            }
++        }
++        if (itlMldQos || itlMldTxAgg) {
++            if (OSSerializer *live = OSSerializer::forTarget(nullptr, itlQosSerialize)) {
++                IORegistryEntry::getRegistryRoot()->setProperty("ITLMldQos", live);
+                 live->release();
+             }
+         }
+diff -ruN -x .git a/tests/mld_qos_sequence.py b/tests/mld_qos_sequence.py
+--- a/tests/mld_qos_sequence.py	1970-01-01 08:00:00
++++ b/tests/mld_qos_sequence.py	2026-12-15 16:15:56
+@@ -0,0 +1,80 @@
++"""qos21 -itlmldqos: the driver's ADDBA / queue / command sequence on MLD firmware, checked against the iwlmld model.
++
++iwlmld (Linux drivers/net/wireless/intel/iwlwifi/mld): TX_AMPDU_SETUP_IN_HW for every device; ampdu_action handles
++only RX_START/RX_STOP and WARNs on any TX action; data is QoS on a per-TID queue made with SCD_QUEUE_CONFIG
++(sta mask, tid); no rate in the TX command for data. This test reads the driver source (no firmware, no macOS).
++"""
++from pathlib import Path
++import re, sys
++
++root = Path(__file__).resolve().parents[1]
++src = (root / "itlwm/hal_iwx/ItlIwx.cpp").read_text()
++out = (root / "itl80211/openbsd/net80211/ieee80211_output.c").read_text()
++
++
++def body(start):
++    i = src.index(start)
++    o = src.index("{", i)
++    d, e = 1, o + 1
++    while d:
++        d += (src[e] == "{") - (src[e] == "}")
++        e += 1
++    return src[o:e]
++
++
++fail = []
++def check(cond, what):
++    if not cond:
++        fail.append(what)
++
++# 1. The host never accepts a TX block ack session on MLD firmware (iwlmld: no host TX ampdu action at all).
++start = body("iwx_ampdu_tx_start(struct ieee80211com *ic, struct ieee80211_node *ni, uint8_t tid)")
++mld = start[start.index("if (that->iwx_use_mld_api(sc)) {"):]
++mld = mld[:mld.index("return ENOSPC;") + len("return ENOSPC;")]
++check("return 0" not in mld and "itlMldTxAgg" not in mld, "MLD branch of iwx_ampdu_tx_start must always refuse")
++
++# 2. net80211: the encapsulation decision comes from ItlQosGuard::encap (unit-tested), and the host ADDBA trigger only
++#    when it says so.
++check("ItlQosGuard::encap(" in out and "if (qe.hostAddba)" in out and "ieee80211_node_trigger_addba_req(ni, tid);" in out,
++      "ieee80211_encap must use ItlQosGuard::encap")
++check(out.count("ieee80211_node_trigger_addba_req(") == 1, "exactly one host ADDBA trigger in ieee80211_output.c")
++
++# 3. Start: only with the flag, station mode, every data TID queue made (no QoS frame on the management TID queue),
++#    host ADDBA off, then the guard timer.
++qs = body("static void itlQosStart(struct iwx_softc *sc, uint32_t allocated)")
++check(qs.index("ic->ic_mld_qos = 0;") < qs.index("if (!itlMldQos"), "itlQosStart clears ic_mld_qos first")
++check("(allocated & 0xff) != 0xff" in qs, "itlQosStart requires all 8 data TID queues")
++check(qs.index("ic->ic_no_host_addba = 1;") < qs.index("ic->ic_mld_qos = 1;"), "host ADDBA off before QoS on")
++check("timeout_add_msec(&itlQosTimer, 1000)" in qs, "guard timer armed")
++run = src[src.index("itlQosStart(sc, allocated);") - 400: src.index("itlQosStart(sc, allocated);")]
++check("ItlwmMldDataQueues" in run, "itlQosStart is called after the run path's per-TID queue allocation")
++
++# 4. Trip: QoS off BEFORE anything else (next frame plain), flush only data TIDs, DELBA as originator per used TID.
++to = body("static void itlQosTimeout(void *arg)")
++trip = to[to.index("if (r == ItlQosGuard::kKeep)"):]
++check(trip.index("ic->ic_mld_qos = 0;") < trip.index("iwx_flush_sta_tids"), "QoS off before the flush")
++check("itlQosTidMask & 0xff" in trip, "flush/DELBA limited to data TIDs used")
++check(re.search(r"ieee80211_delba_request\(ic, ic->ic_bss, IEEE80211_REASON_UNSPECIFIED, 1, ", trip) is not None,
++      "DELBA as originator (dir 1)")
++check("ic->ic_state != IEEE80211_S_RUN" in to and "ItlQosGuard::stopAssociation" in to,
++      "leaving RUN stops the guard and the QoS path")
++
++# 5. Data to the router on MLD firmware: QoS on the TID's queue only after the port is valid; firmware rate (no
++#    CMD_RATE) for unicast data on an HT/VHT node.
++tx = src[src.index("Put QoS frames on the data queue which maps to their TID."):]
++tx = tx[:4000]
++check("ni->ni_port_valid" in tx and "sc->sc_tid_data[tid].qid" in tx, "per-TID queue selection gated on port valid")
++fill = body("iwx_tx_fill_cmd(struct iwx_softc *sc, struct iwx_node *in,")
++ht = fill[fill.index("} else if (ni->ni_flags & IEEE80211_NODE_HT) {"):]
++ht = ht[:ht.index("} else {")]
++check("IWX_TX_FLAGS_CMD_RATE" not in ht, "no fixed rate for HT/VHT unicast data (firmware TLC, as iwlmld)")
++
++# 6. Default: nothing changes without -itlmldqos.
++check('PE_parse_boot_argn("-itlmldqos"' in src and "static bool itlMldQos;" in src, "flag parsed")
++check(src.count("ic->ic_mld_qos = 1;") == 1 and src.count("ic->ic_no_host_addba = 1;") == 1,
++      "QoS path and no-host-ADDBA set in one place only")
++
++if fail:
++    print("FAIL:\n  " + "\n  ".join(fail))
++    sys.exit(1)
++print("MLD QoS uplink sequence (no host TX BA, encap, start gate, trip order, queue/rate rules, default off): passed")
+diff -ruN -x .git a/tests/qos_guard.cpp b/tests/qos_guard.cpp
+--- a/tests/qos_guard.cpp	1970-01-01 08:00:00
++++ b/tests/qos_guard.cpp	2026-12-15 16:13:32
+@@ -0,0 +1,116 @@
++// qos21 -itlmldqos: the guard that turns the QoS/per-TID uplink off before it can leave TX dead (ItlQosGuard.hpp),
++// and the net80211 encapsulation decision. Replays the 15:57 hardware boot (every data frame failed).
++#include <cassert>
++#include <cstdio>
++#include <ItlQosGuard.hpp>
++using namespace ItlQosGuard;
++
++static State fresh() { State s{}; s.enabled = true; return s; }
++constexpr uint64_t S = 1000000;
++
++int main() {
++    // 1. Replay of the 15:57 boot: ~300 QoS frames/s on the TID queue, 0 OK, failures pile up. Trips at 3 s.
++    {
++        State s = fresh(); Sample c{0, 0, 0};
++        startAssociation(s, c);
++        Reason r = kKeep; uint64_t t = 0; int ticks = 0;
++        while (r == kKeep && ticks < 20) {
++            t += S; ++ticks; c.sent += 300; c.failed += 150;
++            r = tick(s, c, t);
++        }
++        assert((r == kNoAckAfterStart || r == kWindowAllFailed) && ticks <= 4 && !s.active && s.trips == 1 && !s.disabledForBoot);
++    }
++    // 2. Queue never served (no completion of any kind): kNoCompletions at the start check.
++    {
++        State s = fresh(); Sample c{0, 0, 0};
++        startAssociation(s, c);
++        Reason r = kKeep; uint64_t t = 0; int ticks = 0;
++        while (r == kKeep && ticks < 20) { t += S; ++ticks; c.sent += 10; r = tick(s, c, t); }
++        assert(r == kNoCompletions && ticks == 4);
++    }
++    // 3. Healthy link for 10 minutes, with a steady ~38 % retry/failure share (stage 16 saw retries ~38 %): never trips.
++    {
++        State s = fresh(); Sample c{0, 0, 0};
++        startAssociation(s, c);
++        uint64_t t = 0;
++        for (int i = 0; i < 600; ++i) { t += S; c.sent += 2000; c.ok += 1900; c.failed += 100; assert(tick(s, c, t) == kKeep); }
++        assert(s.active && s.trips == 0);
++    }
++    // 4. Healthy, then the router stops ACKing: >=16 failures and 0 OK in a 2 s window -> trips within 4 s.
++    {
++        State s = fresh(); Sample c{0, 0, 0};
++        startAssociation(s, c);
++        uint64_t t = 0;
++        for (int i = 0; i < 30; ++i) { t += S; c.sent += 500; c.ok += 500; assert(tick(s, c, t) == kKeep); }
++        Reason r = kKeep; int ticks = 0;
++        while (r == kKeep && ticks < 10) { t += S; ++ticks; c.sent += 50; c.failed += 20; r = tick(s, c, t); }
++        assert(r == kWindowAllFailed && ticks <= 4);
++    }
++    // 5. Healthy, then completions stop entirely while frames keep going in: kNoCompletions within 4 s.
++    {
++        State s = fresh(); Sample c{0, 0, 0};
++        startAssociation(s, c);
++        uint64_t t = 0;
++        for (int i = 0; i < 10; ++i) { t += S; c.sent += 100; c.ok += 100; tick(s, c, t); }
++        Reason r = kKeep; int ticks = 0;
++        while (r == kKeep && ticks < 10) { t += S; ++ticks; c.sent += 5; r = tick(s, c, t); }
++        assert(r == kNoCompletions && ticks <= 4);
++    }
++    // 6. Idle association: no QoS frame, never arms, never trips; light traffic with ACKs is fine.
++    {
++        State s = fresh(); Sample c{0, 0, 0};
++        startAssociation(s, c);
++        uint64_t t = 0;
++        for (int i = 0; i < 100; ++i) { t += S; assert(tick(s, c, t) == kKeep); }
++        assert(!s.armed);
++        for (int i = 0; i < 100; ++i) { t += S; if (i % 7 == 0) { c.sent += 1; c.ok += 1; } assert(tick(s, c, t) == kKeep); }
++        // A few failures (< 16 per window) with no OK in that window, after OKs earlier: kept.
++        for (int i = 0; i < 10; ++i) { t += S; c.sent += 2; c.failed += 2; assert(tick(s, c, t) == kKeep); }
++    }
++    // 7. Two trips in a boot: off for the boot; a new association stays on the plain path.
++    {
++        State s = fresh(); Sample c{0, 0, 0};
++        for (int trip = 0; trip < 2; ++trip) {
++            startAssociation(s, c);
++            assert(s.active);
++            Reason r = kKeep; uint64_t t = 0;
++            while (r == kKeep) { t += S; c.sent += 100; c.failed += 100; r = tick(s, c, t); }
++        }
++        assert(s.disabledForBoot && s.trips == 2);
++        startAssociation(s, c);
++        assert(!s.active && tick(s, c, 1) == kKeep);
++    }
++    // 8. Counters that wrap.
++    {
++        State s = fresh(); Sample c{0xfffffff0u, 0xfffffff0u, 0xfffffff0u};
++        startAssociation(s, c);
++        uint64_t t = 0;
++        for (int i = 0; i < 20; ++i) { t += S; c.sent += 100; c.ok += 100; assert(tick(s, c, t) == kKeep); }
++    }
++    // 9. Disabled flag: nothing happens.
++    {
++        State s{}; Sample c{0, 0, 0};
++        startAssociation(s, c);
++        c.sent = 1000; c.failed = 1000;
++        assert(!s.active && tick(s, c, 10 * S) == kKeep);
++    }
++    // 10. Encapsulation: the iwlmld model. QoS + no host ADDBA on the QoS path; plain + host ADDBA (refused later, as
++    //     before) without it; plain and no host ADDBA once the guard tripped with the flag on; EAPOL time (port not
++    //     valid) is plain.
++    {
++        Encap e = encap(false, true, true, true, true, true);
++        assert(e.qos && !e.hostAddba);
++        e = encap(false, false, false, true, true, true);
++        assert(!e.qos && e.hostAddba);
++        e = encap(false, false, true, true, true, true);
++        assert(!e.qos && !e.hostAddba);
++        e = encap(false, true, true, true, false, true);
++        assert(!e.qos && !e.hostAddba);
++        e = encap(true, false, false, true, true, true);
++        assert(e.qos && !e.hostAddba);
++        e = encap(false, true, true, false, true, true);   // not the router's node
++        assert(!e.qos);
++    }
++    std::puts("MLD QoS uplink guard (15:57 replay, stall, healthy 10 min, wrap, boot disable) and encap: passed");
++    return 0;
++}
+diff -ruN -x .git a/tools/test_awdl.py b/tools/test_awdl.py
+--- a/tools/test_awdl.py	2026-12-15 16:02:55
++++ b/tools/test_awdl.py	2026-12-15 16:15:17
+@@ -7,7 +7,7 @@
+ 
+ root = Path(__file__).resolve().parents[1]
+ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-tests-") as directory:
+-    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_observation", "awdl_regulatory", "awdl_tx_burst", "awdl_peer_schedule", "awdl_peer_slots", "awdl_amsdu", "awdl_channel_mix", "awdl_airtime", "awdl_rx_dup", "awdl_sched_restart", "awdl_slot_diag", "awdl_frame_dump", "awdl_ba_tx_rules", "awdl_listener_width", "awdl_chain_rssi", "awdl_session_follow", "awdl_exec_plan", "awdl_peer_cache", "awdl_cache_stations", "awdl_election", "awdl_follow_windows", "awdl_follow_extras", "awdl_fixdfs2_roc", "awdl_rx_diag16", "awdl_pkt_diag17", "awdl_sui_bump18", "awdl_rx_pad19", "awdl_svc_multi19", "awdl_amsdu20", "awdl_build_guard", "btleadv_hci", "btleadv_verify", "btleadv_advlog", "btleadv_kcsymbol", "btleadv_irk", "eapol_key_length", "ptk_derive", "wcl_transition", "wcl_sae", "wcl_scan_ssid", "wcl_hidden_ssid", "wcl_scan_diag", "wcl_6ghz", "he_6ghz", "infra_perf", "counted_copy", "scan_cursor", "infra_report", "native_scan"):
++    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_observation", "awdl_regulatory", "awdl_tx_burst", "awdl_peer_schedule", "awdl_peer_slots", "awdl_amsdu", "awdl_channel_mix", "awdl_airtime", "awdl_rx_dup", "awdl_sched_restart", "awdl_slot_diag", "awdl_frame_dump", "awdl_ba_tx_rules", "awdl_listener_width", "awdl_chain_rssi", "awdl_session_follow", "awdl_exec_plan", "awdl_peer_cache", "awdl_cache_stations", "awdl_election", "awdl_follow_windows", "awdl_follow_extras", "awdl_fixdfs2_roc", "awdl_rx_diag16", "awdl_pkt_diag17", "awdl_sui_bump18", "awdl_rx_pad19", "awdl_svc_multi19", "awdl_amsdu20", "awdl_build_guard", "btleadv_hci", "btleadv_verify", "btleadv_advlog", "btleadv_kcsymbol", "btleadv_irk", "eapol_key_length", "ptk_derive", "wcl_transition", "wcl_sae", "wcl_scan_ssid", "wcl_hidden_ssid", "wcl_scan_diag", "wcl_6ghz", "he_6ghz", "infra_perf", "qos_guard", "counted_copy", "scan_cursor", "infra_report", "native_scan"):
+         output = Path(directory) / name
+         subprocess.run([
+             "xcrun", "clang++", "-std=c++14",

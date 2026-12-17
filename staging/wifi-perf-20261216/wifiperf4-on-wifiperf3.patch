@@ -1,0 +1,134 @@
+diff -ru -x build -x FwBinary.cpp wifi-perf3-roam/ForbiddenItlwm/AirportItlwmV2.cpp wifi-perf4-demand/ForbiddenItlwm/AirportItlwmV2.cpp
+--- wifi-perf3-roam/ForbiddenItlwm/AirportItlwmV2.cpp	2026-12-16 18:10:27
++++ wifi-perf4-demand/ForbiddenItlwm/AirportItlwmV2.cpp	2026-12-17 01:40:56
+@@ -113,6 +113,7 @@
+ // ItlIwx.cpp: the 16 channels the radio really follows, while the macOS-plan follower runs with
+ // -itlschedadvertise; false otherwise, and our frames advertise the fixed channel as before.
+ extern bool itlAWDLExecPlan(uint8_t *out);
++extern void itlAwdlNoteDemand(unsigned source);   // wifiperf4 itlaudit 0x400 (ItlIwx.cpp)
+ // ItlIwx.cpp: our own election metric and counter, as macOS put them in the template's election v2
+ // TLV, for the driver's election; and the election result and clock our frames should advertise.
+ volatile uint32_t itlAWDLSelfMetric, itlAWDLSelfCounter, itlAWDLSelfKnown;
+@@ -423,6 +424,8 @@
+     if (!nativeState.accept)
+         return unsupported("setAWDL_PEER_TRAFFIC_REGISTRATION");
+     // Acknowledged only. Its embedded pointer is neither read nor kept.
++    if (data)
++        itlAwdlNoteDemand(1);   // wifiperf4: a service registered traffic with an AWDL peer
+     return data ? kIOReturnSuccess : kIOReturnBadArgument;
+ }
+ 
+@@ -1323,6 +1326,8 @@
+             ++transmitQueued;
+             queued = true;
+         }
++        if (bytes && length >= 14)
++            itlAwdlNoteDemand(0);   // wifiperf4: macOS has something to send over AWDL
+         if (!queued) ++transmitDropped;
+         transmitDone[transmitDoneCount++] = packets[accepted];
+     }
+diff -ru -x build -x FwBinary.cpp wifi-perf3-roam/itlwm/hal_iwx/ItlIwx.cpp wifi-perf4-demand/itlwm/hal_iwx/ItlIwx.cpp
+--- wifi-perf3-roam/itlwm/hal_iwx/ItlIwx.cpp	2026-12-17 01:41:35
++++ wifi-perf4-demand/itlwm/hal_iwx/ItlIwx.cpp	2026-12-17 01:40:56
+@@ -805,10 +805,16 @@
+ //        BSS of the same network is >= 8 dB stronger, the driver deauths and drops the link, and WCL's join
+ //        manager rejoins the strongest node. The per-candidate join timeout drops from 30 s to 10 s until
+ //        association, so a stale candidate no longer eats WCL's 35 s join budget (opt-in)
++//   0x400 wifiperf4 "demandwin" (with 0x100): without a wired link the windows also open while macOS uses AWDL:
++//        for 120 s after any frame macOS hands to awdl0 (mDNS browse/resolve, connection setup), any AWDL peer
++//        traffic registration (IO80211's per-peer service traffic), or the AWDL session activity (awdl34/39).
++//        Sidecar and Universal Control (rapportd) resolve and connect over awdl0 as AirDrop does, so with 0x100
++//        alone they failed whenever Ethernet was unplugged. Parked macOS sends almost nothing on awdl0 (65
++//        frames in 66 min), so an idle Mac stays parked at full Wi-Fi speed (opt-in)
+ enum : uint32_t {
+     kItlAuditSleepGuard = 0x01, kItlAuditPollFix = 0x02, kItlAuditRxTrim = 0x04, kItlAuditPsm = 0x08,
+     kItlAuditPsmAwdl = 0x10, kItlAuditAspm = 0x20, kItlAuditSleepPg = 0x40, kItlAuditAmsduRx = 0x80,
+-    kItlAuditEthWin = 0x100, kItlAuditRoam = 0x200,
++    kItlAuditEthWin = 0x100, kItlAuditRoam = 0x200, kItlAuditDemandWin = 0x400,
+     kItlAuditDefault = kItlAuditSleepGuard | kItlAuditPollFix | kItlAuditRxTrim,
+ };
+ static uint32_t itlAudit = kItlAuditDefault;
+@@ -828,6 +834,12 @@
+ static bool itlWiredUp;
+ static uint64_t itlWiredCheckUS;
+ static uint32_t itlWiredChecks, itlWiredChanges, itlEthWinParks;
++// wifiperf4 0x400: last macOS AWDL use (awdlUptimeUS), per source: 0 awdl0 frame, 1 peer traffic registration;
++// ticks the windows ran on demand without a wired link, and demand periods started.
++static volatile uint64_t itlDemandLastUS;
++static uint32_t itlDemandCount[2], itlDemandOpenTicks, itlDemandStarts;
++static bool itlDemandOpen;
++static constexpr uint64_t kItlDemandHoldUS = 120000000ULL;
+ // true when any non-Wi-Fi Ethernet controller reports IOLinkStatus valid|active (kIONetworkLinkValid|Active = 3).
+ // Runs on the systq task thread (the same thread publishes registry properties), never from an interrupt.
+ static bool itlWiredLinkActive()
+@@ -886,6 +898,7 @@
+ #ifdef AIRPORT_WCL
+              "; roam %d: roam scans %u, leaves for a stronger node %u (last: RSSI %d -> %d dB, ch %d -> %d)"
+ #endif
++             "; demandwin %d: awdl0 frames %u, peer traffic registrations %u, periods %u, open ticks %u, now %d"
+              ,
+              itlAudit, !!(itlAudit & kItlAuditSleepGuard), !!(itlAudit & kItlAuditPollFix), !!(itlAudit & kItlAuditRxTrim),
+              !!(itlAudit & kItlAuditPsm), !!(itlAudit & kItlAuditPsmAwdl), !!(itlAudit & kItlAuditAspm),
+@@ -898,6 +911,8 @@
+              , !!(itlAudit & kItlAuditRoam), itlRoamScans, itlRoamTriggers, itlRoamLast[0], itlRoamLast[1],
+              itlRoamLast[2], itlRoamLast[3]
+ #endif
++             , !!(itlAudit & kItlAuditDemandWin), itlDemandCount[0], itlDemandCount[1], itlDemandStarts,
++             itlDemandOpenTicks, int(itlDemandOpen)
+              );
+     OSString *str = OSString::withCString(text);
+     if (!str)
+@@ -10588,6 +10603,16 @@
+ static uint8_t awdlRxPeers[8][6];
+ static unsigned awdlRxPeerCount;
+ 
++static uint64_t awdlUptimeUS();
++// wifiperf4 0x400: macOS used awdl0 (source 0: a frame handed to awdl0, 1: a peer traffic registration).
++// Called from the Skywalk transmit path and the AWDL ioctls: a plain 64-bit store, no lock.
++void itlAwdlNoteDemand(unsigned source)
++{
++    if (!(itlAuditBits() & kItlAuditDemandWin) || source > 1)
++        return;
++    itlDemandLastUS = awdlUptimeUS();
++    ++itlDemandCount[source];
++}
+ static uint64_t awdlUptimeUS()
+ {
+     uint64_t uptime, ns;
+@@ -29025,7 +29050,23 @@
+                       up ? "allowed" : "parked");
+             }
+         }
+-        if (!itlWiredUp) {
++        // wifiperf4 0x400: macOS is using AWDL (its own frames on awdl0, a peer traffic registration, or the
++        // session activity seen inside windows) - the windows stay open 120 s past the last sign of it.
++        bool demand = false;
++        if (!itlWiredUp && (itlAuditBits() & kItlAuditDemandWin)) {
++            const uint64_t a = awdlActivity34US(), d = itlDemandLastUS, last = a > d ? a : d;
++            demand = last && now >= last && now - last < kItlDemandHoldUS;
++            if (demand != itlDemandOpen) {
++                itlDemandOpen = demand;
++                if (demand)
++                    ++itlDemandStarts;
++                XYLog("%s: wifi-perf: AWDL demand %s: windows %s\n", DEVNAME(sc), demand ? "on" : "off",
++                      demand ? "open" : "parked");
++            }
++            if (demand)
++                ++itlDemandOpenTicks;
++        }
++        if (!itlWiredUp && !demand) {
+             ++itlEthWinParks;
+             awdlFixDfs2State = "parked (itlaudit 0x100: no wired link)";
+             return;
+diff -ru -x build -x FwBinary.cpp wifi-perf3-roam/tools/build.py wifi-perf4-demand/tools/build.py
+--- wifi-perf3-roam/tools/build.py	2026-12-17 01:41:35
++++ wifi-perf4-demand/tools/build.py	2026-12-17 01:40:56
+@@ -13,7 +13,7 @@
+ NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.0'
+ # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
+ TARGETS={
+-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf3',skip=('macOS15','macOS14','macOS13')),
++    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf4',skip=('macOS15','macOS14','macOS13')),
+     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.7.0-beta.4-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
+     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.7.0-beta.4-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),

@@ -1,0 +1,35 @@
+diff -ru -x b wifi-perf5i-go6/itlwm/hal_iwx/ItlIwx.cpp wifi-perf5j-gofilt/itlwm/hal_iwx/ItlIwx.cpp
+--- wifi-perf5i-go6/itlwm/hal_iwx/ItlIwx.cpp	2026-12-17 04:51:43
++++ wifi-perf5j-gofilt/itlwm/hal_iwx/ItlIwx.cpp	2026-12-17 05:08:04
+@@ -30291,11 +30291,15 @@
+             ++awdlGo49Templates;
+             awdlGo49TemplGen = gen;
+             memcpy(awdlGo49TemplAddr, awdlMldMacAddr[kAwdlCoexMacId], 6);
+-            itlNekoGoFilterGen = gen;   // wifiperf5i: now AWDL's receive filter
+-            (void)awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_MODIFY);
+-            if (gen != sc->sc_generation)
+-                return ECANCELED;
+         }
++    }
++    if (goLink && itlNekoGoFilterGen != gen) {
++        // wifiperf5j: AWDL's receive filter whatever the template did (v5i hw: the template timed out, error 35,
++        // so the filter stayed PROBE_REQ (0x20) and no peer action frame passed: awdl-af 0, unicast to us 79).
++        itlNekoGoFilterGen = gen;
++        (void)awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_MODIFY);
++        if (gen != sc->sc_generation)
++            return ECANCELED;
+     }
+     awdlCoexPublish();
+     return 0;
+diff -ru -x b wifi-perf5i-go6/tools/build.py wifi-perf5j-gofilt/tools/build.py
+--- wifi-perf5i-go6/tools/build.py	2026-12-17 04:51:43
++++ wifi-perf5j-gofilt/tools/build.py	2026-12-17 05:08:04
+@@ -13,7 +13,7 @@
+ NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.0'
+ # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
+ TARGETS={
+-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf5i',skip=('macOS15','macOS14','macOS13')),
++    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf5j',skip=('macOS15','macOS14','macOS13')),
+     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.7.0-beta.4-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
+     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.7.0-beta.4-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),

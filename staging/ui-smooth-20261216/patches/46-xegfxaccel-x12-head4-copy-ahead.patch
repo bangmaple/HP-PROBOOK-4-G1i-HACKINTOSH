@@ -1,0 +1,194 @@
+--- kexts/NVRM/accel/nvrm-accel.cpp
++++ kexts/NVRM/accel/nvrm-accel.cpp
+@@ -3382,7 +3382,16 @@
+    The shadows (2 x frame size, wired) are allocated on first use in the worker (no lock held) and never freed. */
+ static int gIopXeX11 = -1;
+ struct NVX11Buf { IOBufferMemoryDescriptor *bmd; void *kva; unsigned long long *phys; unsigned int npages; unsigned long long bytes; };
+-static NVX11Buf gX11Buf[2];
++static NVX11Buf gX11Buf[3];		// X12: a third shadow, so the next frame is copied while the last one waits for its latch
++// X12 (accel 0.1.24): the shadow armed last and not yet seen latched.  The worker no longer waits for the latch right after
++// an early-signalled arm: the next frame is copied (and its transaction completed) first, and only its arm waits for this
++// latch (nvX11Finalize).  -1 = nothing pending.
++static int gX11PendBuf = -1, gIopXeX12 = -1;
++static unsigned int gX11PendSlot;
++static uint32_t gX11PendF0, gX11PendPrevSurf;
++static uint64_t gX11PendT0;
++static NVXeTl *gX11PendTl;
++static SInt64 gCntX12Ahead, gX12LatchWaitLastUs, gX12LatchWaitMaxUs;
+ static int gX11LiveBuf = -1;			// the shadow the panel scans, -1 = none (a WindowServer surface or the adapter's buffer)
+ static unsigned int gX11Run;			// consecutive frames queued < 34 ms apart
+ static uint64_t gX11LastTq;
+@@ -3416,7 +3425,7 @@
+ // worker only; false when the buffers cannot hold bytes (allocated once, at the first size, never freed)
+ static bool nvX11Ensure(unsigned long long bytes)
+ {
+-    for (unsigned b = 0; b < 2; b++) {
++    for (unsigned b = 0; b < 3; b++) {
+         NVX11Buf *x = &gX11Buf[b];
+         if (x->bmd) { if (x->bytes < bytes) return false; continue; }
+         const unsigned long long sz = (bytes + 4095ull) & ~4095ull;
+@@ -3439,7 +3448,41 @@
+     }
+     return true;
+ }
+-// 1 armed and latched, 0 armed but not latched (X11 off), -1 not handled (the caller arms it the normal way).  Worker only.
++static bool nvX12On(void)
++{
++    if (gIopXeX12 < 0) { int x = 1; gIopXeX12 = (PE_parse_boot_argn("xegfxx12", &x, sizeof x) && x == 0) ? 0 : 1; }
++    return gIopXeX12 == 1;
++}
++// Worker only, no lock held: wait (bounded: 25 ms from its arm) until the pending shadow is latched, then make it the front.
++// false: it never latched -- the previous buffer is put back and X11 is off for this boot.
++static bool nvX11Finalize(void)
++{
++    if (gX11PendBuf < 0) return true;
++    const uint64_t w0 = mach_absolute_time();
++    bool latched = false;
++    for (;;) {
++        if (nvXeRd(NV_DISP_FRAME_COUNTER) != gX11PendF0) { latched = true; break; }
++        if (nvIopUsBetween(gX11PendT0, mach_absolute_time()) >= 25000) break;
++        IODelay(250);
++    }
++    { const SInt64 wu = nvIopUsBetween(w0, mach_absolute_time()); gX12LatchWaitLastUs = wu; if (wu > gX12LatchWaitMaxUs) gX12LatchWaitMaxUs = wu; }
++    if (!latched) {
++        nvXeSurfWrite(gX11PendPrevSurf); (void)nvXeRd(NV_PLANE_SURF_A);
++        OSAddAtomic64(1, &gCntX11LatchFail); gIopXeX11 = 0; gX11OffWhy = "latch timeout (pending)";
++        ALOG("X12: pending shadow not latched in 25 ms -- previous buffer restored, X11 off for this boot");
++        gX11PendBuf = -1; gX11PendTl = nullptr;
++        return false;
++    }
++    if (gX11PendTl && !gX11PendTl->latch) gX11PendTl->latch = mach_absolute_time();	// approximate (poll), for the timeline
++    nvAccelXeFlipDrop(&gXeFlipPrev);
++    gXeFlipPrev = gXeFlipFront; gXeFlipFront = nullptr;
++    gXeCcsPrevTok = gXeCcsFrontTok; gXeCcsFrontTok = 0;
++    gXeFlipLive = gX11PendSlot; gXeFlipNext = gX11PendSlot + 1; gX11LiveBuf = gX11PendBuf;
++    gX11PendBuf = -1; gX11PendTl = nullptr;
++    return true;
++}
++// 1 armed (latched, or pending under X12), 0 armed but not latched (X11 off), -1 not handled (the caller arms it the
++// normal way after nvX11Finalize).  Worker only.
+ static int nvX11Try(NVXeFlipPend *p, NVXeFlipSignal *sg)
+ {
+     const uint64_t tq = p->tq, last = gX11LastTq;
+@@ -3470,24 +3513,35 @@
+     IOMemoryDescriptor *md = s->getMemoryDescriptor();
+     const void *src = md ? ((NVDisplayPipe *)p->pipe)->iopMapSurface(sid, md, bytes) : nullptr;
+     if (!src || ((uintptr_t)src & 7)) return nvX11Fallback(5);
+-    const unsigned b = gX11LiveBuf == 0 ? 1u : 0u;
++    unsigned b = 0;
++    while (b < 3 && ((int)b == gX11LiveBuf || (int)b == gX11PendBuf)) b++;
++    if (b >= 3) return nvX11Fallback(7);
+     const uint64_t c0 = mach_absolute_time();
+     nvX11CopyNT(gX11Buf[b].kva, src, (size_t)bytes);
+     { const SInt64 cu = nvIopUsBetween(c0, mach_absolute_time()); gX11CopyLastUs = cu; gX11CopySumUs += cu; if (cu > gX11CopyMaxUs) gX11CopyMaxUs = cu; }
+     nvIopColourApply();	// §37.28, as before an arming write
+     if (nvXePlaneLayoutEnsure(0) != 0) return nvX11Fallback(6);
++    const unsigned int pendSlot = gX11PendBuf >= 0 ? gX11PendSlot : ~0u;
+     unsigned int slot = gXeFlipNext % gXeFlipSlots;
+-    for (unsigned int i = 0; i < gXeFlipSlots; i++) { slot = (gXeFlipNext + i) % gXeFlipSlots; if (slot != gXeFlipLive) break; }
+-    if (slot == gXeFlipLive) return nvX11Fallback(7);
++    for (unsigned int i = 0; i < gXeFlipSlots; i++) { slot = (gXeFlipNext + i) % gXeFlipSlots; if (slot != gXeFlipLive && slot != pendSlot) break; }
++    if (slot == gXeFlipLive || slot == pendSlot) return nvX11Fallback(7);
+     if (nvAccelResidentCall("xgFlipMap", (void *)(uintptr_t)slot, gX11Buf[b].phys, (void *)(uintptr_t)gX11Buf[b].npages,
+                             (void *)(uintptr_t)bytes) != kIOReturnSuccess) return nvX11Fallback(7);
+-    // WindowServer's surface is no longer read; if the panel scans a shadow already, nothing of WindowServer's is scanned
+-    const bool early = gX11LiveBuf >= 0 && gXeFlipFront == nullptr;
++    // WindowServer's surface is no longer read; if the panel scans (or is about to scan) only shadows, nothing of
++    // WindowServer's is scanned, and the transaction completes now -- before the pending shadow's latch (X12) and this arm
++    const bool early = gXeFlipFront == nullptr && (gX11LiveBuf >= 0 || gX11PendBuf >= 0);
++    if (early) { nvAccelXeFlipSignal(sg); OSAddAtomic64(1, &gCntX11Early); if (gX11PendBuf >= 0) OSAddAtomic64(1, &gCntX12Ahead); }
++    if (!nvX11Finalize()) return 0;	// X12: the previous shadow must be on the panel before this one is armed
+     const uint32_t f0 = nvXeRd(NV_DISP_FRAME_COUNTER), previousSurf = nvXeRd(NV_PLANE_SURF_A);
+     nvXeSurfWrite((uint32_t)gXeFlipGgtt[slot]);
+     const uint64_t t0 = mach_absolute_time();
+     nvXeTlNote(&NVXeTl::arm);
+-    if (early) { nvAccelXeFlipSignal(sg); OSAddAtomic64(1, &gCntX11Early); }
++    if (early && nvX12On()) {	// X12: do not wait for this latch here; the next frame's arm (or the idle worker) does
++        gX11PendBuf = (int)b; gX11PendSlot = slot; gX11PendF0 = f0; gX11PendPrevSurf = previousSurf; gX11PendT0 = t0;
++        gX11PendTl = gXeTlCur;
++        OSAddAtomic64(1, &gCntXeFlip); OSAddAtomic64(1, &gCntX11Frames);
++        return 1;
++    }
+     bool latched = false;
+     while (nvIopUsBetween(t0, mach_absolute_time()) < 25000) {
+         if (nvXeRd(NV_DISP_FRAME_COUNTER) != f0) { latched = true; nvXeTlNote(&NVXeTl::latch); break; }
+@@ -3510,15 +3564,16 @@
+ }
+ static int nvX11StatText(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
+-    char b[640];
++    char b[900];
+     snprintf(b, sizeof b, "X11 %s%s: shadow frames %lld, early signals %lld, copy last %lld us max %lld us avg %lld us, latch fails %lld, "
+              "fallbacks hold %lld size %lld tiled/ccs %lld stride %lld alloc %lld map %lld layout %lld slot %lld, live shadow %d, "
+-             "shadow bytes %llu, last off reason %s", gIopXeX11 == 2 ? "always" : gIopXeX11 == 1 ? "adaptive" : "off",
++             "shadow bytes %llu, last off reason %s; X12 %s: copied ahead %lld, latch wait last %lld us max %lld us, pending %d", gIopXeX11 == 2 ? "always" : gIopXeX11 == 1 ? "adaptive" : "off",
+              gX11Engaged ? " (engaged)" : "", (long long)gCntX11Frames, (long long)gCntX11Early, (long long)gX11CopyLastUs,
+              (long long)gX11CopyMaxUs, gCntX11Frames ? (long long)(gX11CopySumUs / gCntX11Frames) : 0ll, (long long)gCntX11LatchFail,
+              (long long)gCntX11Fallback[0], (long long)gCntX11Fallback[1], (long long)gCntX11Fallback[2], (long long)gCntX11Fallback[3],
+              (long long)gCntX11Fallback[4], (long long)gCntX11Fallback[5], (long long)gCntX11Fallback[6], (long long)gCntX11Fallback[7],
+-             gX11LiveBuf, gX11Buf[0].bytes + gX11Buf[1].bytes, gX11OffWhy);
++             gX11LiveBuf, gX11Buf[0].bytes + gX11Buf[1].bytes + gX11Buf[2].bytes, gX11OffWhy, nvX12On() ? "on" : "off (xegfxx12=0)",
++             (long long)gCntX12Ahead, (long long)gX12LatchWaitLastUs, (long long)gX12LatchWaitMaxUs, gX11PendBuf);
+     return SYSCTL_OUT(req, b, strlen(b) + 1);
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xegfxaccel_x11, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, nvX11StatText, "A",
+@@ -3534,6 +3589,8 @@
+     ALOG("X11: %s by sysctl", v == 2 ? "ALWAYS" : v ? "adaptive" : "off");
+     return 0;
+ }
++SYSCTL_INT(_debug, OID_AUTO, xegfxaccel_x12_on, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopXeX12, 0,
++           "X12 (with X11): 1 = copy the next frame while the last shadow waits for its latch (default), 0 = wait after each arm (0.1.23); -1 = not read yet");
+ SYSCTL_PROC(_debug, OID_AUTO, xegfxaccel_x11_on, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, nvX11OnSysctl, "I",
+             "X11: 0 = off (0.1.21 behaviour), 1 = adaptive shadow scanout during continuous frames, 2 = every frame");
+ // Deferred flip worker: pops one queued frame at a time, maps its pages and waits for GT idle in this thread (not
+@@ -3546,6 +3603,17 @@
+         if (!gXeFlipLock) return;
+         NVXeFlipPend p; p.pipe = nullptr; p.s = nullptr; p.w = p.h = p.pitch = 0; p.snap = nullptr; p.tq = 0; p.seq = 0;
+         IOLockLock(gXeFlipLock);
++        if (gXeFlipQHead == gXeFlipQTail && gX11PendBuf >= 0) {	// X12: the last shadow latches before the worker idles
++            IOLockUnlock(gXeFlipLock);
++            // wait for that latch, but take a frame that comes in meanwhile at once: it is copied while this one is pending
++            for (;;) {
++                if (nvXeRd(NV_DISP_FRAME_COUNTER) != gX11PendF0 || nvIopUsBetween(gX11PendT0, mach_absolute_time()) >= 25000) {
++                    (void)nvX11Finalize(); break; }
++                if (__atomic_load_n(&gXeFlipQTail, __ATOMIC_ACQUIRE) != __atomic_load_n(&gXeFlipQHead, __ATOMIC_ACQUIRE)) break;
++                IODelay(250);
++            }
++            continue;
++        }
+         if (gXeFlipQHead == gXeFlipQTail) {	// nothing queued: idle out and let the display thread start us again
+             __atomic_store_n(&gXeFlipBusy, 0, __ATOMIC_RELEASE);
+             gXeFlipBusySince = 0;
+@@ -3587,7 +3655,8 @@
+         bzero(tl, sizeof *tl); tl->q = p.tq; tl->pop = mach_absolute_time(); tl->sid = p.s->getSurfaceID(); tl->early = early;
+         gXeTlCur = tl;
+         gXeArmSeq = p.seq;	// §37.30
+-        const int x11 = nvX11Try(&p, &sg);	// X11: the frame copied into a shadow and armed (1/0), or -1
++        int x11 = nvX11Try(&p, &sg);	// X11: the frame copied into a shadow and armed (1/0), or -1
++        if (x11 < 0 && !nvX11Finalize()) x11 = 0;	// X12: a pending shadow latches before any other arm (0: X11 now off)
+         if (x11 >= 0) tl->early = sg.done ? 1 : 0;
+         const bool ok = x11 >= 0 ? x11 == 1
+                       : x10 ? nvAccelXeFlipArm(p.s, p.w, p.h, p.pitch, true, nvX10Armed, &xa, p.snap)
+@@ -5369,7 +5438,8 @@
+       { extern struct sysctl_oid sysctl__debug_xegfxaccel_x10, sysctl__debug_xegfxaccel_x10_on;   // X10
+         sysctl_register_oid(&sysctl__debug_xegfxaccel_x10); sysctl_register_oid(&sysctl__debug_xegfxaccel_x10_on); (void)nvX10On(); }
+       { extern struct sysctl_oid sysctl__debug_xegfxaccel_x11, sysctl__debug_xegfxaccel_x11_on;   // X11
+-        sysctl_register_oid(&sysctl__debug_xegfxaccel_x11); sysctl_register_oid(&sysctl__debug_xegfxaccel_x11_on); (void)nvX11On(); } }
++        sysctl_register_oid(&sysctl__debug_xegfxaccel_x11); sysctl_register_oid(&sysctl__debug_xegfxaccel_x11_on); (void)nvX11On();
++        { extern struct sysctl_oid sysctl__debug_xegfxaccel_x12_on; sysctl_register_oid(&sysctl__debug_xegfxaccel_x12_on); (void)nvX12On(); } } }
+     { extern struct sysctl_oid sysctl__debug_nvaccel_iop_surf_repeat, sysctl__debug_nvaccel_iop_same_refresh,
+           sysctl__debug_nvaccel_iop_copy_overrun, sysctl__debug_nvaccel_iop_copy_cross,
+           sysctl__debug_nvaccel_iop_src_changed, sysctl__debug_nvaccel_iop_map_last_us,
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.23</string>
+-	<key>CFBundleVersion</key><string>0.1.23</string>
++	<key>CFBundleShortVersionString</key><string>0.1.24</string>
++	<key>CFBundleVersion</key><string>0.1.24</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

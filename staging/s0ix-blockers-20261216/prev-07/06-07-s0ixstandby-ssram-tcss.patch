@@ -1,0 +1,260 @@
+--- a/Makefile	2026-12-16 17:57:07
++++ b/Makefile	2026-12-17 00:12:03
+@@ -42,7 +42,7 @@
+               $(SDK)/Library/x86_64/libkmod.a $(KMODCXX) $(CCKEXT)
+ 
+ OBJ        := $(BUILD)/$(CONFIG)/obj
+-SRCS_CPP   := $(KEXT)/$(KEXT).cpp $(KEXT)/S0ixGPU.cpp $(KEXT)/S0ixPci.cpp $(KEXT)/S0ixEcFilter.cpp $(KEXT)/S0ixLpss.cpp $(KEXT)/S0ixTpm.cpp $(KEXT)/S0ixSata.cpp $(KEXT)/S0ixArl.cpp
++SRCS_CPP   := $(KEXT)/$(KEXT).cpp $(KEXT)/S0ixGPU.cpp $(KEXT)/S0ixPci.cpp $(KEXT)/S0ixEcFilter.cpp $(KEXT)/S0ixLpss.cpp $(KEXT)/S0ixTpm.cpp $(KEXT)/S0ixSata.cpp $(KEXT)/S0ixArl.cpp $(KEXT)/S0ixTcss.cpp
+ SRCS_C     := $(KEXT)/kmod_info.c
+ OBJS       := $(SRCS_CPP:$(KEXT)/%.cpp=$(OBJ)/%.o) $(SRCS_C:$(KEXT)/%.c=$(OBJ)/%.o)
+ 
+--- a/S0ixStandby/S0ixArl.cpp	2026-12-16 17:57:07
++++ b/S0ixStandby/S0ixArl.cpp	2026-12-16 21:57:04
+@@ -27,6 +27,7 @@
+ #include "S0ixStandby.hpp"
+ #include <IOKit/IOLib.h>
+ #include <libkern/libkern.h>
++#include <pexpert/pexpert.h>
+ 
+ #define LOG(fmt, ...)  s0ixLog(fmt, ##__VA_ARGS__)
+ 
+@@ -189,6 +190,12 @@
+ 	}
+ 	IOMemoryMap *ssMap = nullptr;
+ 	uint64_t ssPhys = 0;
++	// HP patch 06 (-s0ixssramen): macOS has no driver for 00:14.2, so IOPCIFamily leaves Memory Space off and the
++	// requirement masks / IOE PMC stay unread. Linux enables the device (pcim_enable_device) before reading the same
++	// SSRAM. Here: set MSE only for the reads below, then put the original Command back. Nothing else is written.
++	uint16_t ssCmdSaved = 0;
++	int dummyArg = 0;
++	bool ssCmdSet = false;
+ 	if (ss) {
+ 		uint16_t cmd = ss->configRead16(kIOPCIConfigCommand);
+ 		uint8_t pm = 0;
+@@ -196,6 +203,14 @@
+ 		uint16_t pmcsr = pm ? ss->configRead16(pm + 4) : 0;
+ 		uint32_t b0 = ss->configRead32(kIOPCIConfigBaseAddress0), b1 = ss->configRead32(kIOPCIConfigBaseAddress1);
+ 		ssPhys = (uint64_t)(b0 & ~0xFu) | (((b0 & 6u) == 4u) ? ((uint64_t)b1 << 32) : 0);
++		if (!(cmd & kIOPCICommandMemorySpace) && !(pmcsr & 3) && ssPhys && (b0 & 1u) == 0 && PE_parse_boot_argn("-s0ixssramen", &dummyArg, sizeof(dummyArg))) {
++			ssCmdSaved = cmd;
++			ss->configWrite16(kIOPCIConfigCommand, (uint16_t)(cmd | kIOPCICommandMemorySpace));
++			ssCmdSet = true;
++			cmd = ss->configRead16(kIOPCIConfigCommand);
++			snAdd(n, sizeof(st), snprintf(st + n, sizeof(st) - n, "SSRAM 00:14.2 MSE on for setup (-s0ixssramen, cmd 0x%x -> 0x%x); ",
++			                              ssCmdSaved, cmd));
++		}
+ 		if (!(cmd & kIOPCICommandMemorySpace) || (pmcsr & 3) || !ssPhys) {
+ 			snAdd(n, sizeof(st), snprintf(st + n, sizeof(st) - n, "SSRAM 00:14.2 skipped (cmd 0x%x pmcsr 0x%x); ", cmd, pmcsr));
+ 			ssPhys = 0;
+@@ -251,6 +266,7 @@
+ 		} else snprintf(why1, sizeof(why1), "IOE SSRAM 0x%llx absent", (unsigned long long)ioeSs);
+ 	}
+ 	OSSafeReleaseNULL(ssMap);
++	if (ssCmdSet && ss) ss->configWrite16(kIOPCIConfigCommand, ssCmdSaved);   // patch 06: restore Command
+ 	OSSafeReleaseNULL(ss);
+ 
+ 	for (uint32_t i = 0; i < kArlPmcs; i++) {
+--- a/S0ixStandby/S0ixStandby.cpp	2026-12-16 18:08:39
++++ b/S0ixStandby/S0ixStandby.cpp	2026-12-17 00:12:03
+@@ -457,6 +457,7 @@
+ 	hdaCgMask = bootArg("-s0ixhdapm") ? 0x00FB09FFu : 0u;
+ 	ishPM = bootArg("-s0ixishpm");
+ 	solPM = !bootArg("-s0ixnosold3");   // on by default since 0.5.15
++	tcssD3 = bootArg("-s0ixtcssd3");    // HP patch 07, opt-in
+ 	lanS0ix = bootArg("-s0ixlans0ix");
+ 	lanSmbFirst = bootArg("-s0ixlansmbfirst");
+ 	lanUlp = bootArg("-s0ixlanulp");
+@@ -531,7 +532,7 @@
+ 	setProperty("CPU model", (unsigned long long)model, 32);
+ 	setupBlockerReport(model);
+ 	if (isArrowLake(model))
+-		setProperty("HP patches", "01 ARL C-state meter, 02 ARL two-PMC blocker report (S0ixArl.cpp, set up 30 s after start; -s0ixnoarl = off), 03 ARL boot-core CC7 + raw CPUID leaf 5 (-s0ixnoarlcc7 = off), 04 live report 60 s + timer leeway (-s0ixfasttimers = off), 05 Deep Idle other CPUs halt->off (opt-in -s0ixidleoff)");
++		setProperty("HP patches", "01 ARL C-state meter, 02 ARL two-PMC blocker report (S0ixArl.cpp, set up 30 s after start; -s0ixnoarl = off), 03 ARL boot-core CC7 + raw CPUID leaf 5 (-s0ixnoarlcc7 = off), 04 live report 60 s + timer leeway (-s0ixfasttimers = off), 05 Deep Idle other CPUs halt->off (opt-in -s0ixidleoff), 06 SSRAM 00:14.2 MSE for ARL requirement masks + IOE PMC (opt-in -s0ixssramen), 07 TCSS D3cold via ACPI D3C around the halt (opt-in -s0ixtcssd3)");
+ 	// kext-audit 04: the awake-only live report ran every 10 s forever; 60 s with 25 % leeway lets the
+ 	// kernel coalesce it with other wakeups. -s0ixfasttimers restores 10 s without leeway.
+ 	if (bootArg("-s0ixfasttimers")) { liveMs = 10000; timerLeeway = false; }
+@@ -732,6 +733,7 @@
+ 	OSSafeReleaseNULL(wifiDev);
+ 	OSSafeReleaseNULL(hdaDev);
+ 	OSSafeReleaseNULL(solDev);
++	tcssFree();
+ 	ishReg = nullptr;
+ 	OSSafeReleaseNULL(ishMap);
+ 	OSSafeReleaseNULL(ishDev);
+@@ -2706,6 +2708,7 @@
+ 		if (self->hdaCgMask) self->setupHdaPM();
+ 		if (self->ishPM) self->setupIshPM();
+ 		if (self->solPM) self->setupSolPM();
++		if (self->tcssD3) self->setupTcssD3();
+ 		if (self->lanPM) self->setupLanPM();
+ 		if (self->lpssPM) self->setupLpssPM();
+ 		if (self->pciDump || self->l12Enabled) self->setupPciDump();
+@@ -2743,6 +2746,7 @@
+ 	if (lastSleepType == kSleepTypeDeepIdle) hdaSleep();
+ 	if (lastSleepType == kSleepTypeDeepIdle) ishSleep(); else ishSleepValid = false;
+ 	if (lastSleepType == kSleepTypeDeepIdle) solSleep();
++	if (lastSleepType == kSleepTypeDeepIdle) tcssSleep();
+ 	if (lastSleepType == kSleepTypeDeepIdle) lanSleep(); else lanSleepValid = false;
+ 	if (lastSleepType == kSleepTypeDeepIdle) lpssSleep(); else lpssSleepValid = false;
+ 	if (lastSleepType == kSleepTypeDeepIdle) ltrIgnoreSleep();
+@@ -2815,6 +2819,7 @@
+ 		dsmExit();
+ 		entered = false;
+ 	}
++	tcssWake();   // HP patch 07: after the _DSM exit, before any driver wakes (Linux: resume_noirq _PR0 on)
+ 	if (lpmSleepValid && counterPage) {
+ 		lpmRes0Wake = counterPage[(0x1C80u - 0x1000u) / 4u];
+ 		lpmRes3Wake = counterPage[(0x1C8Cu - 0x1000u) / 4u];
+--- a/S0ixStandby/S0ixStandby.hpp	2026-12-16 18:08:19
++++ b/S0ixStandby/S0ixStandby.hpp	2026-12-17 00:12:03
+@@ -287,6 +287,17 @@
+ 	// to D3hot for the Deep Idle halt and back to D0 at wake. macOS's
+ 	// Apple16X50Serial keeps it in D0, which keeps CSME from power gating and
+ 	// SLP_S0 at 0 on vPro machines (#13).
++	// HP patch 07 -s0ixtcssd3: TCSS D3cold (ACPI \_SB.PC00.D3C off) for the Deep Idle halt (S0ixTcss.cpp).
++	bool tcssD3 {false}, tcssSearched {false}, tcssOff {false};
++	IOPCIDevice *tcssXhci {nullptr};
++	IOACPIPlatformDevice *tcssAcpi {nullptr};
++	UInt8 tcssPmCap {0};
++	uint32_t tcssCount {0};
++	char tcssLast[160] {};
++	void setupTcssD3();
++	void tcssSleep();
++	void tcssWake();
++	void tcssFree();
+ 	bool solPM {false}, solSearched {false};
+ 	IOPCIDevice *solDev {nullptr};
+ 	UInt8 solPmCap {0};
+--- a/S0ixStandby/S0ixTcss.cpp	1970-01-01 08:00:00
++++ b/S0ixStandby/S0ixTcss.cpp	2026-12-17 00:12:03
+@@ -0,0 +1,129 @@
++//
++//  S0ixTcss.cpp
++//  S0ixStandby (HP ProBook 4 G1i sleep plan, not upstream), HP patch 07, opt-in -s0ixtcssd3.
++//
++//  Meteor Lake / Arrow Lake Type-C subsystem (TCSS) D3cold for the Deep Idle halt.
++//  The IOE PMC requires TMU_PLL_OFF for S0i2.0-2.2 (requirement masks read with patch 06); it stays on because
++//  the TCSS never enters D3cold on macOS. The firmware's TcssSsdt (Intel reference code) has, when TRTD = 1:
++//    \_SB.PC00.TXHC._PR0/_PR3 = { \_SB.PC00.D3C }
++//    D3C._OFF -> TCOF: if TXHC/TDM0/TDM1 SD3C are all 0, IOM REGBAR+0x40 TD3C = 1 (TCSS D3cold request)
++//    D3C._ON  -> TCON: TD3C = 0, wait up to 100 ms for TACK = 0
++//  Linux gets there through runtime PM / s2idle of the Type-C xHCI (00:0d.0): D3hot, then _PR3 off. macOS puts
++//  00:0d.0 into D3hot but never turns ACPI power resources off. This does what Linux does, around the halt only:
++//    sleep action: only if 00:0d.0 is in D3hot and no USB device hangs off it, evaluate D3C._OFF;
++//    wake action (after the _DSM exit, before any driver wakes): D3C._ON.
++//  Nothing else is touched. If the namespace has no D3C (TRTD = 0) the flag does nothing.
++//
++//  SPDX-License-Identifier: BSD-3-Clause
++//
++
++#include "S0ixStandby.hpp"
++#include <IOKit/IOLib.h>
++#include <IOKit/pci/IOPCIDevice.h>
++#include <IOKit/acpi/IOACPIPlatformDevice.h>
++#include <libkern/libkern.h>
++
++#define LOG(fmt, ...)  s0ixLog(fmt, ##__VA_ARGS__)
++
++void S0ixStandby::setupTcssD3()
++{
++	if (tcssSearched) return;
++	tcssSearched = true;
++	char buf[200];
++	OSDictionary *match = serviceMatching("IOPCIDevice");
++	OSIterator *it = match ? getMatchingServices(match) : nullptr;
++	OSSafeReleaseNULL(match);
++	while (it && !tcssXhci) {
++		OSObject *o = it->getNextObject();
++		if (!o) break;
++		IOPCIDevice *d = OSDynamicCast(IOPCIDevice, o);
++		if (!d || d->getBusNumber() != 0 || d->getDeviceNumber() != 0x0D || d->getFunctionNumber() != 0) continue;
++		if ((d->configRead32(kIOPCIConfigVendorID) & 0xFFFF) != 0x8086) continue;
++		UInt8 pm = 0;
++		if (!d->findPCICapability(kIOPCIPowerManagementCapability, &pm) || !pm) continue;
++		d->retain(); tcssXhci = d; tcssPmCap = pm;
++	}
++	OSSafeReleaseNULL(it);
++	if (!tcssXhci) { setProperty("TCSS D3cold", "no Type-C xHCI at 00:0d.0"); return; }
++	// The xHCI's ACPI node (TXHC) -> its parent (PC00), where D3C lives.
++	IOACPIPlatformDevice *txhc = OSDynamicCast(IOACPIPlatformDevice, tcssXhci->getProperty("acpi-device"));
++	IORegistryEntry *parent = txhc ? txhc->getParentEntry(gIOACPIPlane) : nullptr;
++	IOACPIPlatformDevice *pc = OSDynamicCast(IOACPIPlatformDevice, parent);
++	UInt32 sta = 0;
++	if (!pc || pc->evaluateInteger("D3C._STA", &sta) != kIOReturnSuccess) {
++		snprintf(buf, sizeof(buf), "00:0d.0: no ACPI D3C power resource (%s): nothing to do", txhc ? "TRTD off?" : "no acpi-device");
++		setProperty("TCSS D3cold", buf);
++		OSSafeReleaseNULL(tcssXhci);
++		return;
++	}
++	pc->retain(); tcssAcpi = pc;
++	snprintf(buf, sizeof(buf), "armed (-s0ixtcssd3): 00:0d.0 PMCSR 0x%04x, D3C._STA %u", tcssXhci->configRead16(tcssPmCap + 4), (unsigned)sta);
++	setProperty("TCSS D3cold", buf);
++	LOG("TCSS D3cold %s", buf);
++}
++
++static bool hasUsbChildren(IORegistryEntry *xhci)
++{
++	// AppleUSBXHCIPCI is a child of the PCI nub; devices hang below it in the service plane.
++	bool found = false;
++	if (OSIterator *it = xhci->getChildIterator(gIOServicePlane)) {
++		while (OSObject *o = it->getNextObject()) {
++			IORegistryEntry *ctl = OSDynamicCast(IORegistryEntry, o);
++			if (!ctl) continue;
++			if (OSIterator *it2 = ctl->getChildIterator(gIOServicePlane)) {
++				while (OSObject *o2 = it2->getNextObject()) {
++					IORegistryEntry *e = OSDynamicCast(IORegistryEntry, o2);
++					if (e && e->metaCast("IOUSBHostDevice")) { found = true; break; }
++				}
++				it2->release();
++			}
++			if (found) break;
++		}
++		it->release();
++	}
++	return found;
++}
++
++void S0ixStandby::tcssSleep()
++{
++	tcssOff = false;
++	if (!tcssD3 || !tcssXhci || !tcssAcpi) return;
++	uint16_t pmcsr = tcssXhci->configRead16(tcssPmCap + 4);
++	const char *why = nullptr;
++	if ((pmcsr & 3) != 3) why = "00:0d.0 not in D3hot";
++	else if (hasUsbChildren(tcssXhci)) why = "a USB device is attached to the Type-C xHCI";
++	IOReturn r = kIOReturnSuccess;
++	UInt32 sta = 0xFF;
++	if (!why) {
++		r = tcssAcpi->evaluateObject("D3C._OFF");
++		tcssAcpi->evaluateInteger("D3C._STA", &sta);
++		tcssOff = (r == kIOReturnSuccess);
++	}
++	snprintf(tcssLast, sizeof(tcssLast), "sleep: %s (PMCSR 0x%04x, _OFF 0x%x, D3C._STA %u)",
++	         why ? why : (tcssOff ? "D3C off" : "D3C._OFF failed"), pmcsr, r, (unsigned)sta);
++	tcssCount += tcssOff ? 1 : 0;
++}
++
++void S0ixStandby::tcssWake()
++{
++	if (!tcssAcpi) return;
++	if (!tcssOff) {
++		if (tcssLast[0]) setProperty("TCSS D3cold last sleep", tcssLast);
++		return;
++	}
++	IOReturn r = tcssAcpi->evaluateObject("D3C._ON");
++	UInt32 sta = 0xFF;
++	tcssAcpi->evaluateInteger("D3C._STA", &sta);
++	tcssOff = false;
++	char buf[sizeof(tcssLast) + 80];
++	snprintf(buf, sizeof(buf), "%s; wake: _ON 0x%x, D3C._STA %u; %u halts with D3C off", tcssLast, r, (unsigned)sta, tcssCount);
++	setProperty("TCSS D3cold last sleep", buf);
++	LOG("TCSS %s", buf);
++}
++
++void S0ixStandby::tcssFree()
++{
++	if (tcssOff && tcssAcpi) { tcssAcpi->evaluateObject("D3C._ON"); tcssOff = false; }
++	OSSafeReleaseNULL(tcssAcpi);
++	OSSafeReleaseNULL(tcssXhci);
++}

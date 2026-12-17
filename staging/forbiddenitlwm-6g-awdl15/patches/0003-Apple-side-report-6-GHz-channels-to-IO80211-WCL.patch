@@ -1,0 +1,311 @@
+diff -ruN a/ForbiddenItlwm/AirportItlwmSkywalkInterface.cpp b/ForbiddenItlwm/AirportItlwmSkywalkInterface.cpp
+--- a/ForbiddenItlwm/AirportItlwmSkywalkInterface.cpp	2026-12-15 04:10:44
++++ b/ForbiddenItlwm/AirportItlwmSkywalkInterface.cpp	2026-12-15 04:10:45
+@@ -43,6 +43,8 @@
+         ret |= APPLE80211_C_FLAG_2GHZ;
+     if (flags & IEEE80211_CHAN_5GHZ)
+         ret |= APPLE80211_C_FLAG_5GHZ;
++    if (flags & IEEE80211_CHAN_6GHZ)
++        ret |= APPLE80211_C_FLAG_6GHZ;
+     ret |= (APPLE80211_C_FLAG_ACTIVE | APPLE80211_C_FLAG_20MHZ);
+     return ret;
+ }
+@@ -54,6 +56,8 @@
+         ret |= APPLE80211_C_FLAG_2GHZ;
+     if (flags & IEEE80211_CHAN_5GHZ)
+         ret |= APPLE80211_C_FLAG_5GHZ;
++    if (flags & IEEE80211_CHAN_6GHZ)
++        ret |= APPLE80211_C_FLAG_6GHZ;
+     if (!(flags & IEEE80211_CHAN_PASSIVE))
+         ret |= APPLE80211_C_FLAG_ACTIVE;
+     if (flags & IEEE80211_CHAN_DFS)
+@@ -562,7 +566,7 @@
+         memset(cd, 0, sizeof(apple80211_channel_data));
+         cd->version = APPLE80211_VERSION;
+         cd->channel.version = APPLE80211_VERSION;
+-        cd->channel.channel = ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan);
++        cd->channel.channel = ieee80211_chan2number(ic, ic->ic_bss->ni_chan);
+         cd->channel.flags = ieeeChanFlag2apple(ic->ic_bss->ni_chan->ic_flags, ic->ic_bss->ni_chw);
+         return kIOReturnSuccess;
+     }
+@@ -1059,7 +1063,7 @@
+     // Never past the reply's array (audit P-V03).
+     for (int i = 0; i < IEEE80211_CHAN_MAX && ad->num_channels < APPLE80211_MAX_CHANNELS; i++) {
+         if (ic->ic_channels[i].ic_freq != 0) {
+-            ad->supported_channels[ad->num_channels].channel = ieee80211_chan2ieee(ic, &ic->ic_channels[i]);
++            ad->supported_channels[ad->num_channels].channel = ieee80211_chan2number(ic, &ic->ic_channels[i]);
+             ad->supported_channels[ad->num_channels].flags = ieeeChanFlag2appleScanFlagVentura(ic->ic_channels[i].ic_flags);
+             ad->num_channels++;
+         }
+@@ -1311,7 +1315,7 @@
+     result->asr_age = (uint32_t)(airport_up_time() - fNextNodeToSend->ni_age_ts);
+     result->asr_cap = fNextNodeToSend->ni_capinfo;
+     result->asr_channel.version = APPLE80211_VERSION;
+-    result->asr_channel.channel = ieee80211_chan2ieee(fHalService->get80211Controller(), fNextNodeToSend->ni_chan);
++    result->asr_channel.channel = ieee80211_chan2number(fHalService->get80211Controller(), fNextNodeToSend->ni_chan);
+     result->asr_channel.flags = ieeeChanFlag2appleScanFlagVentura(fNextNodeToSend->ni_chan->ic_flags);
+     result->asr_noise = -fHalService->getDriverInfo()->getBSSNoise();
+     result->asr_rssi = -(0 - IWM_MIN_DBM - fNextNodeToSend->ni_rssi);
+diff -ruN a/ForbiddenItlwm/AirportItlwmV2.cpp b/ForbiddenItlwm/AirportItlwmV2.cpp
+--- a/ForbiddenItlwm/AirportItlwmV2.cpp	2026-12-15 04:10:44
++++ b/ForbiddenItlwm/AirportItlwmV2.cpp	2026-12-15 04:10:45
+@@ -1199,7 +1199,12 @@
+             itlSubmitMgmtFrame(interface, p, 12, metadata, sizeof(*metadata));
+         }
+     } sink = {pool, this};
+-    const uint32_t band = channel <= 14 ? APPLE80211_C_FLAG_2GHZ : APPLE80211_C_FLAG_5GHZ;
++    // channel is the HAL's ic_channels[] index: the number on 2.4/5 GHz, 182-240 on 6 GHz.
++    uint32_t band = channel <= 14 ? APPLE80211_C_FLAG_2GHZ : APPLE80211_C_FLAG_5GHZ;
++    if (channel >= IEEE80211_6GHZ_CHAN_FIRST_IDX && channel <= IEEE80211_6GHZ_CHAN_LAST_IDX) {
++        band = APPLE80211_C_FLAG_6GHZ;
++        channel = IEEE80211_6GHZ_IDX2CHAN(channel);
++    }
+     const IOReturn result = ItlAWDL::copyManagementFrame(sink, frame, length, channel, band, rssi);
+     if (result == kIOReturnSuccess) {
+         ++managementSubmissions;
+@@ -3870,6 +3875,16 @@
+     // WCL uses this capability together with the BSS HE IE for PHY reporting.
+     if (caps & IEEE80211_C_HE)
+         cd->capabilities[17] |= 0x80;
++    // Native WCL is6GSupported reads capability byte 11, bit 6 (Ersiter/Eric-AirportItlwm 8a66d05).
++    // Set only when the HAL actually built a 6 GHz channel (-itlwm6g and firmware support).
++    {
++        auto *hic = fHalService->get80211Controller();
++        for (unsigned i = IEEE80211_6GHZ_CHAN_FIRST_IDX; i <= IEEE80211_6GHZ_CHAN_LAST_IDX; ++i)
++            if (IEEE80211_IS_CHAN_6GHZ(&hic->ic_channels[i]) && hic->ic_channels[i].ic_freq) {
++                cd->capabilities[11] |= 0x40;
++                break;
++            }
++    }
+ #else
+     cd->capabilities[2] = 0xFF; // BURST, WME, SHORT_GI_40MHZ, SHORT_GI_20MHZ, WOW, TSN, ?, ?
+     cd->capabilities[3] = 0x2B;
+diff -ruN a/ForbiddenItlwm/AirportSTAIOCTL.cpp b/ForbiddenItlwm/AirportSTAIOCTL.cpp
+--- a/ForbiddenItlwm/AirportSTAIOCTL.cpp	2026-12-15 04:10:44
++++ b/ForbiddenItlwm/AirportSTAIOCTL.cpp	2026-12-15 04:10:45
+@@ -320,6 +320,8 @@
+         ret |= APPLE80211_C_FLAG_2GHZ;
+     if (flags & IEEE80211_CHAN_5GHZ)
+         ret |= APPLE80211_C_FLAG_5GHZ;
++    if (flags & IEEE80211_CHAN_6GHZ)
++        ret |= APPLE80211_C_FLAG_6GHZ;
+     ret |= (APPLE80211_C_FLAG_ACTIVE | APPLE80211_C_FLAG_20MHZ);
+     return ret;
+ }
+@@ -332,6 +334,8 @@
+         ret |= APPLE80211_C_FLAG_2GHZ;
+     if (flags & IEEE80211_CHAN_5GHZ)
+         ret |= APPLE80211_C_FLAG_5GHZ;
++    if (flags & IEEE80211_CHAN_6GHZ)
++        ret |= APPLE80211_C_FLAG_6GHZ;
+     if (!(flags & IEEE80211_CHAN_PASSIVE))
+         ret |= APPLE80211_C_FLAG_ACTIVE;
+     if (flags & IEEE80211_CHAN_DFS)
+@@ -387,7 +391,7 @@
+         memset(cd, 0, sizeof(apple80211_channel_data));
+         cd->version = APPLE80211_VERSION;
+         cd->channel.version = APPLE80211_VERSION;
+-        cd->channel.channel = ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan);
++        cd->channel.channel = ieee80211_chan2number(ic, ic->ic_bss->ni_chan);
+         cd->channel.flags = ieeeChanFlag2apple(ic->ic_bss->ni_chan->ic_flags, ic->ic_bss->ni_chw);
+         return kIOReturnSuccess;
+     }
+@@ -1112,9 +1116,9 @@
+     ad->version = APPLE80211_VERSION;
+     ad->num_channels = 0;
+     struct ieee80211com *ic = fHalService->get80211Controller();
+-    for (int i = 0; i < IEEE80211_CHAN_MAX; i++) {
++    for (int i = 0; i < IEEE80211_CHAN_MAX && ad->num_channels < APPLE80211_MAX_CHANNELS; i++) {
+         if (ic->ic_channels[i].ic_freq != 0) {
+-            ad->supported_channels[ad->num_channels].channel = ieee80211_chan2ieee(ic, &ic->ic_channels[i]);
++            ad->supported_channels[ad->num_channels].channel = ieee80211_chan2number(ic, &ic->ic_channels[i]);
+ #if __IO80211_TARGET < __MAC_13_0
+             ad->supported_channels[ad->num_channels].flags = ieeeChanFlag2apple(ic->ic_channels[i].ic_flags, -1);
+ #else
+@@ -1466,7 +1470,7 @@
+     result->asr_age = (uint32_t)(airport_up_time() - fNextNodeToSend->ni_age_ts);
+     result->asr_cap = fNextNodeToSend->ni_capinfo;
+     result->asr_channel.version = APPLE80211_VERSION;
+-    result->asr_channel.channel = ieee80211_chan2ieee(ic, fNextNodeToSend->ni_chan);
++    result->asr_channel.channel = ieee80211_chan2number(ic, fNextNodeToSend->ni_chan);
+ #if __IO80211_TARGET < __MAC_13_0
+     result->asr_channel.flags = ieeeChanFlag2apple(fNextNodeToSend->ni_chan->ic_flags, -1);
+ #else
+diff -ruN a/ForbiddenItlwm/WCL/WCL.cpp b/ForbiddenItlwm/WCL/WCL.cpp
+--- a/ForbiddenItlwm/WCL/WCL.cpp	2026-12-15 04:10:44
++++ b/ForbiddenItlwm/WCL/WCL.cpp	2026-12-15 04:10:45
+@@ -17,6 +17,13 @@
+ #include <crypto/sha1.h>
+ #include <WCLScanDiag.hpp>
+ 
++// AirportWCL band index for a HAL channel (chanspec band bits, channel lists).
++static unsigned wclChannelBand(const ieee80211_channel *channel)
++{
++    return IEEE80211_IS_CHAN_6GHZ(channel) ? AirportWCL::kBand6GHz :
++        IEEE80211_IS_CHAN_5GHZ(channel) ? AirportWCL::kBand5GHz : AirportWCL::kBand2GHz;
++}
++
+ extern IOCommandGate *_fCommandGate;
+ 
+ namespace {
+@@ -306,8 +313,10 @@
+                 if (!isset(ic->ic_chan_active, i) || !channel->ic_freq)
+                     continue;
+                 auto &entry = info->channels[info->count++];
+-                entry.channel = i;
+-                entry.channelSpec = uint16_t(i | (IEEE80211_IS_CHAN_5GHZ(channel) ? 0xd000 : 0x1000));
++                entry.channel = uint8_t(ieee80211_chan2number(ic, channel));
++                entry.channelSpec = AirportWCL::channelSpec20(entry.channel, wclChannelBand(channel));
++                if (IEEE80211_IS_CHAN_6GHZ(channel))
++                    info->supports6GHz = 1;
+                 if (channel->ic_flags & IEEE80211_CHAN_DFS)
+                     entry.flags |= 2;
+                 if (channel->ic_flags & IEEE80211_CHAN_PASSIVE)
+@@ -568,8 +577,11 @@
+     ieee80211com *ic = fHalService->get80211Controller();
+     if (!node->ni_chan || node->ni_chan == IEEE80211_CHAN_ANYC)
+         return;
++    // channel: ic_channels[] index (the WCL scan bitmap uses it); number: what macOS sees.
+     unsigned channel = ieee80211_chan2ieee(ic, node->ni_chan);
+-    if (!channel || channel > 196)
++    const unsigned number = ieee80211_chan2number(ic, node->ni_chan);
++    if (!channel || channel > IEEE80211_CHAN_MAX || !number || number > 233 ||
++        (!IEEE80211_IS_CHAN_6GHZ(node->ni_chan) && number > 196))
+         return;
+     size_t size = sizeof(AirportWCL::BeaconMetadata) + length;
+     auto metadata = static_cast<AirportWCL::BeaconMetadata *>(IOMalloc(size));
+@@ -577,8 +589,8 @@
+         return;
+     *metadata = {};
+     metadata->ieLength = uint32_t(length);
+-    metadata->channelSpec = uint16_t(channel | (IEEE80211_IS_CHAN_5GHZ(node->ni_chan) ? 0xd000 : 0x1000));
+-    metadata->channel = channel;
++    metadata->channelSpec = AirportWCL::channelSpec20(number, wclChannelBand(node->ni_chan));
++    metadata->channel = number;
+     uint32_t ssidLength = node->ni_esslen;
+     const uint8_t *ssid = node->ni_essid;
+     if (ssidLength == 0 && wclHasHiddenSsid &&
+@@ -1595,7 +1607,7 @@
+         const ieee80211_channel *channel = &ic->ic_channels[i];
+         if (!isset(ic->ic_chan_active, i) || !channel->ic_freq)
+             continue;
+-        AirportWCL::appendChannel(*info, i, IEEE80211_IS_CHAN_5GHZ(channel),
++        AirportWCL::appendChannel(*info, ieee80211_chan2number(ic, channel), wclChannelBand(channel),
+             channel->ic_flags & IEEE80211_CHAN_DFS,
+             channel->ic_flags & IEEE80211_CHAN_PASSIVE,
+             IEEE80211_IS_CHAN_HT40(channel) || IEEE80211_IS_CHAN_VHT40(channel),
+diff -ruN a/ForbiddenItlwm/WCL/WCL.hpp b/ForbiddenItlwm/WCL/WCL.hpp
+--- a/ForbiddenItlwm/WCL/WCL.hpp	2026-12-15 04:10:44
++++ b/ForbiddenItlwm/WCL/WCL.hpp	2026-12-15 04:10:45
+@@ -270,9 +270,17 @@
+     uint8_t reserved1[2];
+     uint32_t firmwareChannelSpec[400];
+     uint32_t channelBitmap[400];
+-    uint8_t reserved2[0x2720 - 0x1910];
++    uint8_t reserved2[400];
++    /*
++     * Per Ersiter/Eric-AirportItlwm (WCL.hpp, 0x1aa0): IO80211 takes any
++     * channel above 14 for 5 GHz unless this byte is set, so a 6 GHz channel
++     * needs it to be advertised as 6 GHz.
++     */
++    uint8_t sixGHz[400];
++    uint8_t reserved3[0x2720 - 0x1c30];
+ };
+ static_assert(sizeof(NativeChannelInfo) == 0x2720, "CHANNELS_INFO native size");
++static_assert(offsetof(NativeChannelInfo, sixGHz) == 0x1aa0, "CHANNELS_INFO 6 GHz flag");
+ static_assert(offsetof(NativeChannelInfo, country) == 8, "CHANNELS_INFO country");
+ static_assert(offsetof(NativeChannelInfo, count) == 0xc, "CHANNELS_INFO count");
+ static_assert(offsetof(NativeChannelInfo, channelSpec) == 0xe, "CHANNELS_INFO chanspec");
+@@ -285,13 +293,27 @@
+ static_assert(offsetof(NativeChannelInfo, firmwareChannelSpec) == 0xc90, "CHANNELS_INFO firmware chanspec");
+ static_assert(offsetof(NativeChannelInfo, channelBitmap) == 0x12d0, "CHANNELS_INFO bitmap");
+ 
+-inline bool appendChannel(NativeChannelInfo &info, unsigned channel, bool fiveGHz,
++/*
++ * 20 MHz chanspec for a channel number and band. Band bits: 2.4 GHz 0x0000,
++ * 5 GHz 0xc000, 6 GHz 0x4000 (the value Ersiter/Eric-AirportItlwm uses and
++ * reports working with macOS 26), plus 0x1000 for 20 MHz.
++ */
++enum ChannelBandIndex : unsigned { kBand2GHz = 0, kBand5GHz = 1, kBand6GHz = 2 };
++inline uint16_t channelSpec20(unsigned channel, unsigned band) {
++    if (!channel || channel > 255)
++        return 0;
++    return uint16_t(channel | 0x1000 | (band == kBand5GHz ? 0xc000 : band == kBand6GHz ? 0x4000 : 0));
++}
++
++inline bool appendChannel(NativeChannelInfo &info, unsigned channel, unsigned band,
+                           bool dfs, bool passive, bool supports40MHz, bool supports80MHz)
+ {
+     if (!channel || channel > 255 || info.count >= 400)
+         return false;
++    const bool fiveGHz = band == kBand5GHz, sixGHz = band == kBand6GHz;
+     unsigned index = info.count++;
+-    uint16_t spec = uint16_t(channel | (fiveGHz ? 0xd000 : 0x1000));
++    uint16_t spec = channelSpec20(channel, band);
++    info.sixGHz[index] = sixGHz;
+     info.channelSpec[index] = spec;
+     info.firmwareChannelSpec[index] = spec;
+     info.channel[index] = channel;
+@@ -299,7 +321,7 @@
+     info.passive[index] = passive;
+     info.supports40MHz[index] = supports40MHz;
+     info.supports80MHz[index] = supports80MHz;
+-    info.channelBitmap[index] = 3U | (fiveGHz ? 4U : 0U) |
++    info.channelBitmap[index] = 3U | (fiveGHz ? 4U : sixGHz ? 0x200U : 0U) |
+         (dfs ? 8U : 0U) | (passive ? 32U : 0U);
+     return true;
+ }
+@@ -575,8 +597,19 @@
+     for (uint32_t i = 0; i < count; ++i) {
+         const uint8_t *entry = p + 0x58 + size_t(i) * 12;
+         uint32_t channel = read32(entry + 4), flags = read32(entry + 8);
+-        // Do not confuse 6 GHz channel numbers with overlapping 2.4 GHz ones.
+-        if (!channel || channel > 196 || (flags & 0x2000))
++        /*
++         * The bitmap is indexed like the HAL's ic_channels[]: 2.4/5 GHz at
++         * their number, 6 GHz (APPLE80211_C_FLAG_6GHZ, 0x2000) at
++         * 181 + (N + 3) / 4, so 6 GHz numbers never alias 2.4 GHz ones.
++         */
++        if (flags & 0x2000) {
++            if (channel >= 1 && channel <= 233 && (channel - 1) % 4 == 0) {
++                const unsigned index = 181 + (channel + 3) / 4;
++                out.channels[index / 8] |= 1U << (index % 8);
++            }
++            continue;
++        }
++        if (!channel || channel > 196)
+             continue;
+         if (((flags & 0x8) && channel > 14) || ((flags & 0x10) && channel <= 14))
+             continue;
+diff -ruN a/include/Airport/apple80211_var.h b/include/Airport/apple80211_var.h
+--- a/include/Airport/apple80211_var.h	2026-12-15 04:10:44
++++ b/include/Airport/apple80211_var.h	2026-12-15 04:10:45
+@@ -259,6 +259,7 @@
+     // extension channel is below.
+     APPLE80211_C_FLAG_80MHZ        = 0x400,  // name made up - set if channelWidth == 80 && 5ghz && AC
+     APPLE80211_C_FLAG_160MHZ       = 0x800,  // zxystd: Apple Broadcom not use it, but we can use!
++    APPLE80211_C_FLAG_6GHZ         = 0x2000, // 6 GHz; value as used by Ersiter/Eric-AirportItlwm (8a66d05)
+ };
+ 
+ enum apple80211_rate_flag
+diff -ruN a/itlwm/ItlNetworkUserClient.cpp b/itlwm/ItlNetworkUserClient.cpp
+--- a/itlwm/ItlNetworkUserClient.cpp	2026-12-15 04:10:44
++++ b/itlwm/ItlNetworkUserClient.cpp	2026-12-15 04:10:45
+@@ -130,7 +130,7 @@
+     st->op_mode = ic->ic_curmode > 0 ? (enum itl_phy_mode)(ic->ic_curmode - 1) : ITL80211_MODE_11A;
+     st->max_mcs = ic_bss->ni_txmcs;
+     st->cur_mcs = ic_bss->ni_txmcs;
+-    st->channel = ieee80211_chan2ieee(ic, ic_bss->ni_chan);
++    st->channel = ieee80211_chan2number(ic, ic_bss->ni_chan);
+     switch (ic->ic_bss->ni_chw) {
+         case IEEE80211_CHAN_WIDTH_40:
+             st->band_width = 40;
+@@ -381,7 +381,7 @@
+     bzero(ni, sizeof(*ni));
+     
+     ni->ni_rsncaps = that->fNextNodeToSend->ni_capinfo;;
+-    ni->channel = ieee80211_chan2ieee(ic, that->fNextNodeToSend->ni_chan);
++    ni->channel = ieee80211_chan2number(ic, that->fNextNodeToSend->ni_chan);
+     ni->ni_rsncipher = (enum itl80211_cipher)that->fNextNodeToSend->ni_rsncipher;
+     ni->rsn_akms = that->fNextNodeToSend->ni_rsnakms;
+     ni->rsn_ciphers = that->fNextNodeToSend->ni_rsnciphers;

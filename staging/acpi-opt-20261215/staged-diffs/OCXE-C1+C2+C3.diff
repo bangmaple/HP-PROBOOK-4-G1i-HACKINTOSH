@@ -1,0 +1,18 @@
+--- before
++++ after
+@@ -10,4 +10,4 @@
+   [x] SSDT-ALS0.aml  # SSDT-ALS0
+-  [x] SSDT-SBUS.aml  # SSDT-SBUS
+-  [x] SSDT-MCHC.aml  # SSDT-MCHC
++  [ ] SSDT-SBUS.aml  # SSDT-SBUS
++  [ ] SSDT-MCHC.aml  # SSDT-MCHC
+   [x] SSDT-PC02-OFF.aml  # SSDT-PC02-OFF
+@@ -16,2 +16,3 @@
+   [x] SSDT-HPECWAKE.aml  # EC GPE 0x6E on proxy ECWK (HPECWake)
++  [x] SSDT-LPSSD3.aml  # acpi-opt-20261215 C3: UART0/GSPI0 (no macOS driver) -> D3hot at boot, Darwin only
+ ACPI.Delete:
+@@ -22,2 +23,4 @@
+   [x] sig= oem= len=0 cnt=0 find=14085f53544100a40114065f4f4e5f repl=14085f53544100a4ff14065f4f4e5f  # Enable CNVi: CNVW _STA -> Ones
++  [x] sig=53534454 oem=504c545f52544433 len=161225 cnt=1 find=9352443353011042fa5c2f035f53425f5043303052503031 repl=9352443353ff1042fa5c2f035f53425f5043303052503031  # acpi-opt-20261215 C2: PLT_RTD3 If (RD3S == One) -> Ones for hidden RP01 (ACPICA 2016 Scope-in-MLC error)
++  [x] sig=53534454 oem=504c545f52544433 len=161225 cnt=1 find=9352443353011042fa5c2f035f53425f5043303052503036 repl=9352443353ff1042fa5c2f035f53425f5043303052503036  # acpi-opt-20261215 C2: PLT_RTD3 If (RD3S == One) -> Ones for hidden RP06 (ACPICA 2016 Scope-in-MLC error)
+ ACPI.Quirks: [('FadtEnableReset', False), ('NormalizeHeaders', False), ('RebaseRegions', False), ('ResetHwSig', False), ('ResetLogoStatus', True), ('SyncTableIds', False)]

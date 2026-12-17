@@ -1,0 +1,134 @@
+diff -ruN -x build -x *.pyc -x __pycache__ wifi-perf5c-nekovar/itlwm/hal_iwx/ItlIwx.cpp wifi-perf5d-nekomc/itlwm/hal_iwx/ItlIwx.cpp
+--- wifi-perf5c-nekovar/itlwm/hal_iwx/ItlIwx.cpp	2026-12-17 02:19:47
++++ wifi-perf5d-nekomc/itlwm/hal_iwx/ItlIwx.cpp	2026-12-17 02:28:49
+@@ -829,6 +829,11 @@
+ //        ROC pairing); 4 P2P_DEVICE MAC + SESSION_PROTECTION P2P_DEVICE_DISCOV on link 1, no ROC (Linux iwlmvm MLD);
+ //        5 LISTENER + session protection, no ROC. ITLAudit "ch149 rx" counts every frame received on the listener's
+ //        channel by type, in and outside windows, so one test per variant is conclusive.
++//        wifiperf5d, on top of 3 (P2P_DEVICE + aux ROC; 12-17 02:24: in-window unicast to us 76 but no group frame):
++//        6 + MCAST_FILTER for port 1 (the AWDL MAC) with pass_all and AWDL's BSSID (iwlmvm sets the multicast filter
++//        per MAC id; MAC 1 never had one); 7 + AWDL's BSSID on the P2P device link at all times (so broadcast
++//        frames with A3 = AWDL BSSID match the link); 8 = 6 + 7. ITLAudit also shows the categories of "other" action
++//        frames and the first one's bytes 24..31.
+ enum : uint32_t {
+     kItlAuditSleepGuard = 0x01, kItlAuditPollFix = 0x02, kItlAuditRxTrim = 0x04, kItlAuditPsm = 0x08,
+     kItlAuditPsmAwdl = 0x10, kItlAuditAspm = 0x20, kItlAuditSleepPg = 0x40, kItlAuditAmsduRx = 0x80,
+@@ -870,6 +875,12 @@
+ // unicast data to us, other unicast data]; BSSID = AWDL's / foreign (mgmt and ToDS=FromDS=0 data).
+ static uint32_t itlNekoVarAsked, itlNekoVar, itlNekoVarFaultMark, itlNekoVarReverts;
+ static uint32_t itlNekoCh[2][10], itlNekoChAwdlBssid[2], itlNekoChForeign[2];
++static bool itlNekoForceBssid;                // wifiperf5d variants 7/8
++static uint32_t itlNekoOtherCat[4];          // other action frames: category 3 (BA), 4 (public), 127 (vendor), other
++static uint8_t itlNekoOtherFirst[8];         // bytes 24..31 of the first "other" action frame
++static bool itlNekoOtherFirstSet;
++static bool awdlMcastPort30;                 // awdl30 -itlawdlmcastport (defined here since wifiperf5d)
++static bool awdlMcastPort30Boot;             // wifiperf5d: what the boot-args asked, restored on a variant revert
+ static uint32_t itlNekoMacSends, itlNekoResends, itlNekoPhyReleases, itlNekoPhyRestores, itlNekoPhyErrors,
+     itlNekoBssidSets, itlNekoBssidClears, itlNekoBssidErrors, itlNekoRxUcast;
+ // true when any non-Wi-Fi Ethernet controller reports IOLinkStatus valid|active (kIONetworkLinkValid|Active = 3).
+@@ -923,7 +934,7 @@
+ #endif
+ static bool itlAuditSerialize(void *, void *, OSSerialize *serializer)
+ {
+-    char text[1700];
++    char text[2000];
+     snprintf(text, sizeof(text),
+              "itlaudit 0x%x (sleepguard %d pollfix %d rxtrim %d psm %d psmawdl %d aspm %d sleeppg %d amsdurx %d "
+              "ethwin %d); router A-MSDU subframes %u max idx %u; wired link %d (checks %u, changes %u), AWDL windows "
+@@ -937,7 +948,9 @@
+              "; nekorx %d: filter %s (MAC sends %u, resends %u, router trips %u), phy releases %u restores %u "
+              "errors %u; nekoroc %d; nekovar %u (asked %u, fault reverts %u); ch149 rx win/out: beacon %u/%u "
+              "probereq %u/%u proberesp %u/%u awdl-af %u/%u other-af %u/%u mgmt %u/%u ctrl %u/%u gdata %u/%u "
+-             "ucast-us %u/%u ucast-other %u/%u, awdl-bssid %u/%u foreign %u/%u; nekobssid %d: sessions %d, now %d (sets %u, clears %u, errors %u), ucast rx %u"
++             "ucast-us %u/%u ucast-other %u/%u, awdl-bssid %u/%u foreign %u/%u; other-af cat ba %u public %u vendor %u "
++             "other %u first %02x %02x %02x %02x %02x %02x %02x %02x; force bssid %d mcastport %d; "
++             "nekobssid %d: sessions %d, now %d (sets %u, clears %u, errors %u), ucast rx %u"
+              ,
+              itlAudit, !!(itlAudit & kItlAuditSleepGuard), !!(itlAudit & kItlAuditPollFix), !!(itlAudit & kItlAuditRxTrim),
+              !!(itlAudit & kItlAuditPsm), !!(itlAudit & kItlAuditPsmAwdl), !!(itlAudit & kItlAuditAspm),
+@@ -959,7 +972,10 @@
+              itlNekoCh[1][3], itlNekoCh[0][3], itlNekoCh[1][4], itlNekoCh[0][4], itlNekoCh[1][5], itlNekoCh[0][5],
+              itlNekoCh[1][6], itlNekoCh[0][6], itlNekoCh[1][7], itlNekoCh[0][7], itlNekoCh[1][8], itlNekoCh[0][8],
+              itlNekoCh[1][9], itlNekoCh[0][9], itlNekoChAwdlBssid[1], itlNekoChAwdlBssid[0], itlNekoChForeign[1],
+-             itlNekoChForeign[0], int(itlNekoBssidOn()),
++             itlNekoChForeign[0], itlNekoOtherCat[0], itlNekoOtherCat[1], itlNekoOtherCat[2], itlNekoOtherCat[3],
++             itlNekoOtherFirst[0], itlNekoOtherFirst[1], itlNekoOtherFirst[2], itlNekoOtherFirst[3],
++             itlNekoOtherFirst[4], itlNekoOtherFirst[5], itlNekoOtherFirst[6], itlNekoOtherFirst[7],
++             int(itlNekoForceBssid), int(awdlMcastPort30), int(itlNekoBssidOn()),
+              int(itlNekoBssid.any()), int(itlNekoBssidApplied), itlNekoBssidSets, itlNekoBssidClears,
+              itlNekoBssidErrors, itlNekoRxUcast
+              );
+@@ -9371,7 +9387,7 @@
+ // awdl30 -itlawdlmcastport: MCAST_FILTER_CMD port 1 for the listener: BSSID = AWDL's <mac>, pass all
+ // group frames (Linux iwl_mld_mc_iface_iterator gives each associated station a port; port 0 is our station's,
+ // iwx_allow_mcast). Aim: the phone's AWDL group/broadcast frames accepted without PROMISC on the listener.
+-static bool awdlMcastPort30;
++// (awdlMcastPort30: defined with the wifiperf5 state near itlaudit)
+ static int awdlMcastPort30Gen = -1;
+ static uint32_t awdlMcastPort30Sends, awdlMcastPort30Errors, awdlMcastPort30LastErr;
+ // awdl31 -itlawdlpromiscgate: the listener's PROMISC only while AirDrop may be in use (AWDLPromiscGate31.hpp).
+@@ -15322,6 +15338,14 @@
+         static const uint8_t kAwdlBssid5c[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+         const unsigned kind = ItlNeko::rxKind(f, n, awdlCoexAddrKnown ? awdlCoexAddr : nullptr);
+         ++itlNekoCh[w][kind];
++        if (kind == ItlNeko::kRxOtherAction && n >= 25) {   // wifiperf5d: what the "other" action frames are
++            const uint8_t cat = f[24];
++            ++itlNekoOtherCat[cat == 3 ? 0 : cat == 4 ? 1 : cat == 127 ? 2 : 3];
++            if (!itlNekoOtherFirstSet && n >= 32) {
++                memcpy(itlNekoOtherFirst, f + 24, 8);
++                itlNekoOtherFirstSet = true;
++            }
++        }
+         if (ItlNeko::hasBssid(f, n))
+             ++(memcmp(f + 16, kAwdlBssid5c, 6) ? itlNekoChForeign[w] : itlNekoChAwdlBssid[w]);
+     }
+@@ -24115,7 +24139,7 @@
+         ++awdlFix5Links;
+     }
+     // wifiperf5 0x800: the listener's link carries no BSSID; 0x1000: AWDL's only while a receive session has data.
+-    const bool nekoBssid = itlNekoBssidOn() && itlNekoBssid.want(awdlUptimeUS());
++    const bool nekoBssid = (itlNekoBssidOn() && itlNekoBssid.want(awdlUptimeUS())) || itlNekoForceBssid;
+     if (itlNekoRx() && mac == kAwdlCoexMacId && action != IWX_FW_CTXT_ACTION_REMOVE) {
+         static const uint8_t kAwdlBssid[ETHER_ADDR_LEN] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+         if (nekoBssid)
+@@ -25326,8 +25350,11 @@
+     if (v == 1)
+         awdlFixDfs2RocData = false;
+     awdlFixDfs2RocActivity = v == 2 ? uint32_t(ItlAWDL::kRocActivityHotspot) : uint32_t(ItlAWDL::kRocActivityP2pDisc);
+-    awdlMacType31 = (v == 3 || v == 4) ? uint32_t(IWX_FW_MAC_TYPE_P2P_DEVICE) : 0U;
+-    awdlP2pDisc43 = (v == 3 || v == 4) ? 1U : 0U;
++    const bool p2p = v == 3 || v == 4 || v >= 6;
++    awdlMacType31 = p2p ? uint32_t(IWX_FW_MAC_TYPE_P2P_DEVICE) : 0U;
++    awdlP2pDisc43 = p2p ? 1U : 0U;
++    awdlMcastPort30 = v == 6 || v == 8 || awdlMcastPort30Boot;   // wifiperf5d
++    itlNekoForceBssid = v == 7 || v == 8;
+     if (v == 4 || v == 5) {   // session protection on link 1 instead of a ROC
+         awdlFixDfs2Roc = false;
+         awdlFixDfs2RocData = false;
+@@ -35774,11 +35801,12 @@
+         if (itlNekoRx()) {   // wifiperf5c itlnekovar (0x2000 = variant 1 when no itlnekovar is given)
+             uint32_t v = 0;
+             const bool given = PE_parse_boot_argn("itlnekovar", &v, sizeof(v));
+-            if (!given || v > 5)
++            if (!given || v > 8)
+                 v = (itlAuditBits() & kItlAuditNekoRoc) ? 1 : 0;   // 0x2000 alone = variant 1 (v5b)
+             itlNekoVarAsked = v;
+             itlNekoVar = awdlFixDfs2RocStaListener ? 1 : 0;
+-            if ((given || v) && (v <= 3 ? awdlFixDfs2Roc : awdlFixDfs2)) {
++            awdlMcastPort30Boot = awdlMcastPort30;
++            if ((given || v) && ((v <= 3 || v >= 6) ? awdlFixDfs2Roc : awdlFixDfs2)) {
+                 itlNekoVarApply(v);
+                 itlNekoVarFaultMark = itlFwFaultRestarts;
+                 XYLog("%s: wifi-perf: nekovar %u\n", DEVNAME(sc), v);
+diff -ruN -x build -x *.pyc -x __pycache__ wifi-perf5c-nekovar/tools/build.py wifi-perf5d-nekomc/tools/build.py
+--- wifi-perf5c-nekovar/tools/build.py	2026-12-17 02:19:48
++++ wifi-perf5d-nekomc/tools/build.py	2026-12-17 02:28:56
+@@ -13,7 +13,7 @@
+ NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.0'
+ # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
+ TARGETS={
+-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf5c',skip=('macOS15','macOS14','macOS13')),
++    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf5d',skip=('macOS15','macOS14','macOS13')),
+     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.7.0-beta.4-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
+     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.7.0-beta.4-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),

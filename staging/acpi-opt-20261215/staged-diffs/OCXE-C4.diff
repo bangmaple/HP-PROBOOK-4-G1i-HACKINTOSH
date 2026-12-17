@@ -1,0 +1,7 @@
+--- before
++++ after
+@@ -24,2 +24,4 @@
+ DeviceProperties (RP09/NVMe/LAN only):
++  PciRoot(0x0)/Pci(0x6,0x0): {'pci-aspm-default': '02000000'}
++  PciRoot(0x0)/Pci(0x6,0x0)/Pci(0x0,0x0): {'pci-aspm-default': '02000000'}
+   PciRoot(0x0)/Pci(0x1c,0x0)/Pci(0x0,0x0): {'built-in': '01', 'model': 'Realtek RTL8111H Gigabit Ethernet'}

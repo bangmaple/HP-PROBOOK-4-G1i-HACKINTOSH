@@ -1,0 +1,117 @@
+--- kexts/NVRM/accel/nvrm-accel.cpp
++++ kexts/NVRM/accel/nvrm-accel.cpp
+@@ -734,6 +734,16 @@
+ static int gGsRpnMhz;                        // MTL_RP_STATE_CAP (0x138000) bits 24:16 x 50/3 (RPn), 0 if implausible
+ static int gGsShownMhz;                      // last "Core Clock(MHz)" published (status only)
+ static uint64_t gGsMemUsed, gGsMemBudget;    // last vramUsedBytes / budget published (status only)
++// GS3 (patch 13): GT voltage candidate, GEN12_RPSTAT1 0x1381b4 bits 10:0 x 2.5 mV (Linux i915 hwmon in0_input; upstream
++// says the field is only populated on discrete parts).  Read-only.  Published only after a plausibility gate passes:
++// >= 20 samples in 300..1500 mV, spread >= 25 mV, and the reading at the highest seen CAGF exceeds the one at the lowest
++// (by >= 200 MHz apart).  Until then nothing is published; the evidence is in debug.xegfxaccel_gpu_sensors_status.
++static uint32_t gVgtRaw;                     // last raw 0x1381b4
++static uint32_t gVgtN, gVgtNonZero, gVgtPlaus;
++static int gVgtMin = 100000, gVgtMax, gVgtLast; // mV over plausible samples, last plausible
++static int gVgtActHi, gVgtMvHi, gVgtActLo = 100000, gVgtMvLo;
++static int gVgtGate;                          // 1 once the gate passed (latched for the boot)
++static int gVgtPublishedMv;                   // debug.xegfxaccel_gpu_vgt_mv: 0 unless the gate passed
+ 
+ static inline uint64_t gsRdmsr(uint32_t msr)
+ {
+@@ -772,6 +782,24 @@
+     if (gGsRpnMhz > 0) return gGsRpnMhz;
+     return gGsLastAct;
+ }
++static void gsVgtSample(int act)              // caller holds gGsLock
++{
++    const uint32_t v = gsGtRd(0x1381b4);
++    if (v == 0xFFFFFFFFu) return;
++    gVgtRaw = v; gVgtN++;
++    const int mv = (int)((v & 0x7FF) * 25 / 10);
++    if (mv) gVgtNonZero++;
++    if (mv >= 300 && mv <= 1500) {
++        gVgtPlaus++; gVgtLast = mv;
++        if (mv < gVgtMin) gVgtMin = mv;
++        if (mv > gVgtMax) gVgtMax = mv;
++        if (act > 0 && act >= gVgtActHi) { gVgtActHi = act; gVgtMvHi = mv; }
++        if (act > 0 && act <= gVgtActLo) { gVgtActLo = act; gVgtMvLo = mv; }
++    }
++    if (!gVgtGate && gVgtPlaus >= 20 && gVgtMax - gVgtMin >= 25 && gVgtActHi - gVgtActLo >= 200 && gVgtMvHi > gVgtMvLo)
++        gVgtGate = 1;
++    gVgtPublishedMv = gVgtGate ? gVgtLast : 0;
++}
+ static uint64_t gsDictU64(OSDictionary *d, const char *k)
+ {
+     OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject(k)) : nullptr;
+@@ -877,8 +905,11 @@
+     IOLockLock(gGsLock);
+     const int shown = gsShownMhz(act, util);
+     gGsShownMhz = shown;
++    gsVgtSample(act);
++    const int vgt = gVgtPublishedMv;
+     IOLockUnlock(gGsLock);
+     if (shown > 0) put("Core Clock(MHz)", shown);
++    if (vgt > 0) put("GPU Voltage(mV)", vgt);   // not an iStat key; SMCHPSensors reads debug.xegfxaccel_gpu_vgt_mv for VG0C
+     // GS2: GPU memory.  iStat 7.50 (BBRStatisticsGPU processDeviceMemoryUsage:stats:) takes used = gartUsedBytes, or
+     // vramUsedBytes when that is 0, and divides by the device's memory size (the GPU IOPCIDevice's VRAM,totalMB).
+     // This accelerator's own accounting is the family's inUseVidMemoryBytes + inUseSysMemoryBytes (resources it backs);
+@@ -926,7 +957,7 @@
+ 
+ static int gsStatusText SYSCTL_HANDLER_ARGS
+ {
+-    char b[768];
++    char b[1024];
+     const char *src = "";
+     if (!gGsLock) {
+         snprintf(b, sizeof b, "GS1 not installed (boot-arg -xegfxaccelnosensors, or the accelerator did not start)");
+@@ -942,14 +973,19 @@
+     snprintf(b, sizeof b, "GS1 enable %d wrapped %d reads %lld roundtrip_fail %lld | clock %d MHz (0xc60) | util %d %% "
+              "(rc6 0x%08x moved %d) | temp %d C from %s; msr package %d C tjmax %u | mchbar state %d (boot: unit 0x%x pkg %u "
+              "msr %u pp1 %u) now pkg %d pp0 %d pp1 %d | pp1 power %d mW | GS2 clock shown %d (last awake %d, rpn %d) "
+-             "| mem vramUsedBytes %llu budget %llu",
++             "| mem vramUsedBytes %llu budget %llu | GS3 vgt 0x1381b4 raw 0x%08x n %u nonzero %u plausible %u min %d max %d "
++             "mV, at act %d MHz %d mV, at act %d MHz %d mV, gate %d published %d mV",
+              gGsEnable, gGsMine ? 1 : 0, gGsReads, gGsRoundTripFail, act, util, rc6, moved ? 1 : 0, temp, src, pkg,
+              gsTjMax(), gGsMchState, gGsMchUnit0, gGsMchPkg0, gGsMsrPkg0, gGsMchPp10, pkgM, pp0, pp1, pmw,
+-             gGsShownMhz, gGsLastAct, gGsRpnMhz, gGsMemUsed, gGsMemBudget);
++             gGsShownMhz, gGsLastAct, gGsRpnMhz, gGsMemUsed, gGsMemBudget,
++             gVgtRaw, gVgtN, gVgtNonZero, gVgtPlaus, gVgtPlaus ? gVgtMin : 0, gVgtMax, gVgtActLo == 100000 ? 0 : gVgtActLo,
++             gVgtMvLo, gVgtActHi, gVgtMvHi, gVgtGate, gVgtPublishedMv);
+     return SYSCTL_OUT(req, b, strlen(b) + 1);
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xegfxaccel_gpu_sensors_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
+             gsStatusText, "A", "GS1: GPU clock / utilization / temperature / power added to PerformanceStatistics");
++SYSCTL_INT(_debug, OID_AUTO, xegfxaccel_gpu_vgt_mv, CTLFLAG_RD | CTLFLAG_LOCKED, &gVgtPublishedMv, 0,
++           "GS3: GT voltage in mV from GEN12_RPSTAT1, 0 unless the plausibility gate passed");
+ SYSCTL_INT(_debug, OID_AUTO, xegfxaccel_gpu_sensors, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gGsEnable, 0,
+            "GS1: 1 = add GPU sensor keys to PerformanceStatistics (default), 0 = the family's dictionary unchanged");
+ 
+@@ -977,6 +1013,8 @@
+     accel->setProperty("PerformanceStatistics", mine);
+     sysctl_register_oid(&sysctl__debug_xegfxaccel_gpu_sensors);
+     sysctl_register_oid(&sysctl__debug_xegfxaccel_gpu_sensors_status);
++    sysctl_register_oid(&sysctl__debug_xegfxaccel_gpu_vgt_mv);
++    ALOG("XeGfxAccel GS3: GT voltage candidate 0x1381b4 = 0x%08x (published only after the plausibility gate)", gsGtRd(0x1381b4));
+     ALOG("XeGfxAccel GS1: PerformanceStatistics now adds Device Utilization %%, Core Clock(MHz), Temperature(C), "
+          "Total Power(W) (BAR0 map 0x%llx, MCHBAR state %d, clock %d MHz)", gGsMmioLen, gGsMchState, gsActMhz());
+ }
+@@ -986,6 +1024,7 @@
+     accel->setProperty("PerformanceStatistics", gGsOrig);   // gGsOrig / gGsMine stay alive: never released
+     sysctl_unregister_oid(&sysctl__debug_xegfxaccel_gpu_sensors);
+     sysctl_unregister_oid(&sysctl__debug_xegfxaccel_gpu_sensors_status);
++    sysctl_unregister_oid(&sysctl__debug_xegfxaccel_gpu_vgt_mv);
+ }
+ #endif
+ 
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.4</string>
+-	<key>CFBundleVersion</key><string>0.1.4</string>
++	<key>CFBundleShortVersionString</key><string>0.1.5</string>
++	<key>CFBundleVersion</key><string>0.1.5</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

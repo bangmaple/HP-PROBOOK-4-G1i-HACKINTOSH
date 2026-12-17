@@ -1,0 +1,49 @@
+# kind path   (shared by tools/build-payload.sh and post-install.sh; one absolute path per line)
+# kind: auxkext = Aux KC kext (/Library/Extensions); ockext = kext that may move to OpenCore (--oc-core);
+#       bundle/file = copied as-is; daemon/agent = launchd plist (bootstrapped after copy)
+ockext /Library/Extensions/XeGfx.kext
+ockext /Library/Extensions/XeNative.kext
+auxkext /Library/Extensions/XeGfxDisplay.kext
+auxkext /Library/Extensions/XeGfxIntelFB.kext
+auxkext /Library/Extensions/XeGfxAGDC.kext
+auxkext /Library/Extensions/XeGfxAccel.kext
+bundle /Library/GPUBundles/XeMTLDriver.bundle
+file /Library/GPUBundles/xemtl-allow.txt
+file /Library/GPUBundles/xemtl/air-opt
+file /Library/GPUBundles/xemtl/libvulkan_intel.dylib
+file /Library/GPUBundles/xemtl/libxemtl_translate.dylib
+file /Library/GPUBundles/xemtl/libdrm.2.dylib
+file /Library/GPUBundles/xemtl/libavcodec.63.dylib
+file /Library/GPUBundles/xemtl/libavutil.61.dylib
+file /Library/GPUBundles/xemtl/libintelxeav1dec.dylib
+file /Library/GPUBundles/xemtl/enable-sandbox-xgdr
+file /usr/local/bin/xegfx-hp-tune.sh
+file /usr/local/bin/hp-powerwatch
+file /usr/local/bin/hp-power-profile
+file /usr/local/bin/hp-cpufreq
+file /usr/local/bin/xebright
+file /usr/local/bin/xebrightkeys
+file /usr/local/bin/xenative-ctl
+file /usr/local/bin/xenative-stride.sh
+file /usr/local/bin/xegfx-gpufloor.sh
+bundle /Library/Application Support/ArlDmic
+bundle /Library/Audio/Plug-Ins/HAL/ArlDmic.driver
+file /Library/Displays/Contents/Resources/Overrides/DisplayVendorID-dae/DisplayProductID-148d
+file /var/db/xegfx/power-profile
+file /var/db/xegfx/sleep-enabled
+daemon /Library/LaunchDaemons/org.hp.xegfx-tune.plist
+daemon /Library/LaunchDaemons/org.xenative.stride.plist
+daemon /Library/LaunchDaemons/com.thinkbook.arldmicd.plist
+# parked 2026-12-17 (brightness keys now in-kernel): agent /Library/LaunchAgents/org.hp.xebrightkeys.plist
+# added 2026-12-16: video/GPU knob, CoreMonitor perf control, S0ixStandby app
+file /Library/GPUBundles/xemtl/nvrm610.conf
+bundle /Applications/CoreMonitor.app
+file /Library/PrivilegedHelperTools/local.hp.coremonitor.helper
+bundle /Library/Application Support/CoreMonitor
+daemon /Library/LaunchDaemons/local.hp.coremonitor.helper.plist
+bundle /Applications/S0ixStandby.app
+# added 2026-12-17: per-user agents (~/ = home of the user running sudo; useragent/userfile kinds)
+userfile ~/Library/Application Support/hpfnkeys/hpfnkeysd
+useragent ~/Library/LaunchAgents/org.hp.hpfnkeys.plist
+userfile ~/Library/Application Support/micledd/micledd
+useragent ~/Library/LaunchAgents/org.hp.micledd.plist

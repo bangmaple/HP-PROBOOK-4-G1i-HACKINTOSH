@@ -1,0 +1,170 @@
+--- src/IntelHybridCores.cpp.orig	2026-12-15 19:44:46
++++ src/IntelHybridCores.cpp	2026-12-15 19:47:16
+@@ -1,4 +1,11 @@
+ //  IntelHybridCores: P-core / E-core awareness for macOS on Intel hybrid CPUs (Alder Lake, Raptor Lake).
++//  ARL build (hybrid-sched 2026-12-15, based on upstream 0.5.1 6d2631b): LP E-cores (SoC-tile low-power island of
++//  Meteor Lake / Arrow Lake-H: Atom cores with no L3, Crestmont native model id 0x2 on ARL-H) are a third class.
++//  They stay in the efficiency mask everywhere upstream uses it (labels, perflevel, SMT-primary check, foreground
++//  avoid set); only the order inside the efficiency class changes, by boot-arg hclp=N / sysctl debug.hc_lp (root):
++//    0 = upstream (LP E treated exactly like E)   1 = default when LP E exist: background/strict -> compute E first,
++//    then LP E, then P   2 = LP-first: background -> LP E first, then compute E (lets the compute tile idle; battery)
++//  Foreground is unchanged (prefers P; E and LP E avoided, lower CPU numbers first = E before LP on ARL-H).
+ //  Copyright (c) 2026 Rodrigo Lacerda Rangel Santos. MIT License (see LICENSE).
+ //
+ //  The Intel build of XNU never shipped on a hybrid Mac, so it treats every CPU of an Alder/Raptor Lake chip as equal.
+@@ -93,6 +100,12 @@
+ static int (*gCpuNumber)() = nullptr;
+ static volatile int gMode = 0;   // hooks pass through (mode 0) until schedInstall() publishes the boot mode
+ static uint64_t gPMask = 0, gEMask = 0;
++// ARL: gEMask = all efficiency CPUs (E + LP E). gLMask = LP E subset (no L3 / minority native model id), gCMask = compute E
++static uint64_t gLMask = 0, gCMask = 0;
++static volatile int gLp = 0;      // hclp policy (0 upstream, 1 E->LP, 2 LP->E), set at install
++static uint64_t gLpSt[3] {};     // bg -> LP E, fg -> LP E, strict/moved -> LP E
++static inline uint64_t bgFirst()  { return gLp == 1 ? gCMask : gLp == 2 ? gLMask : gEMask; }
++static inline uint64_t bgSecond() { return gLp == 1 ? gLMask : gLp == 2 ? gCMask : 0; }
+ static uint32_t gState = 0;     // 1 ok, 2 symbols, 3 kernel layout differs, 4 not hybrid / CPU types, 5 route, 6 E not primary, 7 offsets unresolved
+ static bool gStrictOk = false;
+ static uint64_t gSt[10] {};     // bg E/P, fg P/E, utility E/P, refused (mode 4), moved (mode 4; modes 2/3 to an idle E), swapped (mode 4), boost relaxed
+@@ -110,6 +123,7 @@
+ 
+ // ---- per-CPU probe (CPUID on every CPU, interrupts off)
+ static uint8_t gCoreType[64] {};
++static uint32_t gNative[64] {};   // CPUID 0x1A EAX[23:0] native model id (Linux intel-family.h: 0x2 Crestmont, 0x3 Skymont)
+ static uint32_t gApic[64] {}, gCoreId[64] {}, gL2Id[64] {}, gCache[64][4] {};   // L1i, L1d, L2, L3 bytes
+ static inline void cpuidx(uint32_t l, uint32_t s, uint32_t &a, uint32_t &b, uint32_t &c, uint32_t &d) {
+ 	asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(l), "c"(s));
+@@ -121,6 +135,7 @@
+ 	uint32_t a, b, c, d;
+ 	cpuidx(0x1a, 0, a, b, c, d);
+ 	gCoreType[n] = (uint8_t)(a >> 24);            // 0x40 Core (P), 0x20 Atom (E)
++	gNative[n] = a & 0xffffff;
+ 	cpuidx(0xb, 0, a, b, c, d);
+ 	gApic[n] = d; gCoreId[n] = d >> (a & 0x1f);   // x2APIC, physical core id
+ 	for (uint32_t i = 0; i < 8; i++) {
+@@ -151,9 +166,8 @@
+ 	const int q = gQos(th, kQosPolicy);
+ 	return q == 1 || q == 2;
+ }
+-static void *bestECpu() {   // idle E-core first, else the one running the lowest priority
+-	void *best = nullptr; int bestPri = 1 << 30;
+-	for (uint64_t m = gEMask; m; m &= m - 1) {
++static void *bestECpuIn(uint64_t mask, void *&best, int &bestPri) {   // idle CPU of mask, else track lowest priority
++	for (uint64_t m = mask; m; m &= m - 1) {
+ 		void *p = gProcArray[__builtin_ctzll(m)];
+ 		if (!p) continue;
+ 		const int st = fld<int>(p, kProcState);
+@@ -162,6 +176,12 @@
+ 		const int pri = fld<int>(p, kProcCurPri);
+ 		if (pri < bestPri) { bestPri = pri; best = p; }
+ 	}
++	return nullptr;
++}
++static void *bestECpu() {   // idle efficiency CPU in hclp order (first tier, then second), else the lowest priority one
++	void *best = nullptr; int bestPri = 1 << 30;
++	if (void *p = bestECpuIn(bgFirst(), best, bestPri)) return p;
++	if (const uint64_t s = bgSecond()) if (void *p = bestECpuIn(s, best, bestPri)) return p;
+ 	return best;
+ }
+ 
+@@ -197,7 +217,7 @@
+ 	auto pref = reinterpret_cast<volatile uint64_t *>((uint8_t *)pset + kPrefOff);
+ 	auto mig = reinterpret_cast<volatile uint64_t *>((uint8_t *)pset + kMigOff);
+ 	if (cls == 1) {
+-		*pref = gEMask;
++		*pref = bgFirst();   // upstream: gEMask. hclp 1/2: second efficiency tier is neither preferred nor avoided
+ 		*mig = gPMask;
+ 	} else if (gTput && gSmtAware && gSmtOn) {
+ 		// throughput: P-primaries first (preferred), then E-cores (neither preferred nor avoided), and only then P HT
+@@ -224,10 +244,11 @@
+ 	void *r = FunctionCast(chHook, gChOrg)(pset, processor, thread, options);
+ 	*pref = 0; *mig = 0;
+ 	if (r && mode >= 4 && gStrictOk && cls == 1 && qos != 3 && isPCpu(r) && strictBg(thread) && !(gBoostThresh && boostRelaxed(hcNowNs())))
+-		if (void *e = bestECpu()) { r = e; gSt[8]++; }
++		if (void *e = bestECpu()) { r = e; gSt[8]++; const uint32_t eid = fld<uint32_t>(e, kCpuIdOff); if (eid < 64 && ((gLMask >> eid) & 1)) gLpSt[2]++; }
+ 	if (r) {
+ 		const uint32_t id = fld<uint32_t>(r, kCpuIdOff);
+ 		const bool isE = id < 64 && ((gEMask >> id) & 1);
++		if (id < 64 && ((gLMask >> id) & 1)) gLpSt[cls == 2 ? 1 : 0]++;
+ 		gSt[(cls == 2 ? 2 : qos == 3 ? 4 : 0) + (cls == 2 ? isE : !isE)]++;
+ 		if (cls == 2 && gSmtAware && gSmtOn && !isE && id < 64) {
+ 			if ((gPPrimMask >> id) & 1) gSmtSt[0]++;
+@@ -379,6 +400,7 @@
+ 		gOccEnd = 0;
+ 		for (int i = 0; i < 10; i++) gSt[i] = 0;
+ 		for (int i = 0; i < 3; i++) gSmtSt[i] = 0;
++		for (int i = 0; i < 3; i++) gLpSt[i] = 0;
+ 		for (int i = 0; i < 5; i++) gOcc[i] = 0;
+ 		if (secs && gOccTc && gState == 1) {
+ 			uint64_t end; clock_interval_to_deadline(secs, kSecondScale, &end);
+@@ -387,10 +409,12 @@
+ 		}
+ 		return 0;
+ 	}
+-	char s[512];
+-	int len = snprintf(s, sizeof(s), "state %u%s%s%s mode %d%s P 0x%llx E 0x%llx off %s | bg E/P %llu/%llu | fg P/E %llu/%llu | utility E/P %llu/%llu | moved %llu | strict refused %llu swapped %llu boost %llu | smt prim %llu sec-free %llu sec-cont %llu",
++	char s[640];
++	int len = snprintf(s, sizeof(s), "state %u%s%s%s mode %d%s P 0x%llx E 0x%llx LP 0x%llx lp %d off %s | bg E/P %llu/%llu | fg P/E %llu/%llu | utility E/P %llu/%llu | moved %llu | strict refused %llu swapped %llu boost %llu | smt prim %llu sec-free %llu sec-cont %llu",
+ 	         gState, gStrictOk ? " strict-ok" : "", gSmtAware ? (gSmtOn ? " smt" : " smt-off") : "", gTput ? " tput" : "",
+-	         gMode, gPowerAuto ? " auto" : "", gPMask, gEMask, gOffResolved || gStrictResolved ? "sig" : "tab", gSt[0], gSt[1], gSt[2], gSt[3], gSt[4], gSt[5], gSt[7], gSt[6], gSt[8], gSt[9], gSmtSt[0], gSmtSt[1], gSmtSt[2]);
++	         gMode, gPowerAuto ? " auto" : "", gPMask, gEMask, gLMask, gLp, gOffResolved || gStrictResolved ? "sig" : "tab", gSt[0], gSt[1], gSt[2], gSt[3], gSt[4], gSt[5], gSt[7], gSt[6], gSt[8], gSt[9], gSmtSt[0], gSmtSt[1], gSmtSt[2]);
++	if (gLMask && len > 0 && (size_t)len < sizeof(s))
++		len += snprintf(s + len, sizeof(s) - (size_t)len, " | LP bg %llu fg %llu strict %llu", gLpSt[0], gLpSt[1], gLpSt[2]);
+ 	if (const uint64_t ns = gOcc[0]; ns && len > 0 && (size_t)len < sizeof(s)) {
+ 		auto avg = [ns](uint64_t v) { return v * 100 / ns; };   // hundredths of a core
+ 		const uint64_t p = avg(gOcc[1]), h = avg(gOcc[2]), e = avg(gOcc[3]), w = gOcc[4] * 100 / ns;
+@@ -445,6 +469,16 @@
+ // ---- power source: the battery service is published once at boot (the publish notification does NOT fire again on
+ // plug/unplug), so it is kept retained and its ExternalConnected is polled every 5 s. The mode is changed only when the
+ // source changes (or auto is turned on), so a manual debug.hc_mode stays until the next plug/unplug.
++static int lpSysctl SYSCTL_HANDLER_ARGS {   // root only (no CTLFLAG_ANYBODY)
++	int v = gLp; const int e = sysctl_handle_int(oidp, &v, 0, req);
++	if (!e && req->newptr) {
++		if (v < 0 || v > 2) return EINVAL;
++		if (v && !gLMask) return EINVAL;   // no LP E-cores detected: only upstream behaviour
++		gLp = v; hcLog("lp policy %d", gLp);
++	}
++	return e;
++}
++SYSCTL_PROC(_debug, OID_AUTO, hc_lp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, lpSysctl, "I", "");
+ static IOService *gPwrSrc = nullptr;
+ static thread_call_t gPwrTc = nullptr;
+ static volatile int gLastAC = -1;
+@@ -943,7 +977,37 @@
+ 		else if (gCoreType[i] == 0x20) gEMask |= 1ULL << i;
+ 	}
+ 	if (!gPMask || !gEMask) { gState = 4; hcLog("CPU types: P 0x%llx E 0x%llx, need both", gPMask, gEMask); return; }
+-	hcLog("CPUs: P 0x%llx E 0x%llx", gPMask, gEMask);
++	hcLog("CPUs: P 0x%llx E 0x%llx (ARL LP-E build hybrid-sched-20261215)", gPMask, gEMask);
++	// LP E-cores (ARL build): an Atom CPU is LP E when it has no L3 while other Atom CPUs do (the SoC-tile island has
++	// only its own L2), or, failing that, when its native model id is the minority one among Atom CPUs (ARL-H:
++	// Crestmont 0x2 on the SoC tile vs Skymont 0x3 on the compute tile). Both rules are logged; either one suffices.
++	{
++		uint64_t noL3 = 0, withL3 = 0;
++		uint32_t ids[4] {}, cnt[4] {}, nid = 0;
++		for (uint64_t m = gEMask; m; m &= m - 1) {
++			const uint32_t i = (uint32_t)__builtin_ctzll(m);
++			if (gCache[i][3]) withL3 |= 1ULL << i; else noL3 |= 1ULL << i;
++			uint32_t k = 0; while (k < nid && ids[k] != gNative[i]) k++;
++			if (k == nid && nid < 4) ids[nid++] = gNative[i];
++			if (k < 4) cnt[k]++;
++		}
++		uint64_t byId = 0;
++		if (nid == 2) {
++			const uint32_t minority = cnt[0] < cnt[1] ? ids[0] : cnt[1] < cnt[0] ? ids[1] : 0xffffffff;
++			for (uint64_t m = gEMask; m; m &= m - 1) { const uint32_t i = (uint32_t)__builtin_ctzll(m); if (gNative[i] == minority) byId |= 1ULL << i; }
++		}
++		const uint64_t byL3 = (noL3 && withL3) ? noL3 : 0;
++		gLMask = byL3 ? byL3 : byId;
++		if (gLMask == gEMask) gLMask = 0;   // never classify every efficiency CPU as LP
++		gCMask = gEMask & ~gLMask;
++		int lp = gLMask ? 1 : 0;
++		if (PE_parse_boot_argn("hclp", &lp, sizeof(lp))) lp = lp < 0 ? 0 : lp > 2 ? 2 : lp;
++		if (!gLMask) lp = 0;
++		gLp = lp;
++		hcLog("LP E: 0x%llx (noL3 rule 0x%llx, native-id rule 0x%llx; ids %x/%x), policy hclp=%d", gLMask, byL3, byId,
++		      nid > 0 ? ids[0] : 0, nid > 1 ? ids[1] : 0, gLp);
++		sysctl_register_oid(&sysctl__debug_hc_lp);
++	}
+ 	schedInstall(patcher, fn);
+ 	perfInstall(patcher);
+ 	labelInstall();

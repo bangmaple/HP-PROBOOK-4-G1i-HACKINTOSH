@@ -1,0 +1,96 @@
+--- kexts/NVRM/accel/nvrm-accel.cpp
++++ kexts/NVRM/accel/nvrm-accel.cpp
+@@ -6388,6 +6388,16 @@
+ static volatile UInt32 gX3FlipBroken;
+ static int gX3FlipLive[2] = { -1, -1 };
+ static bool gX3Flipping[2];
++// X9 (accel 0.1.21): the frame armed last and not yet seen live; the worker waits for it only when the next frame needs
++// the other slot (just in time), not after every arming write.  Boot-arg xegfxx3pipe2=0: wait after arming (X7).
++static uint32_t gX3PendGgtt[2];
++static SInt64 gX3PreWaitLastUs[2], gX3PreWaitMaxUs[2], gX3PreWaits[2];
++static bool nvX3Pipe2On(void)
++{
++    static int v = -1;
++    if (v < 0) { int x = 1; v = (PE_parse_boot_argn("xegfxx3pipe2", &x, sizeof x) && !x) ? 0 : 1; }
++    return v == 1;
++}
+ static IOSurface *gX3FlipFront[2], *gX3FlipPrev[2], *gX3Retire[2][2];
+ static unsigned long long gX3FlipPhys[2][NV_XE_FLIP_MAX_PAGES];
+ struct NVX3HeadStat {
+@@ -6422,7 +6432,7 @@
+ {
+     gX3Stat[w].lastWhy = why;
+     if (!gX3Flipping[w]) return;
+-    gX3Flipping[w] = false; gX3FlipLive[w] = -1;
++    gX3Flipping[w] = false; gX3FlipLive[w] = -1; gX3PendGgtt[w] = 0;
+     (void)nvAccelResidentCall("xgX3Flip", (void *)(uintptr_t)(head == kNvExtHead2 ? 2u : 1u), nullptr, nullptr, nullptr);
+     nvX3Retire(w);
+     gX3Retire[w][0] = gX3FlipFront[w]; gX3Retire[w][1] = gX3FlipPrev[w];
+@@ -6470,6 +6480,23 @@
+         ALOG("X5: zero-copy flip slots 3-6 for the external heads (0x%llx .. 0x%llx, %llu bytes each)", gX3FlipGgtt[3],
+              gX3FlipGgtt[6], (unsigned long long)NV_XE_FLIP_SLOT_BYTES);
+     }
++    if (gX3PendGgtt[w]) {   // X9: the other slot is free once the frame armed last is live
++        const uint64_t tw = mach_absolute_time();
++        bool live = false;
++        for (unsigned i = 0; i < 60; i++) {
++            if ((nvXeRd(0x701acu + base) & ~0xfffu) == gX3PendGgtt[w]) { live = true; break; }
++            IOSleep(1);
++        }
++        const SInt64 wu = (SInt64)nvIopUsBetween(tw, mach_absolute_time());
++        gX3PreWaitLastUs[w] = wu; if (wu > gX3PreWaitMaxUs[w]) gX3PreWaitMaxUs[w] = wu;
++        if (wu > 200) gX3PreWaits[w]++;
++        gX3PendGgtt[w] = 0;
++        if (!live) {
++            OSAddAtomic64(1, &gX3Stat[w].latchMiss);
++            nvX3FlipStop(head, w, "previous frame not live in 60 ms");
++            return false;
++        }
++    }
+     const unsigned first = 3u + 2u * w, slot = gX3FlipLive[w] == (int)first ? first + 1u : first;
+     IOMemoryDescriptor *md = s->getMemoryDescriptor();
+     if (!md || md->getLength() < bytes || md->prepare(kIODirectionNone) != kIOReturnSuccess) {
+@@ -6509,6 +6536,11 @@
+         gX3Signalled[w] = true;
+     }
+     bool latched = false;
++    if (nvX3Pipe2On() && gX3Signalled[w]) {
++        // X9: do not wait here; the next frame waits for this one just before it remaps the other slot
++        gX3PendGgtt[w] = ggtt;
++        latched = true;
++    } else
+     for (unsigned i = 0; i < 60; i++) {   // PLANE_SURFLIVE: the plane scans the new frame (<= one refresh, 16.7 ms at 60 Hz)
+         if ((nvXeRd(0x701acu + base) & ~0xfffu) == ggtt) { latched = true; break; }
+         IOSleep(1);
+@@ -6694,7 +6726,7 @@
+ }
+ static int nvX3StatText(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
+-    char b[768];
++    char b[1024];
+     int n = snprintf(b, sizeof b, "X3i async %s: queued %lld done %lld dropped %lld late %lld; work last %lld us max %lld us; copy last %lld us; "
+              "surf rewrites %lld; sleep skips %lld wait %lld us; X5 zero-copy %s", nvX3AsyncOn() ? "on" : "off (xegfxx3sync)", (long long)gCntX3Queued, (long long)gCntX3Done,
+              (long long)gCntX3Dropped, (long long)gCntX3Late, (long long)gX3WorkLastUs, (long long)gX3WorkMaxUs,
+@@ -6707,6 +6739,9 @@
+                       (long long)st->flips, (long long)st->flipLastUs, (long long)st->flipMaxUs, (long long)st->copies,
+                       (long long)st->copyLastUs, (long long)st->copyMaxUs, (long long)st->refused, (long long)st->latchMiss,
+                       st->lastWhy ? st->lastWhy : "-");
++        if (n > 0 && (size_t)n < sizeof b)
++            n += snprintf(b + n, sizeof b - (size_t)n, ", X9 pre-map wait last %lld us max %lld us (%lld waited)",
++                          (long long)gX3PreWaitLastUs[w], (long long)gX3PreWaitMaxUs[w], (long long)gX3PreWaits[w]);
+     }
+     return SYSCTL_OUT(req, b, strlen(b) + 1);
+ }
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.20</string>
+-	<key>CFBundleVersion</key><string>0.1.20</string>
++	<key>CFBundleShortVersionString</key><string>0.1.21</string>
++	<key>CFBundleVersion</key><string>0.1.21</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

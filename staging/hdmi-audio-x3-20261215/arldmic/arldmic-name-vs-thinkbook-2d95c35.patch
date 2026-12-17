@@ -1,0 +1,20 @@
+--- /Users/bangmaple/hackintosh/src/ThinkBook-14-G7-IAH-Hackintosh/kexts/ArlDmic/userspace/driver/ArlDmicDriver.c	2026-12-14 05:07:32
++++ driver/ArlDmicDriver.c	2026-12-16 03:15:09
+@@ -175,7 +175,7 @@
+         case kAudioObjectPropertyBaseClass: return putU32(c, kAudioObjectClassID);
+         case kAudioObjectPropertyClass: return putU32(c, kAudioDeviceClassID);
+         case kAudioObjectPropertyOwner: return putU32(c, kObjPlugIn);
+-        case kAudioObjectPropertyName: return putCF(c, CFSTR("Internal Microphone (DMIC)"));
++        case kAudioObjectPropertyName: return putCF(c, CFSTR("Internal Macbook Microphone"));
+         case kAudioObjectPropertyManufacturer: return putCF(c, CFSTR("Intel ACE 1.5 SOF"));
+         case kAudioObjectPropertyOwnedObjects: { UInt32 ids[4] = { kObjStream, kObjVolume, kObjMute, kObjSource }; return scope == kAudioObjectPropertyScopeOutput ? putIDs(c, ids, 0) : putIDs(c, ids, 4); }
+         case kAudioDevicePropertyDeviceUID: return putCF(c, CFSTR("com.thinkbook.ArlDmic.InternalMicrophone"));
+@@ -237,7 +237,7 @@
+         if (obj == kObjMute && a->mSelector == kAudioBooleanControlPropertyValue) return putU32(c, gMute);
+         if (obj == kObjSource) switch (a->mSelector) {
+         case kAudioSelectorControlPropertyCurrentItem: case kAudioSelectorControlPropertyAvailableItems: return putU32(c, kSourceID);
+-        case kAudioSelectorControlPropertyItemName: if (c->qSize >= 4 && *(const UInt32 *)c->qData == kSourceID) return putCF(c, CFSTR("Internal Microphone (DMIC)")); return kAudioHardwareIllegalOperationError;
++        case kAudioSelectorControlPropertyItemName: if (c->qSize >= 4 && *(const UInt32 *)c->qData == kSourceID) return putCF(c, CFSTR("Internal Macbook Microphone")); return kAudioHardwareIllegalOperationError;
+         }
+         return UNKNOWN;
+     }

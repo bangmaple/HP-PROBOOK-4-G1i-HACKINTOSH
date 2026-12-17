@@ -1,0 +1,59 @@
+--- /dev/fd/12	2026-12-15 14:46:54
++++ /dev/fd/13	2026-12-15 14:46:54
+@@ -1,5 +1,5 @@
+  *     Revision         0x02
+- *     Checksum         0x7A
++ *     Checksum         0x99
+  *     OEM ID           "HPQOEM"
+  *     OEM Table ID     "8DEA    "
+  *     OEM Revision     0x00000000 (0)
+@@ -48626,9 +48626,9 @@
+                 OST = GTOS ()
+                 PWUP (0x07, 0xFF)
+                 Local0 = GBAP ()
+-                ITLB ()
++                XTLB ()
+                 SBTN (Local0, 0x81)
+-                PRIT ()
++                XPRI ()
+                 If (CondRefOf (\_SB.PC00.G40E))
+                 {
+                     G40E (One)
+@@ -54532,11 +54532,15 @@
+             }
+         }
+ 
+-        If (CondRefOf (GP1E))
++        Scope (\_GPE)
+         {
+-            If (GP1E != Zero)
++            Noop
++            Noop
++            Scope (\_GPE)
+             {
+-                Method (_LC7, 0, Serialized)  // _Lxx: Level-Triggered GPE
++                Noop
++                Noop
++                Method (XLC7, 0, Serialized)
+                 {
+                     ADBG ("LC7 Event")
+                     SLC7 ()
+@@ -54544,11 +54548,15 @@
+             }
+         }
+ 
+-        If (CondRefOf (GP1E))
++        Scope (\_GPE)
+         {
+-            If (GP1E != Zero)
++            Noop
++            Noop
++            Scope (\_GPE)
+             {
+-                Method (_LA7, 0, NotSerialized)  // _Lxx: Level-Triggered GPE
++                Noop
++                Noop
++                Method (XLA7, 0, NotSerialized)
+                 {
+                     ADBG ("LA7 Event")
+                     L01C += One

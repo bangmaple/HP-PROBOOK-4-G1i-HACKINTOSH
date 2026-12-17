@@ -1,0 +1,82 @@
+--- a/gpu/xkpi/src/i915/xg_display_hook.c
++++ b/gpu/xkpi/src/i915/xg_display_hook.c
+@@ -4521,7 +4521,49 @@
+ 	    w, h, rb, pitch, (unsigned long long)((ktime_get_ns() - t0) / 1000));
+ 	xg_disp_line(display, line);
+ }
++
++/*
++ * fastboot bit 1 needs vblank interrupts on the inherited pipe.  K1 skips intel_sanitize_crtc(), which is where i915
++ * turns vblank on for every pipe the firmware lit (drm_crtc_vblank_reset + intel_crtc_vblank_on); a full modeset
++ * turns it on in crtc_enable, a fastset never does.  Without it every later commit on pipe A waited the 10 s
++ * flip_done timeout (12-17 02:53: readout commit, C1 cursor, A1 setPlane) and the plane was reprogrammed outside
++ * vblank evasion (white strips).  Do what sanitize does, then prove a vblank arrives within 100 ms; if none does,
++ * turn it off again and let the caller take the full modeset.
++ */
++static bool
++xg_kms_fastboot_vblank_on(struct intel_display *display, struct intel_crtc *crtc)
++{
++	const struct intel_crtc_state *cs = to_intel_crtc_state(crtc->base.state);
++	u64 c0, c1;
++	int i;
++	char line[160];
+ 
++	drm_crtc_vblank_reset(&crtc->base);
++	intel_crtc_vblank_on(cs);
++	if (drm_crtc_vblank_get(&crtc->base) != 0) {
++		intel_crtc_vblank_off(cs);
++		xg_disp_line(display, "kms: fastboot skipped: vblank get failed on the firmware pipe");
++		return (false);
++	}
++	c0 = drm_crtc_vblank_count(&crtc->base);
++	for (i = 0; i < 10 && drm_crtc_vblank_count(&crtc->base) == c0; i++)
++		msleep(10);
++	c1 = drm_crtc_vblank_count(&crtc->base);
++	drm_crtc_vblank_put(&crtc->base);
++	if (c1 == c0) {
++		intel_crtc_vblank_off(cs);
++		xg_disp_line(display, "kms: fastboot skipped: no vblank on the firmware pipe within 100 ms");
++		return (false);
++	}
++	snprintf(line, sizeof(line), "kms: fastboot vblank on: %s counter %llu -> %llu", crtc->base.name,
++	    (unsigned long long)c0, (unsigned long long)c1);
++	xg_disp_line(display, line);
++	return (true);
++}
++
++/* a fastset waits for one or two vblanks; anything near the 10 s flip_done timeout means it did not latch cleanly */
++#define XG_FASTBOOT_MAX_US	150000ULL
++
+ /* fastboot bit 1: the firmware pipe drives the eDP in the preferred mode m */
+ static bool
+ xg_kms_fastboot_match(struct intel_crtc *active, struct intel_connector *edp, const struct drm_display_mode *m)
+@@ -4685,12 +4727,23 @@
+ 				xg_kms_fastboot_copy(display, gXgKmsObj, fb);
+ 			if (booted == NULL && (xg_kms_fastboot_level() & 2)) {
+ 				if (xg_kms_fastboot_match(active, edp, m)) {
+-					gXgKmsLastCommitRet = -EINVAL;
+-					xg_kms_check_one(display, active, edp, fb, NULL, false, 0, true, "fastboot readout");
+-					if (gXgKmsLastCommitRet == 0)
+-						booted = m;
+-					else
+-						xg_disp_line(display, "kms: fastboot commit refused; the full modeset instead");
++					if (xg_kms_fastboot_vblank_on(display, active)) {
++						u64 t0 = ktime_get_ns(), us;
++
++						gXgKmsLastCommitRet = -EINVAL;
++						xg_kms_check_one(display, active, edp, fb, NULL, false, 0, true, "fastboot readout");
++						us = (ktime_get_ns() - t0) / 1000;
++						if (gXgKmsLastCommitRet == 0 && us <= XG_FASTBOOT_MAX_US)
++							booted = m;
++						else {
++							snprintf(tag, sizeof(tag), "kms: fastboot rc %d in %llu us", gXgKmsLastCommitRet,
++							    (unsigned long long)us);
++							xg_disp_line(display, gXgKmsLastCommitRet != 0 ?
++							    "kms: fastboot commit refused; the full modeset instead" :
++							    "kms: fastboot commit too slow (> 150 ms); the full modeset instead");
++							xg_disp_line(display, tag);
++						}
++					}
+ 				} else
+ 					xg_disp_line(display, "kms: fastboot skipped: the firmware pipe is not the eDP's preferred mode");
+ 			}

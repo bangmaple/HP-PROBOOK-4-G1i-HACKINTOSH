@@ -1,0 +1,61 @@
+--- kexts/NVRM/accel/nvrm-accel.cpp
++++ kexts/NVRM/accel/nvrm-accel.cpp
+@@ -1343,21 +1343,35 @@
+         uint8_t *dm = (uint8_t *)fDM;
+         const uint32_t n = *(const volatile uint32_t *)(dm + 0x108);
+         if (n > 8) { ALOG("deliverModeChange(%s): implausible pipe count %u -- NOT delivering", whyTag, n); return false; }
++        uint32_t skip = 0;
+         for (uint32_t i = 0; i < n; i++) {
+             uint8_t *p = *(uint8_t **)(dm + 0x88 + 8 * i);
+             if (!p) continue;
+             IOService *pfb = *(IOService *const volatile *)(p + 0x98);
+             const char *ready = nullptr;
+             if (!fbReadyForRegistration(pfb, &ready)) {
++#ifdef NMX_XEGFX
++                // X3j (hardware 12-15 22:21, black screen): the family had already made a pipe for the external
++                // framebuffer, whose XeGfxL0Ready comes 3 s after its start -- 20 ms too late for the boot sequence.
++                // Refusing the WHOLE mode change then failed the boot arm (Metal never armed, iop 0), and WindowServer
++                // crash-looped (copy_forward 0xe00002c7, push_surface assert).  A not-yet-ready external display only
++                // skips its own pipe; it gets the mode change when the X3 step registers it a moment later.
++                if (nvXeIsExtFB(pfb)) {
++                    skip |= 1u << i;
++                    ALOG("deliverModeChange(%s): pipe %u is the external display, not ready yet (%s) -- delivering to the "
++                         "other pipe(s) now, this one when it registers", whyTag, i, ready);
++                    continue;
++                }
++#endif
+                 ALOG("deliverModeChange(%s): pipe %u drives %p (%s) -- NOT delivering the mode change",
+                      whyTag, i, pfb, ready);
+                 return false;
+             }
+         }
+-        deliverModeChange();
++        deliverModeChange(skip);
+         return true;
+     }
+-    void deliverModeChange() {
++    void deliverModeChange(uint32_t skip = 0) {
+         if (!fDM) return;
+         uint8_t *dm = (uint8_t *)fDM;
+         ALOG("  delivering display_mode_will_change/did_change (nest %u, pipes %u)",
+@@ -1370,6 +1384,7 @@
+         uint32_t n = *(const volatile uint32_t *)(dm + 0x108);
+         if (n == 0 || n > 8) n = 1;
+         for (uint32_t i = 0; i < n; i++) {
++            if (skip & (1u << i)) continue;   // X3j: a pipe whose framebuffer is not ready yet
+             fDM->display_mode_will_change(i);
+             fDM->display_mode_did_change(i);
+         }
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.11</string>
+-	<key>CFBundleVersion</key><string>0.1.11</string>
++	<key>CFBundleShortVersionString</key><string>0.1.12</string>
++	<key>CFBundleVersion</key><string>0.1.12</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

@@ -1,0 +1,13 @@
+diff -ruN a/ForbiddenItlwm/AirportVirtualIOCTL.cpp b/ForbiddenItlwm/AirportVirtualIOCTL.cpp
+--- a/ForbiddenItlwm/AirportVirtualIOCTL.cpp	2026-12-15 04:10:46
++++ b/ForbiddenItlwm/AirportVirtualIOCTL.cpp	2026-12-15 04:10:47
+@@ -286,7 +286,8 @@
+     data->version = APPLE80211_VERSION;
+     for (int i = 0; i < IEEE80211_CHAN_MAX; i++) {
+         struct ieee80211_channel *channel = &ic->ic_channels[i];
+-        if (channel->ic_freq != 0) {
++        // This list has no band field: a 6 GHz channel would alias the 2.4/5 GHz one with its number.
++        if (channel->ic_freq != 0 && !IEEE80211_IS_CHAN_6GHZ(channel)) {
+             int chanNum = ieee80211_chan2ieee(ic, channel);
+             data->chan_num[data->num_chan_specs] = chanNum;
+             data->support_80Mhz[data->num_chan_specs] = IEEE80211_IS_CHAN_VHT80(channel);

@@ -1,0 +1,88 @@
+--- kexts/NVRM/accel/nvrm-accel.cpp
++++ kexts/NVRM/accel/nvrm-accel.cpp
+@@ -76,7 +76,7 @@
+ // ~34 rows (the lines that had been evicted).  Every CPU copy into an XeGfx KMS/external scanout is now written back
+ // with clflush + mfence.
+ // Boot-arg xegfxx3noflush=1 skips it (A/B).
+-static SInt64 gCntIopFlush, gIopFlushLastUs, gIopFlushMaxUs;
++static SInt64 gCntIopFlush, gIopFlushLastUs, gIopFlushMaxUs, gCntX3SurfWrites;
+ static void nvXeFlushRange(const volatile void *p, size_t n)
+ {
+     uintptr_t a = (uintptr_t)p & ~(uintptr_t)63;
+@@ -85,10 +85,17 @@
+     for (; a < e; a += 64) __asm__ volatile("clflush (%0)" :: "r"(a) : "memory");
+     __asm__ volatile("mfence" ::: "memory");
+ }
++// X3h: off by default -- 0.1.8 proved the flush (6.9 ms a frame) is not what blanks the DELL; boot-arg xegfxx3flush=1 turns
++// it back on (xegfxx3noflush is still accepted and wins).
+ static bool nvXeFlushOff(void)
+ {
+     static int v = -1;
+-    if (v < 0) { int x = 0; v = (PE_parse_boot_argn("xegfxx3noflush", &x, sizeof x) && x) ? 1 : 0; }
++    if (v < 0) {
++        int x = 0, y = 0;
++        const bool no = PE_parse_boot_argn("xegfxx3noflush", &x, sizeof x) && x;
++        const bool yes = PE_parse_boot_argn("xegfxx3flush", &y, sizeof y) && y;
++        v = (no || !yes) ? 1 : 0;
++    }
+     return v == 1;
+ }
+ // §37.15 (native-display docs/37-RENDER-COMPRESSION.md): every display register read here is recorded on the core's
+@@ -4080,6 +4087,20 @@
+         gIopFlushLastUs = (SInt64)nvIopUsBetween(f0, mach_absolute_time());
+         if (gIopFlushLastUs > gIopFlushMaxUs) gIopFlushMaxUs = gIopFlushLastUs;
+         OSAddAtomic64(1, &gCntIopFlush);
++    }
++    // X3h: a CPU copy into the external display's scanout is a front-buffer write the display never hears about.  Pipe B
++    // shows only the first ~34 rows with copies that verifiably reached memory, while the X1 mirror -- whose PLANE_SURF_1_B
++    // the accel rewrote with every frame -- showed full frames on the same pipe and monitor.  Display 14 has an FBC
++    // instance per pipe (xe_lpdp fbc_mask A..D, enable_fbc default on, linear allowed), and FBC keeps scanning its
++    // compressed copy until a flip nukes it.  So every head-5 copy ends with a flip to the same surface: PLANE_SURF_1_B
++    // rewritten with its own value (arms an update at the next vblank).  Boot-arg xegfxx3nosurfwrite=1 skips it.
++    if (head == kNvExtHead && gDispMmio) {
++        static int noSurf = -1;
++        if (noSurf < 0) { int x = 0; noSurf = (PE_parse_boot_argn("xegfxx3nosurfwrite", &x, sizeof x) && x) ? 1 : 0; }
++        if (!noSurf) {
++            const uint32_t cur = nvXeRd(0x7119c);
++            if (cur & ~0xfffu) { gDispMmio[0x7119c / 4] = cur; OSAddAtomic64(1, &gCntX3SurfWrites); }
++        }
+     }
+     if (nvXeIsKmsFB(fb) && nvXeRestoreCopyTarget(fb) != kIOReturnSuccess) {
+         OSAddAtomic64(1, &gCntIopLate);
+@@ -4141,6 +4162,23 @@
+         ALOG("X3f: plane 1 B: CTL %08x STRIDE %08x POS %08x SIZE %08x SURF %08x OFFSET %08x BUF_CFG %08x; PIPESRC_B %08x; "
+              "DE_PIPE_IIR(B) %08x (bit31 underrun)", nvXeRd(0x71180), nvXeRd(0x71188), nvXeRd(0x7118c), nvXeRd(0x71190),
+              nvXeRd(0x7119c), nvXeRd(0x711a4), nvXeRd(0x7127c), nvXeRd(0x6101c), nvXeRd(0x44418));
++        // X3h (read-only): DBUF/watermarks, interrupt masks, live surface, frame counters, transcoder B
++        ALOG("X3h: BUF_CFG A p1..5 %08x %08x %08x %08x %08x cur %08x | B p1..5 %08x %08x %08x %08x %08x cur %08x",
++             nvXeRd(0x7027c), nvXeRd(0x7037c), nvXeRd(0x7047c), nvXeRd(0x7057c), nvXeRd(0x7067c), nvXeRd(0x7017c),
++             nvXeRd(0x7127c), nvXeRd(0x7137c), nvXeRd(0x7147c), nvXeRd(0x7157c), nvXeRd(0x7167c), nvXeRd(0x7117c));
++        ALOG("X3h: PLANE_WM_1_B L0..7 %08x %08x %08x %08x %08x %08x %08x %08x TRANS %08x | PLANE_WM_1_A L0 %08x TRANS %08x | "
++             "CUR_WM_B L0 %08x", nvXeRd(0x71240), nvXeRd(0x71244), nvXeRd(0x71248), nvXeRd(0x7124c), nvXeRd(0x71250),
++             nvXeRd(0x71254), nvXeRd(0x71258), nvXeRd(0x7125c), nvXeRd(0x71268), nvXeRd(0x70240), nvXeRd(0x70268),
++             nvXeRd(0x71140));
++        ALOG("X3h: DBUF_CTL S0 %08x S1 %08x S2 %08x S3 %08x MBUS_CTL %08x PIPE_MBUS_DBOX_CTL A %08x B %08x",
++             nvXeRd(0x45008), nvXeRd(0x44fe8), nvXeRd(0x44300), nvXeRd(0x44304), nvXeRd(0x4438c), nvXeRd(0x7003c),
++             nvXeRd(0x7103c));
++        ALOG("X3h: DE_PIPE B ISR %08x IMR %08x IIR %08x IER %08x | FRMCNT A %08x B %08x | SURFLIVE A %08x B %08x | "
++             "TRANS_CONF B %08x TRANS_DDI_FUNC_CTL B %08x", nvXeRd(0x44410), nvXeRd(0x44414), nvXeRd(0x44418),
++             nvXeRd(0x4441c), nvXeRd(0x70040), nvXeRd(0x71040), nvXeRd(0x701ac), nvXeRd(0x711ac), nvXeRd(0x71008),
++             nvXeRd(0x61400));
++        ALOG("X3h: FBC A DPFC_CONTROL %08x STATUS %08x | FBC B DPFC_CONTROL %08x STATUS %08x (bit31 = enabled) | head-5 surf "
++             "rewrites %lld", nvXeRd(0x43208), nvXeRd(0x43210), nvXeRd(0x43248), nvXeRd(0x43250), (long long)gCntX3SurfWrites);
+         struct XeGfxScanoutInfo si; bzero(&si, sizeof si); si.version = NVXE_ABI_VERSION; si.size = sizeof si;
+         const OSSymbol *sym = OSSymbol::withCStringNoCopy("xgGetScanoutInfo");
+         IOReturn sr = sym ? fb->callPlatformFunction(sym, false, &si, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.8</string>
+-	<key>CFBundleVersion</key><string>0.1.8</string>
++	<key>CFBundleShortVersionString</key><string>0.1.9</string>
++	<key>CFBundleVersion</key><string>0.1.9</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

@@ -1,0 +1,32 @@
+diff -ruN -x out disp-070-pre/XeGfxDisplay/Info.plist disp-066/XeGfxDisplay/Info.plist
+--- a/Info.plist	2026-12-16 03:32:13
++++ b/Info.plist	2026-12-16 03:32:18
+@@ -15,9 +15,9 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>0.7.0</string>
++	<string>0.7.1</string>
+ 	<key>CFBundleVersion</key>
+-	<string>0.7.0</string>
++	<string>0.7.1</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>XeGfxExtFramebuffer</key>
+diff -ruN -x out disp-070-pre/XeGfxDisplay/src/XeGfxExtDisplay.cpp disp-066/XeGfxDisplay/src/XeGfxExtDisplay.cpp
+--- a/src/XeGfxExtDisplay.cpp	2026-12-16 03:32:13
++++ b/src/XeGfxExtDisplay.cpp	2026-12-16 03:32:18
+@@ -994,6 +994,13 @@
+     }
+     si.maxHorizontalPixels = mx;
+     si.maxVerticalPixels = mx;
++    /*
++     * X7 (rotation menu): CoreDisplay's CGXSetDisplayRotation (macOS 26) reads this framebuffer's "IOFBProbeOptions"
++     * and refuses the rotation (0x3f2) unless kIOFBSetTransform (0x400) is set, then asks for it with
++     * IOServiceRequestProbe(kIOFBSetTransform | transform << 16).  IONDRVFramebuffer publishes the bit whenever its
++     * scaler can rotate; we never published the property, so System Settings offered no Rotation for these displays.
++     */
++    setProperty(kIOFBProbeOptionsKey, 0x400ull, 32);   /* kIOFBSetTransform (IOGraphicsTypesPrivate.h) */
+     if (OSData *d = OSData::withBytes(&si, sizeof si)) {
+         setProperty(kIOFBScalerInfoKey, d);
+         d->release();

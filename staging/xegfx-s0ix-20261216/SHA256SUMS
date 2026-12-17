@@ -1,0 +1,6 @@
+37fa76846f1a136e24b51278116dd7ed4acd71f45d28333a7abdae413747e862  core-s0ix/XeGfx.kext/Contents/MacOS/XeGfx
+e5148648d3d401750b54deba0580d15528b2f5e6e7b6bd1e03043298fb57d3e6  core-s0ix45/XeGfx.kext/Contents/MacOS/XeGfx
+cadb074e70440561a86ba1ecc329d79880e0a6bc33caa2d4df8e131a6fc67b4b  patches/44-xegfx-core-s0ix-pci-d3.patch
+244d3a718ca68cb878cce90a5a33c398db9b3e06d9c40db55e7ac87f473df06d  patches/45-xegfx-core-s0ix-audio-pw2.patch
+d2fa37cf77563b3420263f80eafeeebaea273954bcabf3eb1db08e2d5fbe48e0  build-core-s0ix.sh
+5bcfa966c90fef965bbf6b560d01e6fbc1a738303160dd59656527fe5d2205c4  install-xegfx-s0ix.sh

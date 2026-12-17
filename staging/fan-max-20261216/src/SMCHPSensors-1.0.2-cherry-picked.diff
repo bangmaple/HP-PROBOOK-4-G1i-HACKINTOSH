@@ -1,0 +1,96 @@
+--- SMCHPSensors.cpp.orig	2026-12-16 18:01:39
++++ SMCHPSensors.cpp	2026-12-16 18:01:46
+@@ -8,12 +8,17 @@
+ //  -smchpprobe (one boot, diagnostic): also registers candidate Apple sensor keys that do not exist here, each
+ //  returning 0, and counts reads, to find out which keys a monitoring app (iStat Menus' model recipe) asks for.
+ //  Status (no root, no MSR access in the handler): sysctl debug.smchps_status.  Off: -smchpoff.
++//  1.0.2: the 1 s sampling timer runs only while one of our keys was read in the last 30 s (kIdleStopMs); the
++//  first read after a pause restarts it through a thread_call (safe from any context) and returns the last value.
++//  1.0.1 kept it firing every second forever, also in Deep Idle, with no reader (reads PSYS=0 VCAC=0 VG0C=0 on
++//  2026-12-16 after 11 min). -smchpalways = old behaviour (timer always on).
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
+ #include <IOKit/IOLib.h>
+ #include <sys/sysctl.h>
+ #include <libkern/libkern.h>
++#include <kern/thread_call.h>
+ #include <Headers/kern_util.hpp>
+ #include <VirtualSMCSDK/kern_vsmcapi.hpp>
+ 
+@@ -57,6 +62,12 @@
+ 	{SMC_MAKE_IDENTIFIER('I','P','B','R'), "IPBR", 0, 0}, {SMC_MAKE_IDENTIFIER('I','D','0','C'), "ID0C", 0, 0},
+ };
+ static constexpr size_t kKeyCount = sizeof(gKeys) / sizeof(gKeys[0]);
++static constexpr uint64_t kIdleStopMs = 30000;  // 1.0.2: stop sampling this long after the last key read
++static volatile uint64_t gLastReadAbs = 0;       // mach_absolute_time of the last key read
++static volatile SInt32 gTimerRunning = 0;        // 1 while the timer is armed or its action runs
++static bool gAlways = false;                     // -smchpalways
++static thread_call_t gKick = nullptr;
++static volatile SInt32 gRestarts = 0, gIdleStops = 0;
+ 
+ class HpValue : public VirtualSMCValue {
+ 	size_t idx;
+@@ -101,6 +112,11 @@
+ 
+ SMC_RESULT HpValue::readAccess() {
+ 	OSIncrementAtomic(&gKeys[idx].reads);
++	gLastReadAbs = mach_absolute_time();
++	if (!gAlways && gKick && OSCompareAndSwap(0, 1, &gTimerRunning)) {
++		OSIncrementAtomic(&gRestarts);
++		thread_call_enter(gKick);   // never block or take the work loop gate in the SMC read path
++	}
+ 	float v = gSelf ? gSelf->valueFor(gKeys[idx].kind) : 0.0f;
+ 	*reinterpret_cast<uint32_t *>(data) = VirtualSMCAPI::encodeFlt(v);
+ 	return SmcSuccess;
+@@ -151,6 +167,17 @@
+ 		}
+ 	}
+ 	IOSimpleLockUnlock(lock);
++	if (!gAlways) {
++		const uint64_t last = gLastReadAbs;   // may be newer than now (read during this tick)
++		uint64_t idleNs = 0;
++		if (now > last) absolutetime_to_nanoseconds(now - last, &idleNs);
++		if (idleNs > kIdleStopMs * 1000000ULL) {
++			// no reader: stop. A read that raced with this check restarts the timer (it sees 0 after this store).
++			OSIncrementAtomic(&gIdleStops);
++			OSCompareAndSwap(1, 0, &gTimerRunning);
++			return;
++		}
++	}
+ 	timer->setTimeoutMS(1000);
+ }
+ 
+@@ -171,6 +198,8 @@
+ 	             "zero %u nonzero %u (err %u), last cpu %d raw 0x%016llx, cpus seen 0x%llx nonzero 0x%llx | probe %d",
+ 	             xStringify(MODULE_VERSION), t, po ? "on" : "off", (int)(pw * 1000), pe, vo ? "on" : "off", (int)(vv * 1000),
+ 	             (int)(vm * 1000), vz, vn, ve, vc, raw, seen, nz, pr ? 1 : 0);
++	n += snprintf(b + n, sizeof b - n, " | timer %s running %d restarts %d idle-stops %d", gAlways ? "always" : "on-demand",
++	              (int)gTimerRunning, (int)gRestarts, (int)gIdleStops);
+ 	n += snprintf(b + n, sizeof b - n, " | VG0C %d mV (accel sysctl %s) | per-cpu mV:", (int)(gv * 1000),
+ 	              gs < 0 ? "absent" : gs ? "value" : "0");
+ 	for (int c = 0; c < 64 && n < (int)sizeof b - 300; c++)
+@@ -190,6 +219,7 @@
+ 	int dummy = 0;
+ 	if (PE_parse_boot_argn("-smchpoff", &dummy, sizeof dummy)) { IOLog("SMCHPSensors: off (-smchpoff)\n"); return false; }
+ 	probe = PE_parse_boot_argn("-smchpprobe", &dummy, sizeof dummy);
++	gAlways = PE_parse_boot_argn("-smchpalways", &dummy, sizeof dummy);
+ 	setProperty("VersionInfo", xStringify(MODULE_VERSION));
+ 	lock = IOSimpleLockAlloc();
+ 	if (!lock) return false;
+@@ -216,8 +246,15 @@
+ 		if (auto s = OSDynamicCast(SMCHPSensors, o)) s->tick();
+ 	});
+ 	if (!workloop || !timer || workloop->addEventSource(timer) != kIOReturnSuccess) return false;
++	gKick = thread_call_allocate([](thread_call_param_t, thread_call_param_t) {
++		if (gSelf && gSelf->timer) gSelf->timer->setTimeoutMS(1);   // sample now, then every second while read
++	}, nullptr);
++	if (!gKick) gAlways = true;
+ 	gSelf = this;
+ 	sysctl_register_oid(&sysctl__debug_smchps_status);
++	// first sample after 1 s as before (fills PSYS/VCAC); without readers the timer stops after kIdleStopMs
++	gLastReadAbs = mach_absolute_time();
++	gTimerRunning = 1;
+ 	timer->setTimeoutMS(1000);
+ 	vsmcNotifier = VirtualSMCAPI::registerHandler(vsmcNotificationHandler, this);
+ 	return vsmcNotifier != nullptr;

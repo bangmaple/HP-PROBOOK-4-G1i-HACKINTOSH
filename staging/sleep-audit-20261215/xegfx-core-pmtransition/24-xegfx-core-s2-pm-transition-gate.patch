@@ -1,0 +1,49 @@
+--- a/gpu/xkpi/src/i915/xg_i915_pm.c	2026-12-15 23:00:42
++++ b/gpu/xkpi/src/i915/xg_i915_pm.c	2026-12-15 23:00:42
+@@ -46,6 +46,13 @@
+ 
+ static struct xg_i915_pm_trace xg_pm_tr;
+ static int xg_pm_suspended;
++/*
++ * HP sleep-audit S2: set for the whole suspend sequence.  xg_pm_suspended only becomes 1 after suspend_late put the
++ * device in D3hot, so the adapter entries (X3 present from XeGfxDisplay's 1 s keepalive timer, cursor, backlight,
++ * vblank wait) used to run against a display whose pipes and power wells i915 was taking down, and for a moment
++ * against a D3hot BAR.  They now get NOT_READY from the first suspend step on.
++ */
++static volatile int xg_pm_transition;
+ 
+ static unsigned int
+ xg_us_since(u64 t0)
+@@ -68,6 +75,7 @@
+ 	if (xg_pm_suspended)
+ 		return (0);
+ 	kdev = &pdev->dev;
++	__atomic_store_n(&xg_pm_transition, 1, __ATOMIC_SEQ_CST);
+ 	xg_pm_tr.sus_rc = 0;
+ 	xg_pm_tr.sus_step = 0;
+ 	xg_dma_acpi_set_target_state(0);	/* ACPI_STATE_S0: s2idle, no D3cold opregion notify */
+@@ -84,6 +92,7 @@
+ 		goto undo_suspend;
+ 
+ 	xg_pm_suspended = 1;
++	__atomic_store_n(&xg_pm_transition, 0, __ATOMIC_SEQ_CST);
+ 	xg_pm_tr.sus_us = xg_us_since(t0);
+ 	xg_pm_tr.count++;
+ 	pr_info("XEGFX: pm: suspended in %u us (D3hot, s2idle)\n", xg_pm_tr.sus_us);
+@@ -97,6 +106,7 @@
+ 		(pm->complete)(kdev);
+ fail:
+ 	xg_flip_pm_restore();
++	__atomic_store_n(&xg_pm_transition, 0, __ATOMIC_SEQ_CST);
+ 	xg_pm_tr.sus_rc = rc;
+ 	xg_pm_tr.sus_us = xg_us_since(t0);
+ 	pr_err("XEGFX: pm: suspend failed at step %d: %d\n", xg_pm_tr.sus_step, rc);
+@@ -151,7 +161,7 @@
+ int
+ xg_i915_pm_is_suspended(void)
+ {
+-	return (xg_pm_suspended);
++	return (xg_pm_suspended || __atomic_load_n(&xg_pm_transition, __ATOMIC_SEQ_CST));
+ }
+ 
+ /* debug.xegfx_pm */

@@ -1,0 +1,4 @@
+e0b97d09fb7508bfb38483c9557e1ceb207605b7c054588560eddde6279e8d38  core-bwdiag/XeGfx.kext/Contents/MacOS/XeGfx
+91f1b4892e2a19e5a17729daf03397856287a66e900c66ed8c153915f7c0f32b  patches/46-xegfx-core-bwdiag.patch
+6cb840292fb0cd343eea6ed560e0ac881f9fccf297c4dc7170e86504814ed1cf  build-core-bwdiag.sh
+93c6fd53696054c6c23d46e429959442b41b5bc05cc6220cf38f2f1223a1c977  install-xegfx-bwdiag.sh

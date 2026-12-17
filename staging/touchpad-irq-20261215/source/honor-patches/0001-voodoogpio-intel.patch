@@ -1,0 +1,151 @@
+--- a/VoodooGPIO/VoodooGPIOIntel.hpp
++++ b/VoodooGPIO/VoodooGPIOIntel.hpp
+@@ -66,6 +66,7 @@
+  * @hostown_offset: Register offset of HOSTSW_OWN from @regs. If %0 then it
+  *                  is assumed that the host owns the pin (rather than
+  *                  ACPI).
++ * @is_offset: Register offset of GPI_IS from @regs (defaults to 0x100 when 0).
+  * @ie_offset: Register offset of GPI_IE from @regs.
+  * @pin_base: Starting pin of pins in this community
+  * @gpp_size: Maximum number of pads in each group, such as PADCFGLOCK,
+@@ -91,6 +92,7 @@
+     unsigned padown_offset;
+     unsigned padcfglock_offset;
+     unsigned hostown_offset;
++    unsigned is_offset;
+     unsigned ie_offset;
+     unsigned pin_base;
+     unsigned gpp_size;
+@@ -127,6 +129,7 @@
+ /* Additional features supported by the hardware */
+ #define PINCTRL_FEATURE_DEBOUNCE    1
+ #define PINCTRL_FEATURE_1K_PD       2
++#define PINCTRL_FEATURE_3BIT_PAD_OWN 4
+ 
+ /**
+  * PIN_GROUP - Declare a pin group
+--- a/VoodooGPIO/VoodooGPIOIntel.cpp
++++ b/VoodooGPIO/VoodooGPIOIntel.cpp
+@@ -17,6 +17,10 @@
+ #define PADBAR              0x00c
+ #define GPI_IS              0x100
+ 
++static inline unsigned intel_is_offset(const struct intel_community *community) {
++    return community->is_offset ? community->is_offset : GPI_IS;
++}
++
+ #define PADOWN_BITS         4
+ #define PADOWN_SHIFT(p)     ((p) % 8 * PADOWN_BITS)
+ #define PADOWN_MASK(p)      (GENMASK(3, 0) << PADOWN_SHIFT(p))
+@@ -117,6 +121,11 @@
+     if (!community->padown_offset)
+         return true;
+ 
++    if (community->features & PINCTRL_FEATURE_3BIT_PAD_OWN) {
++        offset = community->padown_offset + pin_to_padno(community, pin) * 4;
++        return !(readl(community->regs + offset) & 7);
++    }
++
+     padgrp = intel_community_get_padgroup(community, pin);
+     if (!padgrp)
+         return false;
+@@ -282,7 +291,7 @@
+         gpp_offset = padgroup_offset(padgrp, pin);
+ 
+         reg = community->regs + community->ie_offset + gpp * 4;
+-        is = community->regs + GPI_IS + gpp * 4;
++        is = community->regs + intel_is_offset(community) + gpp * 4;
+ 
+         /* Clear interrupt status first to avoid unexpected interrupt */
+         writel(static_cast<UInt32>(BIT(gpp_offset)), is);
+@@ -489,7 +498,7 @@
+         for (unsigned gpp = 0; gpp < community->ngpps; gpp++) {
+             /* Mask and clear all interrupts */
+             writel(0, base + community->ie_offset + gpp * 4);
+-            writel(0xffff, base + GPI_IS + gpp * 4);
++            writel(0xffffffff, base + intel_is_offset(community) + gpp * 4);
+         }
+     }
+ }
+@@ -569,7 +578,7 @@
+         struct intel_community *community = &communities[i];
+         IOVirtualAddress base = 0;
+ 
+-        base = communities->regs + communities->ie_offset;
++        base = community->regs + community->ie_offset;
+         for (unsigned int gpp = 0; gpp < community->ngpps; gpp++) {
+             writel(communityContexts[i].intmask[gpp], base + gpp * 4);
+         }
+@@ -602,7 +611,7 @@
+ }
+ 
+ bool VoodooGPIOIntel::start(IOService *provider) {
+-    if (!npins || !ngroups || !nfunctions || !ncommunities) {
++    if (!npins || !ncommunities) {
+         IOLog("%s::Missing Platform Data! Aborting!\n", getName());
+         return false;
+     }
+@@ -649,13 +658,15 @@
+          * Determine community features based on the revision if
+          * not specified already.
+          */
++        UInt32 rev = (readl(regs + REVID) & REVID_MASK) >> REVID_SHIFT;
+         if (!community->features) {
+-            UInt32 rev;
+-            rev = (readl(regs + REVID) & REVID_MASK) >> REVID_SHIFT;
+-            if (rev >= 0x94) {
++            if (rev >= 0x92) {
+                 community->features |= PINCTRL_FEATURE_DEBOUNCE;
+                 community->features |= PINCTRL_FEATURE_1K_PD;
+             }
++            if (rev >= 0x110) {
++                community->features |= PINCTRL_FEATURE_3BIT_PAD_OWN;
++            }
+         }
+ 
+         /* Read offset of the pad configuration registers */
+@@ -663,6 +674,10 @@
+ 
+         community->pad_regs = regs + padbar;
+ 
++        IOLog("%s::Community %d bar=%u rev=0x%x padbar=0x%x features=0x%x is=0x%x ie=0x%x\n",
++              getName(), i, community->barno, rev, padbar,
++              community->features, intel_is_offset(community), community->ie_offset);
++
+         if (!intel_pinctrl_add_padgroups(community)) {
+             IOLog("%s::Error adding padgroups to community %d\n", getName(), i);
+         }
+@@ -817,7 +832,7 @@
+ 
+         unsigned long pending, enabled;
+ 
+-        pending = readl(community->regs + GPI_IS + padgrp->reg_num * 4);
++        pending = readl(community->regs + intel_is_offset(community) + padgrp->reg_num * 4);
+         enabled = readl(community->regs + community->ie_offset +
+                         padgrp->reg_num * 4);
+ 
+@@ -860,7 +875,7 @@
+     }
+ 
+     unsigned long pending, enabled;
+-    IOVirtualAddress pending_address = community->regs + GPI_IS + pad_group->reg_num * 4;
++    IOVirtualAddress pending_address = community->regs + intel_is_offset(community) + pad_group->reg_num * 4;
+     pending = readl(pending_address);
+     enabled = readl(community->regs + community->ie_offset + pad_group->reg_num * 4);
+ 
+@@ -912,7 +927,14 @@
+     if (hw_pin < 0)
+         return kIOReturnNoInterrupt;
+ 
+-    IOLog("%s::Registering hardware pin 0x%02X for GPIO IRQ pin 0x%02X\n", getName(), hw_pin, pin);
++    IOVirtualAddress padcfg0_addr = intel_get_padcfg(hw_pin, PADCFG0);
++    UInt32 padcfg0_val = padcfg0_addr ? readl(padcfg0_addr) : 0;
++    UInt32 hostown_val = community->hostown_offset
++        ? readl(community->regs + community->hostown_offset + padgrp->reg_num * 4)
++        : 0;
++    IOLog("%s::Registering hardware pin 0x%02X for GPIO IRQ pin 0x%02X (padcfg0=0x%08x hostown=0x%08x host_owned=%d locked=0x%x)\n",
++          getName(), hw_pin, pin, padcfg0_val, hostown_val,
++          intel_pad_owned_by_host(hw_pin) ? 1 : 0, intel_pad_locked(hw_pin));
+ 
+     unsigned communityidx = hw_pin - community->pin_base;
+ 

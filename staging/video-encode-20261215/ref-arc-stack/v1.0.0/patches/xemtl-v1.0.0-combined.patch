@@ -1,0 +1,83 @@
+diff -ruN -x nvmtl_vk.c.orig /Users/change48/src/routeA/probe-isolated/plugin-7d51/NVMTLEventSync.m /Users/change48/src/routeA/probe-isolated/plugin-7d51-fast-20261207/NVMTLEventSync.m
+--- /Users/change48/src/routeA/probe-isolated/plugin-7d51/NVMTLEventSync.m	2026-12-07 13:20:25
++++ /Users/change48/src/routeA/probe-isolated/plugin-7d51-fast-20261207/NVMTLEventSync.m	2026-12-07 18:38:44
+@@ -1281,7 +1281,7 @@
+     nvmtl_vk_po_detach(sid);
+     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                    ^{ (void)to; });	// holds the private image until then
+-    if (r->_poCount > 4) { extern void nvmtl_po_diag_inc(unsigned idx); nvmtl_po_diag_inc(11); }
++    if (r->_poCount > 4) { extern void nvmtl_po_diag_inc(unsigned idx); extern void nvmtl_po_deny_add(IOSurfaceRef s); nvmtl_po_diag_inc(11); nvmtl_po_deny_add(r->_surf); }
+     nvlog("page-off: surface %u %ux%u back to an image over its pages (%s)", sid, r->_i.w, r->_i.h,
+           nvmtl_vk_is_scanout_dim(sid, r->_i.w, r->_i.h, (uint32_t)IOSurfaceGetBytesPerRow(r->_surf)) ? "it is scanned out" : r->_poCount > 4 ? "the CPU reads it often" : "another root needs its pages");
+ }
+@@ -1419,7 +1419,8 @@
+             extern void nvmtl_po_diag_inc(unsigned idx);
+             if (!nvmtl_vk_po_on() || nvmtl_vk_is_scanout_dim(sid, r->_i.w, r->_i.h, rrow)) { r->_poCand = NO; }
+             else if (nvmtl_roots_others(r->_surf, r)) { nvmtl_po_diag_inc(14); }
+-            else { if (nvmtl_po_denied(r->_surf)) nvmtl_po_diag_inc(15); nvmtl_po_promote(r); }
++            else if (nvmtl_po_denied(r->_surf)) { nvmtl_po_diag_inc(15); }
++            else { nvmtl_po_promote(r); }
+         } else if ([wants[i] intValue] < 0) nvmtl_po_demote(roots[i]);   // <wtl> §36.12
+         else nvmtl_tile4_inplace(roots[i], [wants[i] intValue]);
+     }
+diff -ruN -x nvmtl_vk.c.orig /Users/change48/src/routeA/probe-isolated/plugin-7d51/NVMTLLibraryLoad.m /Users/change48/src/routeA/probe-isolated/plugin-7d51-fast-20261207/NVMTLLibraryLoad.m
+--- /Users/change48/src/routeA/probe-isolated/plugin-7d51/NVMTLLibraryLoad.m	2026-12-07 13:20:24
++++ /Users/change48/src/routeA/probe-isolated/plugin-7d51-fast-20261207/NVMTLLibraryLoad.m	2026-12-07 18:38:44
+@@ -190,8 +190,10 @@
+     return [path hasPrefix:@NVMTL_SHARED_RO_ROOT "/"] || [path isEqualToString:@NVMTL_SHARED_RO_ROOT];
+ }
+ static void nvmtl_safe_utimes(NSString *path) {
+-    if (!path.length || nvmtl_is_shared_ro_path(path)) return;
+-    utimes(path.fileSystemRepresentation, NULL);
++    static _Atomic int gUtimesDenied;
++    if (!path.length || nvmtl_is_shared_ro_path(path) || atomic_load_explicit(&gUtimesDenied, memory_order_relaxed)) return;
++    if (utimes(path.fileSystemRepresentation, NULL) != 0 && (errno == EPERM || errno == EACCES || errno == EROFS))
++        atomic_store_explicit(&gUtimesDenied, 1, memory_order_relaxed);
+ }
+ static NSString *nvmtl_shared_ro_sibling(NSString *path, NSString *sub) {
+     if (!path.length || nvmtl_is_shared_ro_path(path)) return nil;
+diff -ruN -x nvmtl_vk.c.orig /Users/change48/src/routeA/probe-isolated/plugin-7d51/NVMTLObjects.m /Users/change48/src/routeA/probe-isolated/plugin-7d51-fast-20261207/NVMTLObjects.m
+--- /Users/change48/src/routeA/probe-isolated/plugin-7d51/NVMTLObjects.m	2026-12-07 13:20:25
++++ /Users/change48/src/routeA/probe-isolated/plugin-7d51-fast-20261207/NVMTLObjects.m	2026-12-07 18:38:44
+@@ -865,6 +865,7 @@
+           (unsigned long long)atomic_load(&gPurgeAsks), (unsigned long long)(bemp >> 20));
+ }
+ static void nvmtl_pre_release(void *held) { @autoreleasepool { (void)CFBridgingRelease(held); } }
++static void nvmtl_zero_flush(void);
+ static void nvmtl_managed_flush(void) {
+     if (!atomic_load(&gManagedAny) || gManagedInFlush) return;
+     gManagedInFlush = 1;
+@@ -876,6 +877,7 @@
+     }
+     [gManagedDirty removeAllObjects]; atomic_store(&gManagedAny, 0);
+     os_unfair_lock_unlock(&gManagedLock);
++    if (todo.count) nvmtl_zero_flush();
+     if (todo.count && nvmtl_vk_pre_open()) {
+         for (NSArray *t in todo) {
+             XeMTLBuffer *b = t[0]; NSUInteger lo = [t[1] unsignedIntegerValue], n = [t[2] unsignedIntegerValue] - lo;
+@@ -1810,6 +1812,16 @@
+ }
+ 
+ static unsigned g_po_ndeny, g_po_nnoeager;
++void nvmtl_po_deny_add(IOSurfaceRef s)
++{
++    if (!s) return;
++    const uint32_t sid = IOSurfaceGetID(s);
++    pthread_mutex_lock(&g_po_mu);
++    for (unsigned i = 0; i < 64; i++) if (g_po_deny[i].sid == sid && g_po_deny[i].surf == (const void *)s) { pthread_mutex_unlock(&g_po_mu); return; }
++    unsigned slot = g_po_ndeny++ % 64;
++    g_po_deny[slot].sid = sid; g_po_deny[slot].surf = (const void *)s;
++    pthread_mutex_unlock(&g_po_mu);
++}
+ int nvmtl_po_denied(IOSurfaceRef s)
+ {
+     const uint32_t sid = IOSurfaceGetID(s); int hit = 0;
+@@ -4705,6 +4717,7 @@
+     _used += len;
+     atomic_fetch_add(&gHAPlaced, 1); atomic_fetch_add(&gHALive, len);
+     atomic_fetch_add(rec ? &gHTRecycled : &gHTPlaced, 1); nvmtl_heaptex_census(rec ? "recycled" : "placed");
++    nvmtl_texture_desc_swizzle(t, d);
+     return t;
+ }
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
+Binary files /Users/change48/src/routeA/probe-isolated/plugin-7d51/nvmtl_vk.c and /Users/change48/src/routeA/probe-isolated/plugin-7d51-fast-20261207/nvmtl_vk.c differ

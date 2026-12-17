@@ -1,0 +1,30 @@
+--- a/Sensors/SMCSuperIO/SMCSuperIO.cpp	2026-12-15 23:06:02
++++ b/Sensors/SMCSuperIO/SMCSuperIO.cpp	2026-12-15 23:06:07
+@@ -132,11 +132,25 @@
+ 
+ IOReturn SMCSuperIO::setPowerState(unsigned long state, IOService *whatDevice) {
+ 	DBGLOG("ssio", "changing power state to %lu", state);
+-	
++
++	// Stop polling the chip (raw EC port I/O for "generic" EC) before sleep; cancelTimeout + disable take
++	// the work loop gate, so an update() in flight finishes first. Restart after wake.
++	if (timerEventSource) {
++		if (state == PowerStateOff) {
++			timerEventSource->cancelTimeout();
++			timerEventSource->disable();
++		} else {
++			timerEventSource->enable();
++		}
++	}
++
+ 	if (dataSource) {
+ 		dataSource->powerStateChanged(state);
+ 	}
+-	
++
++	if (timerEventSource && state != PowerStateOff)
++		timerEventSource->setTimeoutMS(TimerTimeoutMs);
++
+ 	return kIOPMAckImplied;
+ }
+ 
