@@ -1,0 +1,77 @@
+--- kexts/NVRM/accel/nvrm-accel.cpp
++++ kexts/NVRM/accel/nvrm-accel.cpp
+@@ -69,6 +69,7 @@
+ static volatile SInt64 gCntVmAlloc, gCntVmAllocBytes, gCntVmDealloc, gCntVmDeallocBytes, gCntVmRefused,
+                        gCntResNew, gCntResFree, gCntMapCommit, gCntMapRelease, gCntMapFree;
+ static volatile uint32_t *gDispMmio = nullptr;   // BAR0 display registers, mapped in start() for the vblank wait
++static uint64_t gDispMmioLen = 0;                 // X3f: its length (the GGTT PTEs at BAR0 + 8 MiB are read only if mapped)
+ // §37.15 (native-display docs/37-RENDER-COMPRESSION.md): every display register read here is recorded on the core's
+ // per-CPU watchdog slot while it is in flight ("xgMmioHooks"), so the core's irq-off panic report names a CPU stuck in
+ // one of our reads (a read the display never completes stalls the CPU even for an NMI).  Until the hooks are fetched
+@@ -1832,6 +1833,7 @@
+                 IOMemoryMap *map = bar ? bar->map(kIOMapInhibitCache) : nullptr;
+                 if (map && map->getLength() >= 0x71000) {
+                     gDispMmio = (volatile uint32_t *)map->getVirtualAddress();
++                    gDispMmioLen = map->getLength();
+                     gGsMmioLen = map->getLength();   // GS1: GT registers 0xc60 / 0x138108 live in the same BAR
+                     ALOG("display MMIO %p: frames are copied right after the panel's vblank", gDispMmio);
+                 } else {
+@@ -4090,6 +4092,45 @@
+         ALOG("iop: K6 transaction #%lld (head %u #%lld) on the panel: %ux%u pitch %u from %s — 64 samples: nonzero %u varied %u", (long long)n, head, (long long)nh, w, h, pitch,
+              fromRes ? "our VRAM resource" : "the IOSurface's memory", nz, varied);
+     }
++#ifdef NMX_XEGFX
++    // X3f (12-15 20:28: the DELL shows only the top ~34 rows -- ~256 KiB -- of a frame whose screenshot is complete):
++    // read-only evidence for head 5, on its first 3 copies and every 600th: source vs destination pixels after the copy
++    // at rows 0..1079 (destination read back through the copy's own kernel mapping), pipe B's plane registers, pipe B's
++    // underrun bit, and the GGTT PTEs of the scanout around the 256 KiB mark compared with its physical address.
++    if (head == kNvExtHead && gDispMmio && (nh <= 3 || (nh % 600) == 0)) {
++        static const unsigned rows[8] = { 0, 16, 33, 34, 40, 100, 540, 1079 };
++        const volatile unsigned int *dst = (const volatile unsigned int *)q.kva;
++        const unsigned dpr2 = q.pitch / 4;
++        char ln[400]; int o = 0;
++        for (unsigned k = 0; k < 8 && o < (int)sizeof ln - 40; k++) {
++            const unsigned y = rows[k] < h ? rows[k] : h - 1, x = w / 2;
++            o += snprintf(ln + o, sizeof ln - (size_t)o, " y%u %06x/%06x", y, src[(unsigned long)y * spr + x] & 0xffffffu,
++                          dst[(unsigned long)y * dpr2 + x] & 0xffffffu);
++        }
++        ALOG("X3f: head 5 copy #%lld src/dst at x=%u:%s", (long long)nh, w / 2, ln);
++        ALOG("X3f: plane 1 B: CTL %08x STRIDE %08x POS %08x SIZE %08x SURF %08x OFFSET %08x BUF_CFG %08x; PIPESRC_B %08x; "
++             "DE_PIPE_IIR(B) %08x (bit31 underrun)", nvXeRd(0x71180), nvXeRd(0x71188), nvXeRd(0x7118c), nvXeRd(0x71190),
++             nvXeRd(0x7119c), nvXeRd(0x711a4), nvXeRd(0x7127c), nvXeRd(0x6101c), nvXeRd(0x44418));
++        struct XeGfxScanoutInfo si; bzero(&si, sizeof si); si.version = NVXE_ABI_VERSION; si.size = sizeof si;
++        const OSSymbol *sym = OSSymbol::withCStringNoCopy("xgGetScanoutInfo");
++        IOReturn sr = sym ? fb->callPlatformFunction(sym, false, &si, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
++        if (sym) sym->release();
++        if (sr == kIOReturnSuccess && si.ggtt && gDispMmioLen >= 0x1000000ull) {
++            static const unsigned pg[6] = { 0, 1, 63, 64, 65, 2024 };
++            char pl[400]; int po = 0;
++            for (unsigned k = 0; k < 6 && po < (int)sizeof pl - 60; k++) {
++                const uint64_t off = 0x800000ull + (((uint64_t)si.ggtt >> 12) + pg[k]) * 8ull;
++                if (off + 8 > gDispMmioLen) break;
++                const uint32_t lo = nvXeRd((uint32_t)off), hi = nvXeRd((uint32_t)off + 4);
++                const uint64_t pte = ((uint64_t)hi << 32) | lo;
++                po += snprintf(pl + po, sizeof pl - (size_t)po, " p%u %llx(%s)", pg[k], (unsigned long long)pte,
++                               (pte & ~0xfffull & 0xffffffffffull) == ((si.phys + (uint64_t)pg[k] * 4096ull) & 0xffffffffffull) ? "ok" : "MISMATCH");
++            }
++            ALOG("X3f: scanout ggtt %#x phys %#llx kva %p: PTEs%s", si.ggtt, (unsigned long long)si.phys, (void *)si.kva, pl);
++        } else
++            ALOG("X3f: scanout info 0x%x ggtt %#x, BAR map %llu bytes -- PTEs not read", sr, si.ggtt, (unsigned long long)gDispMmioLen);
++    }
++#endif
+     nvIopStat(&gIopTxnLastUs, &gIopTxnMaxUs, &gIopTxnSumUs, nvIopUsBetween(txnStart, mach_absolute_time()));
+     gIopLastTxnEnd = mach_absolute_time();
+     return kIOReturnSuccess;
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.6</string>
+-	<key>CFBundleVersion</key><string>0.1.6</string>
++	<key>CFBundleShortVersionString</key><string>0.1.7</string>
++	<key>CFBundleVersion</key><string>0.1.7</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

@@ -1,0 +1,81 @@
+diff -ru base-tree/kexts/NVRM/accel/nvrm-accel.cpp tree/kexts/NVRM/accel/nvrm-accel.cpp
+--- kexts/NVRM/accel/nvrm-accel.cpp	2026-12-15 22:26:29
++++ kexts/NVRM/accel/nvrm-accel.cpp	2026-12-15 22:59:52
+@@ -2439,6 +2439,12 @@
+    more than 0.5 s, and never again once the system starts to shut down or restart. */
+ static uint64_t gXeE2HoldUntil;		// mach_absolute_time() before which E2 does not signal early
+ static volatile int gXeE2Halt;		// system shutdown / restart under way
++// HP sleep-audit S1: system sleep under way (kIOMessageSystemWillSleep .. WillPowerOn).  The X3i head-5 worker writes
++// PLANE_SURF_1_B through the accelerator's own BAR0 mapping, outside XeGfx's xg_pm gate; it must not run while the
++// core suspends the GPU (display power wells off, then D3hot).
++static volatile SInt32 gXeSysSleep;
++static SInt64 gCntX3SleepSkip, gCntX3SleepWaitUs;
++static bool nvX3AsyncBusy(void);
+ static uint64_t gXeE2LastQueue;		// when the last compositor transaction was queued
+ static void nvXeE2Hold(unsigned ms, const char *why)
+ {
+@@ -2451,6 +2457,17 @@
+ }
+ static IOReturn nvXeE2PowerNote(void *, void *, UInt32 msg, IOService *, void *, vm_size_t)
+ {
++    if (msg == kIOMessageSystemWillSleep) {
++        // S1: close the head-5 gate, then let a copy already running finish (bounded: 500 ms) before the GPU goes down
++        __atomic_store_n(&gXeSysSleep, 1, __ATOMIC_RELEASE);
++        const uint64_t t0 = mach_absolute_time();
++        for (unsigned w = 0; nvX3AsyncBusy() && w < 500; w++) IOSleep(1);
++        { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns); gCntX3SleepWaitUs = (SInt64)(ns / 1000); }
++        ALOG("iop: system sleep -- head-5 worker gated (waited %lld us%s)", (long long)gCntX3SleepWaitUs,
++             nvX3AsyncBusy() ? ", STILL BUSY" : "");
++    } else if (msg == kIOMessageSystemWillPowerOn || msg == kIOMessageSystemHasPoweredOn) {
++        if (__atomic_exchange_n(&gXeSysSleep, 0, __ATOMIC_ACQ_REL)) ALOG("iop: system wake -- head-5 worker open");
++    }
+     if (msg == kIOMessageSystemWillPowerOff || msg == kIOMessageSystemWillRestart) {
+         gXeE2Halt = 1; gXeFlipRingRun = 0;
+         ALOG("iop: system %s -- E2 off for the rest of this boot", msg == kIOMessageSystemWillRestart ? "restart" : "power-off");
+@@ -6177,6 +6194,7 @@
+ static bool nvX3AsyncBusy(void) { return __atomic_load_n(&gX3Running, __ATOMIC_ACQUIRE) != 0; }
+ static void nvX3CopyOne(NVDisplayPipe *pipe, IOSurface *s)
+ {
++    if (__atomic_load_n(&gXeSysSleep, __ATOMIC_ACQUIRE)) { OSAddAtomic64(1, &gCntX3SleepSkip); return; }   // S1
+     NVAccel *a = NVAccel::gAccel;
+     unsigned head = 0;
+     IOService *fb = a ? a->pipeFramebuffer(pipe, &head) : nullptr;
+@@ -6235,7 +6253,7 @@
+             }
+     }
+     if (!nvXeFlushOff()) nvXeFlushRange(dst, (size_t)PH * (size_t)DP);
+-    if (gDispMmio) {   // X3h: the flip that makes pipe B (and its FBC) take the new pixels
++    if (gDispMmio && !__atomic_load_n(&gXeSysSleep, __ATOMIC_ACQUIRE)) {   // X3h (+S1: never once sleep began)
+         static int noSurf = -1;
+         if (noSurf < 0) { int x = 0; noSurf = (PE_parse_boot_argn("xegfxx3nosurfwrite", &x, sizeof x) && x) ? 1 : 0; }
+         if (!noSurf) { const uint32_t cur = nvXeRd(0x7119c); if (cur & ~0xfffu) { gDispMmio[0x7119c / 4] = cur; OSAddAtomic64(1, &gCntX3SurfWrites); } }
+@@ -6293,11 +6311,12 @@
+ }
+ static int nvX3StatText(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
+-    char b[256];
++    char b[320];
+     snprintf(b, sizeof b, "X3i async %s: queued %lld done %lld dropped %lld late %lld; work last %lld us max %lld us; copy last %lld us; "
+-             "surf rewrites %lld", nvX3AsyncOn() ? "on" : "off (xegfxx3sync)", (long long)gCntX3Queued, (long long)gCntX3Done,
++             "surf rewrites %lld; sleep skips %lld wait %lld us", nvX3AsyncOn() ? "on" : "off (xegfxx3sync)", (long long)gCntX3Queued, (long long)gCntX3Done,
+              (long long)gCntX3Dropped, (long long)gCntX3Late, (long long)gX3WorkLastUs, (long long)gX3WorkMaxUs,
+-             (long long)gIopCopyLastUs, (long long)gCntX3SurfWrites);
++             (long long)gIopCopyLastUs, (long long)gCntX3SurfWrites,
++             (long long)gCntX3SleepSkip, (long long)gCntX3SleepWaitUs);
+     return SYSCTL_OUT(req, b, strlen(b) + 1);
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xegfxaccel_x3, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, nvX3StatText, "A",
+diff -ru -x * base-tree/kexts/NVRM/accel/xe/Info.plist tree/kexts/NVRM/accel/xe/Info.plist
+--- kexts/NVRM/accel/xe/Info.plist	2026-12-15 22:26:29
++++ kexts/NVRM/accel/xe/Info.plist	2026-12-15 22:59:45
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.12</string>
+-	<key>CFBundleVersion</key><string>0.1.12</string>
++	<key>CFBundleShortVersionString</key><string>0.1.13</string>
++	<key>CFBundleVersion</key><string>0.1.13</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

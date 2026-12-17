@@ -1,0 +1,11 @@
+1ced241e47892e63d9afa34f56838957cf993a8ea267bf93e3920579f019c2a0  ./README.md
+015d87dbafe5fee783ed2cac9e21b890f548c8ac12c19f8341df16b5ab169f4b  ./install_touchpad_wake.py
+0e516b6112d6be528cff49e4fc11d55ef993bdf99c724b0cbeebae1013e13138  ./installed-backup/VoodooI2CHID.kext-1ba930b0/Contents/Info.plist
+1ba930b05d5c786b97353a63767fab090125d8d3e665443db4e07e46ab8b2e53  ./installed-backup/VoodooI2CHID.kext-1ba930b0/Contents/MacOS/VoodooI2CHID
+a006159ca0dd46d72df853d4b12892fb9bf38798049b71c7d7866c576ad972e8  ./installed-backup/VoodooI2CHID.kext-1ba930b0/Contents/_CodeSignature/CodeResources
+4f4387af011d660920f7cc435879583062f8fcd21b5f521bdd19bace8dd87bc2  ./kexts/VoodooI2CHID.kext/Contents/Info.plist
+df7d30919c6a13965080214f5e0022a7432940324ff59bd6924f01ddd157397e  ./kexts/VoodooI2CHID.kext/Contents/MacOS/VoodooI2CHID
+6686de10a28a2fe11b36cbb86dcbacc827cfc4ea116b4dabf1845e5aee629e9b  ./kexts/VoodooI2CHID.kext/Contents/_CodeSignature/CodeResources
+259b9daa3d837c5b0f7bc1c3d0d29a5235364d5ef45db6e6a4455277c5f17268  ./source/0001-hp-wake-contact-release.patch
+781a36e9dcef80a78c2620861a98ab18f6e9b922959faf1a943187a98ca0922e  ./source/build-vi2chid.sh
+850fdb4d77db06cb89f42aee2e8e866f8ca75b012e8872f3848febab6076dc73  ./tools/mtlog.py

@@ -1,0 +1,175 @@
+diff -ruN -x out display-x3q-build/XeGfxDisplay/Info.plist disp-066/XeGfxDisplay/Info.plist
+--- a/Info.plist	2026-12-16 01:26:33
++++ b/Info.plist	2026-12-16 01:38:17
+@@ -15,9 +15,9 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>0.6.6</string>
++	<string>0.7.0</string>
+ 	<key>CFBundleVersion</key>
+-	<string>0.6.6</string>
++	<string>0.7.0</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>XeGfxExtFramebuffer</key>
+diff -ruN -x out display-x3q-build/XeGfxDisplay/src/XeGfxExtDisplay.cpp disp-066/XeGfxDisplay/src/XeGfxExtDisplay.cpp
+--- a/src/XeGfxExtDisplay.cpp	2026-12-16 01:26:33
++++ b/src/XeGfxExtDisplay.cpp	2026-12-16 01:38:17
+@@ -24,7 +24,7 @@
+ #define detailedTimingModeID __reservedA[0]
+ #endif
+ 
+-#define XXLOG(fmt, ...) IOLog(XEGFX_DISPLAY_LOG_PREFIX "X3: " fmt "\n", ##__VA_ARGS__)
++#define XXLOG(fmt, ...) IOLog(XEGFX_DISPLAY_LOG_PREFIX "X3%s: " fmt "\n", fIdx >= 2 ? "/2" : "", ##__VA_ARGS__)	/* X4: "X3/2" = pipe C */
+ 
+ OSDefineMetaClassAndStructors(XeGfxExtFramebuffer, IOFramebuffer)
+ 
+@@ -120,13 +120,13 @@
+ }
+ 
+ bool
+-XeGfxExtFramebuffer::buildModes()
++XeGfxExtFramebuffer::buildModes(bool allowOffline)
+ {
+     struct XeGfxX3Info info;
+     bzero(&info, sizeof(info));
+     info.size = sizeof(info);
+     uint32_t rc = fX3->getInfo(fX3->ctx, &info);
+-    if (rc != XEGFX_OK || !info.connected || info.modeCount == 0) {
++    if (rc != XEGFX_OK || (!info.connected && !allowOffline) || info.modeCount == 0) {
+         XXLOG("getInfo 0x%x connected %u modes %u: nothing to drive", rc, info.connected, info.modeCount);
+         return false;
+     }
+@@ -156,6 +156,8 @@
+     fWidthMm = info.widthMm;
+     fHeightMm = info.heightMm;
+     fGen = info.reserved[0];   /* X3k */
++    if (allowOffline)
++        fOnline = info.connected != 0;   /* X4: the idle pipe C instance starts offline */
+     if ((!fWidthMm || !fHeightMm) && fEdidLen >= 128) {
+         fWidthMm = fEdid[21] * 10u;
+         fHeightMm = fEdid[22] * 10u;
+@@ -248,6 +250,13 @@
+     for (uint32_t i = 0; i < fModeCount; i++)
+         if (fModes[i].id == id)
+             return (int)i;
++    /*
++     * X4/X3q: IOGraphicsLib's own ID (0x80000000 + seed + index) for one of our unscaled rasters.  After a connect
++     * change on the controller WindowServer may restore a display to it; refusing it takes the display offline.
++     */
++    for (uint32_t i = 0; i < fNPlain; i++)
++        if (fPlainId[i] == id && fPlainBase[i] < fModeCount)
++            return (int)fPlainBase[i];
+     return -1;
+ }
+ 
+@@ -268,7 +277,8 @@
+         return;
+     /* the accelerator (X3 build) registers head 5 only after this: IOFramebuffer::start() has long returned */
+     self->setProperty("XeGfxL0Ready", kOSBooleanTrue);
+-    XXLOG("XeGfxL0Ready (head %u may be paired)", XEGFX_X3_HEAD);
++    IOLog(XEGFX_DISPLAY_LOG_PREFIX "X3%s: XeGfxL0Ready (head %u may be paired)\n", self->fIdx >= 2 ? "/2" : "",
++          4u + self->fIdx);
+ }
+ 
+ bool
+@@ -280,8 +290,12 @@
+     fLock = IOLockAlloc();
+     if (!fLock)
+         return false;
+-    if (!readKapi(provider) || !buildModes() || !allocScanout())
++    if (OSNumber *ix = OSDynamicCast(OSNumber, provider->getProperty("fb-index")))
++        fIdx = ix->unsigned32BitValue() == 2 ? 2 : 1;   /* X4 */
++    if (!readKapi(provider) || !buildModes(true) || !allocScanout())
+         return false;
++    XXLOG("fb-index %u, dependent index %u, accel head %u, %s at start", fIdx, fIdx, 4u + fIdx,
++          fOnline ? "online" : "offline");
+     (void)present("start");
+ 
+     setProperty("XeGfxDisplayVersion", "0.6-x3");
+@@ -299,7 +313,7 @@
+         setProperty("IOFBDependentIndex", 0ull, 32);
+     } else {
+         setProperty("IOFBDependentID", 0x5845474600000001ull, 64);
+-        setProperty("IOFBDependentIndex", 1ull, 32);
++        setProperty("IOFBDependentIndex", (unsigned long long)fIdx, 32);   /* X4: 1 (pipe B) or 2 (pipe C) */
+     }
+     fCurId = fModes[fCur].id;
+     publishScalerCaps();   /* X3r: kIOScaleCanRotate -> Rotation in System Settings */
+@@ -826,7 +840,7 @@
+         bzero(out, sizeof(*out));
+         out->version = XEGFX_M3D_SCANOUT_INFO_VERSION;
+         out->size = XEGFX_M3D_SCANOUT_INFO_BYTES;
+-        out->head = XEGFX_X3_HEAD;
++        out->head = 4u + fIdx;   /* X4: head 5 (pipe B) or 6 (pipe C) */
+         if (!fStarted || !fSoHandle || fCur < 0)
+             return kIOReturnNotReady;
+         /* the current mode's view of the one allocation: pitch and size follow the mode */
+@@ -928,13 +942,21 @@
+ IOReturn
+ XeGfxExtFramebuffer::setDetailedTimings(OSArray *array)
+ {
+-    uint32_t n = 0, offered = array ? array->getCount() : 0, rotated = 0;
++    uint32_t n = 0, offered = array ? array->getCount() : 0, rotated = 0, plain = 0;
+     for (uint32_t i = 0; i < offered && n < kMaxRotDT; i++) {
+         OSData *e = OSDynamicCast(OSData, array->getObject(i));
+         if (!e || e->getLength() < sizeof(IODetailedTimingInformationV2))
+             continue;
+         const IODetailedTimingInformationV2 *dt = (const IODetailedTimingInformationV2 *)e->getBytesNoCopy();
+         int base = -1; uint32_t rot = 0;
++        if (!(dt->horizontalScaled || dt->verticalScaled) && (dt->detailedTimingModeID & 0x80000000u) &&
++            plain < kMaxPlain && (base = baseForTiming(dt)) >= 0) {
++            fPlainId[plain] = (IODisplayModeID)dt->detailedTimingModeID;   /* X4/X3q */
++            fPlainBase[plain] = (uint8_t)base;
++            plain++;
++            continue;
++        }
++        base = -1;
+         if (!rotTimingOk(dt, &base, &rot, nullptr) || !(dt->horizontalScaled || dt->verticalScaled) ||
+             !dt->detailedTimingModeID || modeIndex((IODisplayModeID)dt->detailedTimingModeID) >= 0)
+             continue;   /* only scaler (rotated / same-size) timings become extra modes; plain rasters are our own modes */
+@@ -944,8 +966,10 @@
+         n++;
+     }
+     fNRotDT = n;
++    fNPlain = plain;
+     if (array) setProperty(kIOFBDetailedTimingsKey, array);
+-    XXLOG("setDetailedTimings: %u offered, %u scaler mode(s) kept (%u rotated)", offered, n, rotated);
++    XXLOG("setDetailedTimings: %u offered, %u scaler mode(s) kept (%u rotated), %u unscaled ID(s) mapped (X3q)", offered,
++          n, rotated, plain);
+     return kIOReturnSuccess;
+ }
+ 
+@@ -1041,6 +1065,7 @@
+             return;
+         }
+         fNRotDT = 0;
++        fNPlain = 0;
+         fRot = 0;
+         fCurId = fModes[fCur].id;
+         fPresentRc = 0xffffffffu;
+diff -ruN -x out display-x3q-build/XeGfxDisplay/src/XeGfxExtDisplay.h disp-066/XeGfxDisplay/src/XeGfxExtDisplay.h
+--- a/src/XeGfxExtDisplay.h	2026-12-16 01:26:33
++++ b/src/XeGfxExtDisplay.h	2026-12-16 01:38:05
+@@ -155,6 +155,11 @@
+     /* X3k hotplug: the core's connection state (getInfo connected / reserved[0] generation) and IOFramebuffer's
+      * connect-change interrupt (kIOFBConnectInterruptType), raised when it flips */
+     bool     fOnline = true;
++    uint32_t fIdx = 1;                      /* X4: the nub's fb-index: 1 = pipe B (head 5), 2 = pipe C (head 6) */
++    static const uint32_t kMaxPlain = 8;    /* X4/X3q: IOGraphicsLib's IDs for our own unscaled rasters */
++    IODisplayModeID fPlainId[kMaxPlain];
++    uint8_t  fPlainBase[kMaxPlain];
++    uint32_t fNPlain = 0;
+     uint32_t fGen = 0;
+     IOFBInterruptProc fConnProc = nullptr;
+     OSObject *fConnTarget = nullptr;
+@@ -191,7 +196,7 @@
+     thread_call_t  fL0Call = nullptr;
+ 
+     bool     readKapi(IOService *provider);
+-    bool     buildModes();
++    bool     buildModes(bool allowOffline = false);
+     bool     allocScanout();
+     uint32_t present(const char *why);
+     int      modeIndex(IODisplayModeID id) const;

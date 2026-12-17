@@ -1,0 +1,211 @@
+diff -ru -x b wifi-perf5g-go/itlwm/hal_iwx/ItlIwx.cpp wifi-perf5h-goap/itlwm/hal_iwx/ItlIwx.cpp
+--- wifi-perf5g-go/itlwm/hal_iwx/ItlIwx.cpp	2026-12-17 04:06:37
++++ wifi-perf5h-goap/itlwm/hal_iwx/ItlIwx.cpp	2026-12-17 04:32:32
+@@ -885,6 +885,10 @@
+ // STA + GO on two channels, firmware DYNAMIC_QUOTA schedules both). Off for the boot after a fault or a router trip.
+ static bool itlNekoGo;
+ static uint32_t itlNekoGoOffs, itlNekoGoReadds, itlNekoGoAddType, itlNekoGoAddCh;
++// wifiperf5h: the GO's start_ap steps (iwlmld order): link MODIFY_ALL, multicast station + queue, then (after the
++// broadcast station) the beacon template. Station 4 (channel 6's, unused while the GO runs) is the multicast one.
++static int itlNekoGoMcastGen = -1, itlNekoGoMcastQueue = -1;
++static uint32_t itlNekoGoStarts, itlNekoGoStartErr;
+ static const char *itlNekoGoWhy = "-";
+ static void itlNekoVarApply(uint32_t v);
+ static uint32_t itlNekoAwdlGroup[2];
+@@ -978,7 +982,7 @@
+              "other %u first %02x %02x %02x %02x %02x %02x %02x %02x; force bssid %d mcastport %d; awdl gdata %u/%u; "
+              "sta-remove baid removes %u errors %u skips %u, shared faults %u; "
+              "nekobssid %d: sessions %d, now %d (sets %u, clears %u, errors %u), ucast rx %u"
+-             "; nekogo %d (offs %u, last %s, readds %u; last add: mac type %u on ch %u)"
++             "; nekogo %d (offs %u, last %s, readds %u; last add: mac type %u on ch %u; start_ap %u err 0x%x mcast q %d)"
+              ,
+              itlAudit, !!(itlAudit & kItlAuditSleepGuard), !!(itlAudit & kItlAuditPollFix), !!(itlAudit & kItlAuditRxTrim),
+              !!(itlAudit & kItlAuditPsm), !!(itlAudit & kItlAuditPsmAwdl), !!(itlAudit & kItlAuditAspm),
+@@ -1008,7 +1012,8 @@
+              int(itlNekoBssidOn()),
+              int(itlNekoBssid.any()), int(itlNekoBssidApplied), itlNekoBssidSets, itlNekoBssidClears,
+              itlNekoBssidErrors, itlNekoRxUcast,
+-             int(itlNekoGo), itlNekoGoOffs, itlNekoGoWhy, itlNekoGoReadds, itlNekoGoAddType, itlNekoGoAddCh
++             int(itlNekoGo), itlNekoGoOffs, itlNekoGoWhy, itlNekoGoReadds, itlNekoGoAddType, itlNekoGoAddCh,
++             itlNekoGoStarts, itlNekoGoStartErr, itlNekoGoMcastQueue
+              );
+     OSString *str = OSString::withCString(text);
+     if (!str)
+@@ -1052,8 +1057,17 @@
+ static uint32_t itlFwFaultRestarts;
+ static inline void itlFwNoteRestart(unsigned site)
+ {
+-    if (ItlAWDL::isFaultRestartSite(site))
++    if (ItlAWDL::isFaultRestartSite(site)) {
+         ++itlFwFaultRestarts;
++        if (itlNekoVar == 12) {   // wifiperf5h: before the restart re-adds the listener (v5g did it a tick later)
++            itlNekoVarApply(9);
++            ++itlNekoGoOffs;
++            itlNekoGoWhy = "firmware fault";
++            itlNekoFaultUS = awdlUptimeUS();
++            itlNekoVarFaultMark = itlFwFaultRestarts;
++            itlNekoGuard.untilUS = itlNekoFaultUS + ItlNeko::Guard::kBackoffUS;
++        }
++    }
+     if (!itlFwCrashRec)
+         return;
+     if (site < 16)
+@@ -24150,7 +24164,7 @@
+     cmd.flags = htole16(0);                                  // 6 Mbit/s OFDM (index 0)
+     cmd.link_id = htole32(link);
+     cmd.tim_idx = htole32(uint32_t(tim));
+-    cmd.tim_size = htole32(4);
++    cmd.tim_size = htole32(0);   // wifiperf5h: v13 = btwt_offset (iwlmld: offset of an S1G TWT IE, none = 0)
+     return iwx_send_cmd_pdu(sc, IWX_BEACON_TEMPLATE_CMD, 0,   // legacy id, sent as LONG_GROUP narrow (as Linux)
+                             uint16_t(32 + n), &cmd);
+ }
+@@ -24238,7 +24252,7 @@
+         else
+             IEEE80211_ADDR_COPY(cmd.ibss_bssid_addr, awdlMldMacAddr[mac]);
+         ++awdlGo49Links;
+-        if (action == IWX_FW_CTXT_ACTION_MODIFY && active &&
++        if (!itlNekoGo && action == IWX_FW_CTXT_ACTION_MODIFY && active &&
+             (awdlGo49TemplGen != sc->sc_generation || memcmp(awdlGo49TemplAddr, awdlMldMacAddr[mac], 6))) {
+             const struct ieee80211_channel *gch = phy >= 0 && phy < IWX_NUM_PHY_CTX ? sc->sc_phyctxt[phy].channel : nullptr;
+             const unsigned gchan = gch ? ieee80211_chan2ieee(ic, gch) : 6U;
+@@ -25473,14 +25487,7 @@
+         const bool nosp = itlCfgArg("-itlfixdfs2nosp");
+         ++itlNekoVarReverts;
+         XYLog("%s: wifi-perf: nekovar %u reverted to 0 after a firmware fault\n", DEVNAME(sc), itlNekoVar);
+-        if (itlNekoVar == 12) {   // wifiperf5g: the GO goes; the restart re-adds the listener shared (= var 9)
+-            itlNekoVarApply(9);
+-            ++itlNekoGoOffs;
+-            itlNekoGoWhy = "firmware fault";
+-            itlNekoFaultUS = awdlUptimeUS();
+-            itlNekoVarFaultMark = itlFwFaultRestarts;
+-            itlNekoGuard.untilUS = itlNekoFaultUS + ItlNeko::Guard::kBackoffUS;
+-        } else if (itlNekoSharedVar(itlNekoVar)) {
++        if (itlNekoSharedVar(itlNekoVar)) {
+             // wifiperf5f: the shared variant stays armed; filter GRP for 60 s after each fault (the guard's back-off),
+             // and after the 3rd fault of the boot GRP only, no BSSID, no multicast port (wifiperf5e's fallback).
+             itlNekoFaultUS = awdlUptimeUS();
+@@ -26852,6 +26859,8 @@
+     }
+     if (!awdlSchedCh6Added || awdlSchedCh6Gen != gen || awdlStopping || sc->sc_ic.ic_state != IEEE80211_S_RUN)
+         return ECANCELED;
++    if (itlNekoGoMcastGen == gen)   // wifiperf5h
++        return EBUSY;
+     ++awdlCh6TxSetups;
+     struct iwx_add_sta_cmd cmd;
+     memset(&cmd, 0, sizeof(cmd));
+@@ -30106,6 +30115,55 @@
+             }
+         }
+     } setupScope(this, gen);
++    const bool goLink = itlNekoGo && iwx_use_mld_api(sc) && awdlMldMacTypeSent[kAwdlCoexMacId] == IWX_FW_MAC_TYPE_GO &&
++        awdlMldLinkGen == gen && awdlMldLinkPhy[kAwdlCoexMacId] >= 0;
++    if (goLink && itlNekoGoMcastGen != gen) {
++        // wifiperf5h: iwl_mld_start_ap_ibss: LINK_CONFIG MODIFY_ALL & ~(ACTIVE | EHT) (non-HE: HE_PARAMS dropped too,
++        // so BEACON_TIMING carries bi/DTIM for the first time), then the multicast station (<mac>, TID 0
++        // queue), then the broadcast one (below).
++        ++itlNekoGoStarts;
++        if (awdlCh6TxStaAdded && awdlCh6TxGen == gen) {
++            itlNekoGoStartErr = 0x10000000U;
++            return EBUSY;
++        }
++        int gerr = iwx_awdl_mld_link(sc, kAwdlCoexMacId, awdlMldLinkPhy[kAwdlCoexMacId], IWX_FW_CTXT_ACTION_MODIFY, 1,
++                                     IWX_LINK_CONTEXT_MODIFY_RATES_INFO | IWX_LINK_CONTEXT_MODIFY_PROTECT_FLAGS |
++                                     IWX_LINK_CONTEXT_MODIFY_QOS_PARAMS | IWX_LINK_CONTEXT_MODIFY_BEACON_TIMING |
++                                     IWX_LINK_CONTEXT_MODIFY_BSS_COLOR_DISABLE);
++        if (gen != sc->sc_generation)
++            return ECANCELED;
++        if (gerr) {
++            itlNekoGoStartErr = 0x20000000U | uint32_t(gerr);
++            return gerr;
++        }
++        struct iwx_add_sta_cmd mc;
++        memset(&mc, 0, sizeof(mc));
++        mc.sta_id = kAwdlCh6TxStaId;
++        mc.station_type = IWX_STA_MULTICAST;
++        mc.mac_id_n_color = htole32(IWX_FW_CMD_ID_AND_COLOR(kAwdlCoexMacId, 0));
++        static const uint8_t kMcastAddr[ETHER_ADDR_LEN] = {0x03, 0, 0, 0, 0, 0};
++        IEEE80211_ADDR_COPY(&mc.addr, kMcastAddr);
++        mc.tid_disable_tx = htole16(0xffff);
++        uint32_t mst = IWX_ADD_STA_SUCCESS;
++        gerr = iwx_awdl_sta_send(sc, 0, &mc, &mst);
++        if (gen != sc->sc_generation)
++            return ECANCELED;
++        if (!gerr && (mst & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS)
++            gerr = EIO;
++        if (gerr) {
++            itlNekoGoStartErr = 0x30000000U | uint32_t(gerr);
++            return gerr;
++        }
++        itlNekoGoMcastGen = gen;
++        const int mq = iwx_tvqm_enable_txq(sc, 0, 0, IWX_DEFAULT_QUEUE_SIZE, kAwdlCh6TxStaId);
++        if (gen != sc->sc_generation)
++            return ECANCELED;
++        if (mq < 0) {
++            itlNekoGoStartErr = 0x40000000U | uint32_t(-mq);
++            return -mq;   // the station stays; the listener's removal takes it (awdlCoexTxTeardown)
++        }
++        itlNekoGoMcastQueue = mq;
++    }
+     struct iwx_add_sta_cmd cmd;
+     memset(&cmd, 0, sizeof(cmd));
+     cmd.sta_id = IWX_MONITOR_STA_ID;
+@@ -30213,6 +30271,21 @@
+     awdlCoexTxPauseUntilUS = 0;
+     awdlCoexStuckStreak = 0;
+     awdlCoexTxStaAdded = true;
++    if (goLink && awdlGo49TemplGen != gen) {   // wifiperf5h: iwlmld sends it after start_ap (BSS_CHANGED_BEACON)
++        const struct ieee80211_channel *gch = sc->sc_phyctxt[awdlMldLinkPhy[kAwdlCoexMacId]].channel;
++        const int terr = awdlGo49SendTemplate(sc, kAwdlCoexMacId, awdlMldMacAddr[kAwdlCoexMacId],
++                                              uint8_t(gch ? ieee80211_chan2ieee(&sc->sc_ic, gch) : 149U));
++        if (gen != sc->sc_generation)
++            return ECANCELED;
++        if (terr) {
++            ++awdlGo49TemplErrors;
++            awdlGo49TemplLastErr = uint32_t(terr);
++        } else {
++            ++awdlGo49Templates;
++            awdlGo49TemplGen = gen;
++            memcpy(awdlGo49TemplAddr, awdlMldMacAddr[kAwdlCoexMacId], 6);
++        }
++    }
+     awdlCoexPublish();
+     return 0;
+ }
+@@ -30252,8 +30325,24 @@
+     awdlCoexTxHalted = false;
+     awdlCoexPendingSlot = -1;
+     awdlCoexQueue = -1;
++    int mcErr = 0;
++    if (itlNekoGoMcastGen == gen) {   // wifiperf5h: the GO's multicast station and queue, after the broadcast one
++        const int mf = iwx_flush_sta_tids(sc, kAwdlCh6TxStaId, 0xffff);
++        struct iwx_rm_sta_cmd mrm;
++        memset(&mrm, 0, sizeof(mrm));
++        mrm.sta_id = kAwdlCh6TxStaId;
++        mcErr = gen == sc->sc_generation ? iwx_awdl_sta_remove(sc, 0, &mrm) : 0;
++        if (gen != sc->sc_generation)
++            return 0;
++        if (!mf && !mcErr && itlNekoGoMcastQueue >= 0 && itlNekoGoMcastQueue < int(nitems(sc->txq)))
++            iwx_reset_tx_ring(sc, &sc->txq[itlNekoGoMcastQueue]);
++        mcErr = mf ? mf : mcErr;
++        itlNekoGoMcastGen = -1;
++        itlNekoGoMcastQueue = -1;
++        awdlGo49TemplGen = -1;
++    }
+     awdlCoexPublish();
+-    return flushErr ? flushErr : rmErr;
++    return flushErr ? flushErr : (rmErr ? rmErr : mcErr);
+ }
+ 
+ void ItlIwx::
+diff -ru -x b wifi-perf5g-go/tools/build.py wifi-perf5h-goap/tools/build.py
+--- wifi-perf5g-go/tools/build.py	2026-12-17 04:05:54
++++ wifi-perf5h-goap/tools/build.py	2026-12-17 04:32:32
+@@ -13,7 +13,7 @@
+ NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.0'
+ # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
+ TARGETS={
+-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf5g',skip=('macOS15','macOS14','macOS13')),
++    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf5h',skip=('macOS15','macOS14','macOS13')),
+     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.7.0-beta.4-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
+     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.7.0-beta.4-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),

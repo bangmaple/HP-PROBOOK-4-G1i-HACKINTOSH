@@ -1,0 +1,9 @@
+f658544c48e1e9b4332cc3dde7af34d1d7a73e39bb5d4002e141885607666920  ./README.md
+7c37c1bdd15d0dde91bb0f02c2303c59936f9e8c5f5602a05496b635361e69f8  ./bootarg-a2dpcheck.py
+1a30029afa2a3ecf06be66d0ec1e14589147ce7df545728263db96a94b3eeefa  ./capture-a2dp.sh
+1ca04e657581f5447bb6fe25fb725ffe4b17bfeac98cc6f774c7c174d741d866  ./install-bluetoolfixup.sh
+2a288565db22a8b46cfbf893a9bd2baa3ba8d32e184aa406f2ff52a487df2f85  ./kext/BlueToolFixup.kext/Contents/Info.plist
+1f59a3888be04dd8d5a4cc6d3c1148c5c1ffc90f84205f702a3c8bbb53f5700e  ./kext/BlueToolFixup.kext/Contents/MacOS/BlueToolFixup
+c58cc2511d74a13d4711bb32a0930335f1b456a4101f1f1066317e1205b261f4  ./optional-disable-aaceld.sh
+e70f38e718dd70c1c4c8f636ecfbb6457eff65340e47ef439e2da8f2e11645d0  ./source/9fa6e54-fast-connect-a2dp.patch
+6ab8eca1e347245164ff64c52cee906dc7f07347ed2080d3349bbb3ce3a67e7e  ./source/BrcmPatchRAM-2.7.3-eea2846-RELEASE.zip

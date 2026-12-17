@@ -1,0 +1,239 @@
+diff -ruN a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-15 23:00:24
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-15 23:00:24
+@@ -239,6 +239,7 @@
+ 
+ /* "xgDrmIoctl" (minor, cmd, user arg, int *errno): DRM for WindowServer, through XeGfxAccel's user client */
+ extern "C" int xg_display_kms_joiner_info(unsigned int *active, unsigned int *delta, unsigned int *gen);
++extern "C" int xg_display_audio_codec_wake(int enable);	/* hdmi-audio x3 */
+ extern "C" int xg_display_kms_plane_layout(int want, int *cur);
+ extern "C" int xg_display_kms_plane_layout2(int want, int *cur, unsigned int ccs_off, unsigned int ccs_pitch);
+ struct xg_pipe_colour;
+@@ -327,6 +328,13 @@
+ 		int err = xg_display_kms_joiner_info((unsigned int *)p1, (unsigned int *)p2, (unsigned int *)p3);
+ 		return (err == 0 ? kIOReturnSuccess : kIOReturnNotReady);
+ 	}
++	/* "xgAudioCodecWake" (enable 0/1): hdmi-audio x3 -- i915_audio_component_codec_wake_override for the HDA driver
++	 * (VoodooHDA vhda-lateprobe=3 holds it around its link reset, as Linux hda_intel_init_chip does).  Only after A1
++	 * (NVRAM xegfx-disp-audio >= 1) powered the codec; kIOReturnNotReady otherwise. */
++	if (name && name->isEqualTo("xgAudioCodecWake")) {
++		int err = xg_display_audio_codec_wake(p1 != nullptr);
++		return (err == 0 ? kIOReturnSuccess : kIOReturnNotReady);
++	}
+ 	/* "xgPlaneLayout" (int want, int *cur out): §32.16 -- the primary plane scans Tile4 (1) or linear (0) frames; want
+ 	 * < 0 only reads it.  A change re-commits the placeholder (plane-only) and re-reads the joiner delta. */
+ 	if (name && name->isEqualTo("xgPlaneLayout") && p2) {
+@@ -2709,13 +2717,14 @@
+ 					uint32_t aud = xg_nvram_u32("xegfx-disp-audio");
+ 					char kv[64];
+ 
+-					if (aud > 2)
+-						aud = 2;
++					if (aud > 3)	/* hdmi-audio x3: 3 = A2 + CDCLK held >= 2 x BCLK (A3) */
++						aud = 3;
+ 					if (aud >= 1) {
+ 						snprintf(kv, sizeof(kv), " compat.linuxkpi.i915_xegfx_audio=%u", aud);
+ 						strlcat(xg_env, kv, sizeof(xg_env));
+ 						IOLog("XeGfx: A%u display audio armed by NVRAM xegfx-disp-audio=%u (%s)\n", aud, aud,
+-						    aud == 1 ? "codec power" : "codec power + X1 audio + hw ELD");
++						    aud == 1 ? "codec power" : aud == 2 ? "codec power + X1/X3 audio + hw ELD" :
++						    "codec power + X1/X3 audio + hw ELD + cdclk >= 192 MHz");
+ 					}
+ 					if (gResident)
+ 						gResident->setProperty("XeGfxAudioLevel", (unsigned long long)aud, 32);
+diff -ruN a/gpu/xkpi/src/i915/xg_display_hook.c b/gpu/xkpi/src/i915/xg_display_hook.c
+--- a/gpu/xkpi/src/i915/xg_display_hook.c	2026-12-15 23:00:24
++++ b/gpu/xkpi/src/i915/xg_display_hook.c	2026-12-15 23:00:24
+@@ -2794,6 +2794,12 @@
+  *                 own intel_audio_codec_enable then sets AUDIO_OUTPUT_ENABLE and AUD_CONFIG), and the ELD i915
+  *                 computed is written to the hardware ELD buffer with ELD valid set (the i915 <= 6.1 hsw sequence).
+  *                 A commit refused with audio is retried without (the 743c6aac behaviour).
++ *   level 3 (A3, hdmi-audio x3): level 2, plus CDCLK held at >= 2 x BCLK (192 MHz) for the boot, the
++ *                 glk_force_audio_cdclk() commit (force_min_cdclk).  BSpec: "The CD clock frequency must be at least
++ *                 twice the frequency of the Azalia BCLK" (intel_audio_min_cdclk applies it only to a crtc with audio,
++ *                 so with the eDP alone this machine runs CDCLK 172.8 MHz, below the iDisp link's requirement).
++ * x3 also: the codec-wake pulse is repeated after each hardware ELD write (the audio commit may have raised CDCLK
++ * after the A1 pulse), and an X3 set_mode with audio rewrites the ELD (intel_audio_codec_enable invalidates it).
+  * Level 0 (NVRAM absent) runs none of this.  The HDA side is not here: an HDA driver must probe codec 2 after this.
+  */
+ #include <drm/drm_eld.h>
+@@ -2816,7 +2822,7 @@
+ 	if (gXgAudioLevel >= 0)
+ 		return (gXgAudioLevel);
+ 	getenv_int("compat.linuxkpi.i915_xegfx_audio", &level);
+-	if (level < 0 || level > 2)
++	if (level < 0 || level > 3)
+ 		level = 0;
+ 	gXgAudioLevel = level;
+ 	return (level);
+@@ -2851,6 +2857,56 @@
+ 	usleep_range(1000, 1500);
+ }
+ 
++/*
++ * A3 (hdmi-audio x3): glk_force_audio_cdclk(i915, true) without the GLK check: one internal atomic commit that sets
++ * the global cdclk state's force_min_cdclk to 2 x 96 MHz.  i915 then picks the next CDCLK step (MTL table: 192 MHz)
++ * and keeps it for later commits and across S0ix (global state).  Probe thread, no modeset locks held.
++ */
++static void
++xg_audio_force_cdclk(struct intel_display *display)
++{
++	struct drm_i915_private *i915 = to_i915(display->drm);
++	struct drm_modeset_acquire_ctx ctx;
++	struct drm_atomic_state *state;
++	struct intel_cdclk_state *cdclk_state;
++	struct intel_crtc *crtc;
++	unsigned int before = display->cdclk.hw.cdclk;
++	char line[160];
++	int ret;
++
++	crtc = intel_first_crtc(i915);
++	if (crtc == NULL)
++		return;
++	state = drm_atomic_state_alloc(display->drm);
++	if (state == NULL)
++		return;
++	drm_modeset_acquire_init(&ctx, 0);
++	state->acquire_ctx = &ctx;
++	to_intel_atomic_state(state)->internal = true;
++retry:
++	ret = drm_modeset_lock(&crtc->base.mutex, &ctx);
++	if (ret == 0) {
++		cdclk_state = intel_atomic_get_cdclk_state(to_intel_atomic_state(state));
++		if (IS_ERR(cdclk_state))
++			ret = PTR_ERR(cdclk_state);
++		else {
++			cdclk_state->force_min_cdclk = 2 * 96000;
++			ret = drm_atomic_commit(state);
++		}
++	}
++	if (ret == -EDEADLK) {
++		drm_atomic_state_clear(state);
++		drm_modeset_backoff(&ctx);
++		goto retry;
++	}
++	drm_atomic_state_put(state);
++	drm_modeset_drop_locks(&ctx);
++	drm_modeset_acquire_fini(&ctx);
++	snprintf(line, sizeof(line), "audio: A3 cdclk >= 192 MHz (2 x BCLK): %u -> %u kHz, commit %d", before,
++	    display->cdclk.hw.cdclk, ret);
++	xg_disp_line(display, line);
++}
++
+ /* A1: once, on the probe thread after the K2 commit (thread context, sleeping allowed) */
+ static void
+ xg_audio_power_up(struct intel_display *display)
+@@ -2859,6 +2915,8 @@
+ 
+ 	if (xg_display_audio_level() < 1 || gXgAudioPowered)
+ 		return;
++	if (xg_display_audio_level() >= 3)
++		xg_audio_force_cdclk(display);
+ 	xg_audio_regs_line(display, "A1 before");
+ 	gXgAudioWakeref = intel_display_power_get(i915, POWER_DOMAIN_AUDIO_PLAYBACK);
+ 	gXgAudioPowered = 1;
+@@ -2914,6 +2972,12 @@
+ 	n = xg_audio_write_hw_eld(display, cs);
+ 	if (n > 0)
+ 		gXgAudioEldBytes = n;
++	if (n > 0 && gXgAudioPowered) {
++		/* x3: wake the codec again now that its pin has presence + ELD (and CDCLK is >= 192 MHz with audio) */
++		mutex_lock(&display->audio.mutex);
++		xg_audio_codec_regs(display);
++		mutex_unlock(&display->audio.mutex);
++	}
+ 	snprintf(line, sizeof(line), "audio: A2 X1 transcoder %d hw ELD %d bytes (ELD size %d, ver %u, mnl %u, sads %u, "
+ 	    "spk 0x%02x, conn %s) AUD_PIN_ELD_CP_VLD 0x%08x AUD_CFG 0x%08x AUD_DIP_ELD_CTRL 0x%08x", (int)t, n,
+ 	    drm_eld_size(cs->eld), (unsigned)(cs->eld[DRM_ELD_VER] >> 3), (unsigned)drm_eld_mnl(cs->eld),
+@@ -2924,6 +2988,36 @@
+ 	xg_disp_line(display, line);
+ }
+ 
++/*
++ * hdmi-audio x3: i915_audio_component_codec_wake_override(enable) for the HDA driver, through XeGfxResident's
++ * callPlatformFunction("xgAudioCodecWake").  Linux holds the override on around the HDA controller reset so the display
++ * codec announces itself in STATESTS.  Only once A1 holds the audio power; -ENODEV otherwise.  Thread context.
++ */
++int
++xg_display_audio_codec_wake(int enable)
++{
++	struct intel_display *display = gXgKmsDisplay;
++	static int logged;
++	char line[96];
++
++	if (display == NULL || !gXgAudioPowered)
++		return (-ENODEV);
++	mutex_lock(&display->audio.mutex);
++	intel_de_rmw(display, HSW_AUD_CHICKENBIT, SKL_AUD_CODEC_WAKE_SIGNAL, 0);
++	usleep_range(1000, 1500);
++	if (enable) {
++		intel_de_rmw(display, HSW_AUD_CHICKENBIT, 0, SKL_AUD_CODEC_WAKE_SIGNAL);
++		usleep_range(1000, 1500);
++	}
++	mutex_unlock(&display->audio.mutex);
++	if (logged < 16) {
++		logged++;
++		snprintf(line, sizeof(line), "audio: codec wake override %s (HDA driver request)", enable ? "on" : "off");
++		xg_disp_line(display, line);
++	}
++	return (0);
++}
++
+ void
+ xg_display_audio_resume(void)
+ {
+@@ -3500,6 +3594,11 @@
+ 		drm_framebuffer_put(gXgX3Fb);
+ 		gXgX3Fb = fb;
+ 		gXgX3ModeCur = (int)n;
++		if (gXgAudioEldBytes > 0 && to_intel_crtc_state(gXgExtCrtc->base.state)->has_audio) {
++			/* x3: the audio commit invalidated the hardware ELD (hsw_audio_codec_enable); write it again */
++			xg_disp_line(display, "audio: A2 X3 set_mode: ELD rewritten for the new mode");
++			xg_audio_ext_eld(display, gXgExtCrtc);
++		}
+ 	} else {
+ 		/* back to the mode that worked, on its own placeholder */
+ 		const struct drm_display_mode *old = gXgX3Modes[gXgX3ModeCur];
+@@ -3641,6 +3740,7 @@
+ 	if (!live) {
+ 		const int ret = xg_kms_ext_off(display, crtc, conn);
+ 
++		gXgAudioEldBytes = 0;	/* X3k + audio: the pin's ELD went with the pipe (the disable cleared ELD valid) */
+ 		gXgX3Link = 0;
+ 		gXgX3Surf = 0;
+ 		gXgX3Gen++;
+@@ -3652,7 +3752,7 @@
+ 		struct drm_connector *dc = &conn->base;
+ 		struct drm_framebuffer *fb;
+ 		const struct drm_display_mode *m;
+-		int pick, n, ret, urep;
++		int pick, n, ret, urep, audio;
+ 		u64 t0;
+ 
+ 		mutex_lock(&dev->mode_config.mutex);
+@@ -3685,7 +3785,13 @@
+ 		urep = !READ_ONCE(gXgKmsCrtc->cpu_fifo_underrun_disabled);
+ 		xg_kms_ext_prepare(display, crtc);
+ 		t0 = ktime_get_ns();
+-		ret = xg_kms_ext_commit(display, crtc, conn, m, 0, fb);
++		/* X3k + audio (A2/A3): the replug commit asks for audio as the boot commit does; refused -> without */
++		audio = xg_display_audio_level() >= 2;
++		ret = xg_kms_ext_commit(display, crtc, conn, m, audio, fb);
++		if (ret != 0 && audio) {
++			audio = 0;
++			ret = xg_kms_ext_commit(display, crtc, conn, m, 0, fb);
++		}
+ 		if (ret == 0 && xg_kms_ext_health(display, crtc, (ktime_get_ns() - t0) / 1000, urep) != 0) {
+ 			(void)xg_kms_ext_off(display, crtc, conn);
+ 			ret = -EIO;
+@@ -3700,6 +3806,10 @@
+ 			gXgX3HpRetryAt = 0;
+ 			gXgX3Gen++;
+ 			xg_kms_update_joiner();
++			if (audio && to_intel_crtc_state(crtc->base.state)->has_audio) {
++				xg_disp_line(display, "audio: A2 X3k replug: ELD written for the new monitor");
++				xg_audio_ext_eld(display, crtc);	/* hardware ELD + codec wake pulse (x3) */
++			}
+ 		} else {
+ 			drm_framebuffer_put(fb);
+ 			gXgX3HpRetryAt = (int)gXgX3HpTicks + 5;

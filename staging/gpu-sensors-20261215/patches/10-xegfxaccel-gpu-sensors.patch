@@ -1,0 +1,313 @@
+--- kexts/NVRM/accel/nvrm-accel.cpp
++++ kexts/NVRM/accel/nvrm-accel.cpp
+@@ -679,6 +679,266 @@
+ static bool nvXeFBReady(IOService *fb)
+ {
+     return nvXeIsKmsFB(fb) && nvXePropTrue(fb, "XeGfxFbReady");
++}
++#endif
++
++#ifdef NMX_XEGFX
++// ---------------------------------------------------------------------------------------------------------------------
++// GS1 (gpu-sensors-20261215): GPU clock, utilization, temperature and power in this accelerator's PerformanceStatistics,
++// the dictionary iStat Menus (com.bjango.istatmenus.daemon, BBRStatisticsGPU) and Activity Monitor read from every
++// IOAccelerator.  iStat 7.50 reads these keys (disassembly, README): "Device Utilization % at cur p-state",
++// "GPU Core Utilization" (/1e7), "Device Utilization %", "Core Clock(MHz)", "Memory Clock(MHz)", "Fan Speed(%)",
++// "Fan Speed(RPM)", "Total Power(W)", "Temperature(C)"; a value of 0 is ignored.
++//
++// IOAccelStatistics2::init sets PerformanceStatistics on the accelerator once, as an OSSerializer that builds the
++// dictionary on every read (and resets the family's per-sample counters).  GS1 replaces that property with its own
++// OSSerializer which runs the family's serializer into a scratch XML OSSerialize, unserializes it, adds the keys below
++// and serializes the result: no IOAccelStatistics2 vtable or layout is needed.  The family's serializer stays retained
++// for the boot and is put back in stop().
++//
++// Sources, all read-only (no register or MSR is written):
++//   clock        GT MMIO 0xc60 MTL_MIRROR_TARGET_WP1 bits 8:0 x 50/3 MHz (i915 __read_cagf for IP 12.70+; no forcewake,
++//                0 while the GT is in RC6), through the BAR0 map start() already keeps (nvXeRd, watchdog-recorded)
++//   utilization  GT MMIO 0x138108 GEN6_GT_GFX_RC6 residency (1.28 us units, 32 bit, no forcewake): 100 - RC6 % over the
++//                interval between two reads (>= 250 ms; shorter intervals reuse the last value).  This is "GT awake",
++//                what intel_gpu_top shows as 100 - RC6, not per-engine busyness.  Published only once the counter moved.
++//   temperature  MCHBAR (host bridge 0:0.0 config 0x48) + 0x5980 PP1_TEMPERATURE bits 7:0 (graphics plane, deg C), used
++//                only if MCHBAR + 0x5978 PKG_TEMPERATURE agrees with the package MSR within 8 C and 0x5938 equals
++//                MSR 0x606's power unit; otherwise the package temperature from MSR 0x1B1 / 0x1A2 (TjMax - readout)
++//   power        MSR 0x641 PP1_ENERGY_STATUS delta x MSR 0x606 energy unit (the source SMCProcessor uses for PCPG),
++//                rounded to whole W (OSNumber has no fractions; a 0 W sample is not published)
++// Off switches: boot-arg -xegfxaccelnosensors (the wrapper is never installed) or sysctl debug.xegfxaccel_gpu_sensors=0
++// (the wrapper passes the family's dictionary through unchanged).  Diagnostics: debug.xegfxaccel_gpu_sensors_status.
++// ---------------------------------------------------------------------------------------------------------------------
++#include <libkern/c++/OSSerialize.h>
++#include <libkern/c++/OSUnserialize.h>
++#include <IOKit/IOLocks.h>
++
++static uint64_t gGsMmioLen;                  // length of the BAR0 map behind gDispMmio (set in start())
++static int gGsEnable = 1;                    // debug.xegfxaccel_gpu_sensors
++static OSSerializer *gGsOrig;                // the family's PerformanceStatistics serializer (retained for the boot)
++static OSSerializer *gGsMine;
++static IOLock *gGsLock;                      // the sample state below
++static volatile uint32_t *gGsMch;            // MCHBAR + 0x5000, one page, read-only uncached; null unless validated
++static IOMemoryMap *gGsMchMap;
++static int gGsMchState;                      // 0 not tried, 1 PP1 used, -1 no host bridge, -2 MCHBAR off, -3 map, -4 sanity
++static uint32_t gGsMchPkg0, gGsMchPp10, gGsMsrPkg0, gGsMchUnit0;   // the values the sanity check saw
++static uint64_t gGsT0;                       // mach_absolute_time of the last utilization/power sample
++static uint32_t gGsRc60, gGsE0;              // RC6 counter and PP1 energy counter at gGsT0
++static int gGsUtil = -1;                     // last utilization %, -1 = none yet
++static int gGsPowerMw = -1;                  // last PP1 power, mW, -1 = none yet
++static bool gGsRc6Moved;                     // the RC6 counter has advanced at least once (else RC6 is off: no %)
++static SInt64 gGsReads, gGsRoundTripFail;
++
++static inline uint64_t gsRdmsr(uint32_t msr)
++{
++    uint32_t lo, hi;
++    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
++    return ((uint64_t)hi << 32) | lo;
++}
++static uint32_t gsTjMax(void)
++{
++    const uint32_t t = (uint32_t)(gsRdmsr(0x1A2) >> 16) & 0xFF;   // MSR_TEMPERATURE_TARGET
++    return (t >= 70 && t <= 125) ? t : 100;
++}
++static int gsPkgTempMsr(void)                // IA32_PACKAGE_THERM_STATUS digital readout below TjMax
++{
++    const uint32_t ro = (uint32_t)(gsRdmsr(0x1B1) >> 16) & 0x7F;
++    return (int)gsTjMax() - (int)ro;
++}
++static uint32_t gsGtRd(uint32_t off)         // a GT register in the BAR0 map, 0xFFFFFFFF if unmapped / out of range
++{
++    if (!gDispMmio || (uint64_t)off + 4 > gGsMmioLen) return 0xFFFFFFFFu;
++    return nvXeRd(off);
++}
++static int gsActMhz(void)                    // -1 = unreadable (BAR in D3 reads all ones)
++{
++    const uint32_t v = gsGtRd(0xc60);
++    if (v == 0xFFFFFFFFu) return -1;
++    return (int)(((v & 0x1FF) * 50 + 1) / 3);
++}
++static int gsGpuTemp(const char **src)
++{
++    if (gGsMch) {
++        const int pp1 = (int)(gGsMch[0x980 / 4] & 0xFF);
++        if (pp1 >= 15 && pp1 <= 115) { *src = "mchbar-pp1"; return pp1; }
++    }
++    *src = "msr-package";
++    return gsPkgTempMsr();
++}
++
++// MCHBAR from the host bridge (0:0.0, config 0x48/0x4C, bit 0 = enable), the way HWPFix reaches MCHBAR + 0x59A0
++static void gsMchbarSetup(IOService *gpu)
++{
++    gGsMchState = -1;
++    IORegistryEntry *bus = gpu ? gpu->getParentEntry(gIOServicePlane) : nullptr;
++    OSIterator *it = bus ? bus->getChildIterator(gIOServicePlane) : nullptr;
++    IOPCIDevice *hb = nullptr;
++    if (it) {
++        while (OSObject *o = it->getNextObject()) {
++            IOPCIDevice *d = OSDynamicCast(IOPCIDevice, o);
++            if (d && d->getBusNumber() == 0 && d->getDeviceNumber() == 0 && d->getFunctionNumber() == 0
++                && d->configRead16(kIOPCIConfigVendorID) == 0x8086 && (d->configRead32(0x08) >> 24) == 0x06) {
++                hb = d; hb->retain(); break;
++            }
++        }
++        it->release();
++    }
++    if (!hb) { ALOG("GS1: no host bridge 0:0.0 beside the GPU: temperature from the package MSR"); return; }
++    const uint64_t mch = ((uint64_t)hb->configRead32(0x4C) << 32) | hb->configRead32(0x48);
++    hb->release();
++    if (!(mch & 1)) { gGsMchState = -2; ALOG("GS1: MCHBAR disabled (0x%llx): temperature from the package MSR", mch); return; }
++    const uint64_t base = mch & 0x3FFFFFE0000ULL;
++    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)(base + 0x5000), 0x1000, kIODirectionIn);
++    IOMemoryMap *map = md ? md->map(kIOMapInhibitCache | kIOMapReadOnly) : nullptr;
++    if (md) md->release();
++    if (!map) { gGsMchState = -3; ALOG("GS1: MCHBAR page 0x%llx did not map: temperature from the package MSR", base + 0x5000); return; }
++    volatile uint32_t *m = (volatile uint32_t *)map->getVirtualAddress();
++    gGsMchUnit0 = m[0x938 / 4];               // PACKAGE_POWER_SKU_UNIT mirror of MSR 0x606
++    gGsMchPkg0 = m[0x978 / 4] & 0xFF;         // PKG_TEMPERATURE
++    gGsMchPp10 = m[0x980 / 4] & 0xFF;         // PP1_TEMPERATURE
++    const int msrPkg = gsPkgTempMsr();
++    gGsMsrPkg0 = (uint32_t)msrPkg;
++    const int d = (int)gGsMchPkg0 - msrPkg;
++    const bool unitOk = (gGsMchUnit0 & 0xF) == ((uint32_t)gsRdmsr(0x606) & 0xF) && gGsMchUnit0 != 0xFFFFFFFFu;
++    if (unitOk && d >= -8 && d <= 8 && gGsMchPp10 >= 15 && gGsMchPp10 <= 115) {
++        gGsMchMap = map; gGsMch = m; gGsMchState = 1;
++        ALOG("GS1: MCHBAR 0x%llx: PKG_TEMPERATURE %u C (MSR %d C), PP1_TEMPERATURE %u C: GPU temperature from PP1",
++             base, gGsMchPkg0, msrPkg, gGsMchPp10);
++    } else {
++        map->release(); gGsMchState = -4;
++        ALOG("GS1: MCHBAR sanity failed (unit 0x%x, PKG %u C vs MSR %d C, PP1 %u C): temperature from the package MSR",
++             gGsMchUnit0, gGsMchPkg0, msrPkg, gGsMchPp10);
++    }
++}
++
++// utilization and PP1 power over the interval since the last sample (interval >= 250 ms, else the last values)
++static void gsSample(void)
++{
++    const uint64_t now = mach_absolute_time();
++    const uint32_t rc6 = gsGtRd(0x138108);
++    const uint32_t e = (uint32_t)gsRdmsr(0x641);
++    IOLockLock(gGsLock);
++    uint64_t dtNs = 0;
++    if (gGsT0) absolutetime_to_nanoseconds(now - gGsT0, &dtNs);
++    if (!gGsT0 || dtNs > 60ULL * 1000000000ULL) {          // first read, or stale: just take a reference point
++        gGsT0 = now; gGsRc60 = rc6; gGsE0 = e;
++    } else if (dtNs >= 250ULL * 1000000ULL) {
++        if (rc6 != 0xFFFFFFFFu && gGsRc60 != 0xFFFFFFFFu) {
++            const uint64_t rc6Ns = (uint64_t)(uint32_t)(rc6 - gGsRc60) * 1280ULL;
++            if (rc6 != gGsRc60) gGsRc6Moved = true;
++            if (gGsRc6Moved) {
++                const uint64_t idle = rc6Ns > dtNs ? dtNs : rc6Ns;
++                gGsUtil = (int)(((dtNs - idle) * 100ULL + dtNs / 2) / dtNs);
++            }
++        }
++        const uint32_t eu = (uint32_t)(gsRdmsr(0x606) >> 8) & 0x1F;   // energy unit 1/2^eu J
++        const uint64_t dE = (uint64_t)(uint32_t)(e - gGsE0);           // 32-bit counter, wraps
++        // uJ = dE * 1e6 / 2^eu (< 2^63 for any 32-bit delta); mW = uJ * 1000 / dt_us
++        const uint64_t uJ = (dE * 1000000ULL) >> eu, dtUs = dtNs / 1000;
++        gGsPowerMw = dtUs ? (int)((uJ * 1000ULL) / dtUs) : gGsPowerMw;
++        gGsT0 = now; gGsRc60 = rc6; gGsE0 = e;
++    }
++    IOLockUnlock(gGsLock);
++}
++
++static void gsAddKeys(OSDictionary *d)
++{
++    gsSample();
++    const char *src = "";
++    const int act = gsActMhz(), temp = gsGpuTemp(&src);
++    IOLockLock(gGsLock);
++    const int util = gGsUtil, pmw = gGsPowerMw;
++    IOLockUnlock(gGsLock);
++    auto put = [d](const char *k, int v) {
++        if (OSNumber *n = OSNumber::withNumber((unsigned long long)(v < 0 ? 0 : v), 32)) { d->setObject(k, n); n->release(); }
++    };
++    if (util >= 0) put("Device Utilization %", util > 100 ? 100 : util);
++    if (act >= 0) put("Core Clock(MHz)", act);
++    if (temp > 0 && temp < 125) put("Temperature(C)", temp);
++    if (pmw >= 0 && pmw < 200000) put("Total Power(W)", (pmw + 500) / 1000);
++}
++
++static bool gsSerialize(void *, void *, OSSerialize *s)
++{
++    OSSerializer *orig = gGsOrig;
++    if (!orig) return false;
++    if (!gGsEnable) return orig->serialize(s);
++    OSAddAtomic64(1, &gGsReads);
++    OSSerialize *tmp = OSSerialize::withCapacity(8192);
++    OSDictionary *d = nullptr;
++    if (tmp) {
++        if (orig->serialize(tmp)) {
++            OSObject *o = OSUnserializeXML(tmp->text());
++            d = OSDynamicCast(OSDictionary, o);
++            if (!d && o) o->release();
++        }
++        tmp->release();
++    }
++    if (!d) {   // keep the family's own answer (its counters were already reset by the read above, as for any reader)
++        OSAddAtomic64(1, &gGsRoundTripFail);
++        d = OSDictionary::withCapacity(4);
++        if (!d) return false;
++    }
++    gsAddKeys(d);
++    const bool ok = d->serialize(s);
++    d->release();
++    return ok;
++}
++
++static int gsStatusText SYSCTL_HANDLER_ARGS
++{
++    char b[512];
++    const char *src = "";
++    if (!gGsLock) {
++        snprintf(b, sizeof b, "GS1 not installed (boot-arg -xegfxaccelnosensors, or the accelerator did not start)");
++        return SYSCTL_OUT(req, b, strlen(b) + 1);
++    }
++    const int act = gsActMhz(), temp = gsGpuTemp(&src), pkg = gsPkgTempMsr();
++    const uint32_t rc6 = gsGtRd(0x138108);
++    IOLockLock(gGsLock);
++    const int util = gGsUtil, pmw = gGsPowerMw; const bool moved = gGsRc6Moved;
++    IOLockUnlock(gGsLock);
++    int pkgM = -1, pp0 = -1, pp1 = -1;
++    if (gGsMch) { pkgM = (int)(gGsMch[0x978 / 4] & 0xFF); pp0 = (int)(gGsMch[0x97C / 4] & 0xFF); pp1 = (int)(gGsMch[0x980 / 4] & 0xFF); }
++    snprintf(b, sizeof b, "GS1 enable %d wrapped %d reads %lld roundtrip_fail %lld | clock %d MHz (0xc60) | util %d %% "
++             "(rc6 0x%08x moved %d) | temp %d C from %s; msr package %d C tjmax %u | mchbar state %d (boot: unit 0x%x pkg %u "
++             "msr %u pp1 %u) now pkg %d pp0 %d pp1 %d | pp1 power %d mW",
++             gGsEnable, gGsMine ? 1 : 0, gGsReads, gGsRoundTripFail, act, util, rc6, moved ? 1 : 0, temp, src, pkg,
++             gsTjMax(), gGsMchState, gGsMchUnit0, gGsMchPkg0, gGsMsrPkg0, gGsMchPp10, pkgM, pp0, pp1, pmw);
++    return SYSCTL_OUT(req, b, strlen(b) + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, xegfxaccel_gpu_sensors_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
++            gsStatusText, "A", "GS1: GPU clock / utilization / temperature / power added to PerformanceStatistics");
++SYSCTL_INT(_debug, OID_AUTO, xegfxaccel_gpu_sensors, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gGsEnable, 0,
++           "GS1: 1 = add GPU sensor keys to PerformanceStatistics (default), 0 = the family's dictionary unchanged");
++
++static void gsInstall(IOService *accel, IOService *gpu)
++{
++    int off = 0;
++    if (PE_parse_boot_argn("-xegfxaccelnosensors", &off, sizeof off)) { ALOG("XeGfxAccel GS1: off (-xegfxaccelnosensors)"); return; }
++    if (gGsMine || !accel) return;
++    OSSerializer *orig = OSDynamicCast(OSSerializer, accel->getProperty("PerformanceStatistics"));
++    if (!orig) { ALOG("XeGfxAccel GS1: PerformanceStatistics is not an OSSerializer here: GPU sensors not added"); return; }
++    gGsLock = IOLockAlloc();
++    if (!gGsLock) return;
++    gsMchbarSetup(gpu);
++    OSSerializer *mine = OSSerializer::forTarget(nullptr, &gsSerialize, nullptr);
++    if (!mine) { ALOG("XeGfxAccel GS1: OSSerializer::forTarget failed"); return; }
++    orig->retain(); gGsOrig = orig;              // kept for the boot: a reader may still hold our serializer
++    gGsMine = mine;
++    accel->setProperty("PerformanceStatistics", mine);
++    sysctl_register_oid(&sysctl__debug_xegfxaccel_gpu_sensors);
++    sysctl_register_oid(&sysctl__debug_xegfxaccel_gpu_sensors_status);
++    ALOG("XeGfxAccel GS1: PerformanceStatistics now adds Device Utilization %%, Core Clock(MHz), Temperature(C), "
++         "Total Power(W) (BAR0 map 0x%llx, MCHBAR state %d, clock %d MHz)", gGsMmioLen, gGsMchState, gsActMhz());
++}
++static void gsUninstall(IOService *accel)
++{
++    if (!gGsMine || !gGsOrig || !accel) return;
++    accel->setProperty("PerformanceStatistics", gGsOrig);   // gGsOrig / gGsMine stay alive: never released
++    sysctl_unregister_oid(&sysctl__debug_xegfxaccel_gpu_sensors);
++    sysctl_unregister_oid(&sysctl__debug_xegfxaccel_gpu_sensors_status);
+ }
+ #endif
+ 
+@@ -1469,6 +1729,7 @@
+                 IOMemoryMap *map = bar ? bar->map(kIOMapInhibitCache) : nullptr;
+                 if (map && map->getLength() >= 0x71000) {
+                     gDispMmio = (volatile uint32_t *)map->getVirtualAddress();
++                    gGsMmioLen = map->getLength();   // GS1: GT registers 0xc60 / 0x138108 live in the same BAR
+                     ALOG("display MMIO %p: frames are copied right after the panel's vblank", gDispMmio);
+                 } else {
+                     if (map) map->release();
+@@ -1485,6 +1746,7 @@
+             // composites here once debug.xegfxaccelfb=1 registered it; frames reach the panel through the CPU copy path
+             nvaccelInstallSysctl();
+             gNvHeadless = 0;
++            gsInstall(this, fPCI);   // GS1: GPU sensors in PerformanceStatistics (iStat Menus, Activity Monitor)
+             ALOG("Intel accelerator over XeGfx: watching for NMIntelFB / XeGfxFramebuffer (head 4); register with sysctl debug.xegfxaccelfb=1");
+             if (OSDictionary *im = serviceMatching("NMIntelFB")) {
+                 fIntelNote = addMatchingNotification(gIOFirstPublishNotification, im, &NVAccel::fbPublished, this, nullptr, 0);
+@@ -1552,7 +1814,13 @@
+         }
+         return r;
+     }
+-    virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE { ALOG("stop"); IOGraphicsAccelerator2::stop(provider); }
++    virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE {
++        ALOG("stop");
++#ifdef NMX_XEGFX
++        gsUninstall(this);
++#endif
++        IOGraphicsAccelerator2::stop(provider);
++    }
+     virtual IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE;
+ };
+ OSDefineMetaClassAndStructors(NVAccel, IOGraphicsAccelerator2)
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.1</string>
+-	<key>CFBundleVersion</key><string>0.1.1</string>
++	<key>CFBundleShortVersionString</key><string>0.1.2</string>
++	<key>CFBundleVersion</key><string>0.1.2</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

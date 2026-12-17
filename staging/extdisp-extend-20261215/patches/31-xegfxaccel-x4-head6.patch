@@ -1,0 +1,291 @@
+--- kexts/NVRM/accel/nvrm-accel.cpp
++++ kexts/NVRM/accel/nvrm-accel.cpp
+@@ -132,9 +132,12 @@
+ #endif
+ // 4 NVIDIA heads (nvfbheads=4) + 1 for an Intel built-in panel (NMIntelFB, IOFBDependentIndex 4): WindowServer composites
+ // that panel on the NVIDIA card and the display-pipe copy path below writes each frame into the Intel scan-out surface.
+-static const unsigned kNvMaxFB = 6;   // X3 (extdisp-extend): head 5 = XeGfxDisplay's external XeGfxExtFramebuffer
++static const unsigned kNvMaxFB = 7;   // X3 (extdisp-extend): head 5 = XeGfxDisplay's external XeGfxExtFramebuffer; X4: head 6 = the second
+ static const unsigned kNvCfgMaxFB = 5; // what populateAccelConfig has always told the family (unchanged by X3)
+ static const unsigned kNvExtHead = 5;  // X3: the external display's head (only the XeGfx build ever fills it)
++static const unsigned kNvExtHead2 = 6; // X4 (NVRAM xegfx-disp-ext=3): the second external display (IOFBDependentIndex 2, pipe C)
++static inline bool nvIsExtHead(unsigned h) { return h == kNvExtHead || h == kNvExtHead2; }
++static inline uint32_t nvExtSurfReg(unsigned h) { return h == kNvExtHead2 ? 0x7219cu : 0x7119cu; }   // PLANE_SURF_1_B / _C
+ static unsigned gNvHeadsPublished = 0, gNvHeadsRegistered = 0;
+ static volatile SInt32 gNvPipesMade = 0;   // §32.20: display pipes made by newDisplayPipe (ours and the family's)
+ static unsigned gNvHeadsPiped = 0;
+@@ -1193,15 +1196,18 @@
+                      newService->getName(), noacc);
+                 return true;
+             }
+-            newService->retain();
+-            if (OSCompareAndSwapPtr(nullptr, newService, (void *volatile *)&me->fFBs[kNvExtHead])) {
+-                OSBitOrAtomic(1u << kNvExtHead, &gNvHeadsPublished);
++            unsigned eh = kNvExtHead;   // X4: IOFBDependentIndex 2 (pipe C) is head 6
++            if (OSNumber *dn = OSDynamicCast(OSNumber, newService->getProperty("IOFBDependentIndex")))
++                if (dn->unsigned32BitValue() == 2) eh = kNvExtHead2;
++            newService->retain();
++            if (OSCompareAndSwapPtr(nullptr, newService, (void *volatile *)&me->fFBs[eh])) {
++                OSBitOrAtomic(1u << eh, &gNvHeadsPublished);
+                 ALOG("%s: XeGfxExtFramebuffer slotted as head %u (registered with head 4%s)", newService->getName(),
+-                     kNvExtHead, gNvAccelArmed ? "; published AFTER the arm: debug.xegfxaccelfb=1 registers it, "
++                     eh, gNvAccelArmed ? "; published AFTER the arm: debug.xegfxaccelfb=1 registers it, "
+                      "WindowServer composites it after a logout" : "");
+             } else {
+                 newService->release();
+-                ALOG("%s: XeGfxExtFramebuffer DUPLICATE -- the first keeps head %u", newService->getName(), kNvExtHead);
++                ALOG("%s: XeGfxExtFramebuffer DUPLICATE -- the first keeps head %u", newService->getName(), eh);
+             }
+             return true;
+         }
+@@ -2049,7 +2055,7 @@
+     // iop_ok_h5 0).  So head 5 now gets the same kind of resource as head 4: a vidmem over the external display's own
+     // scanout (phys/kva from XeGfxExtFramebuffer's xgGetScanoutInfo).  Frames still reach it only by the copy path
+     // below (head 5 never flips, never writes PLANE_SURF_1_A).  Boot-arg xegfxx3cpuonly=1 restores the X3/X3b NULL.
+-    if (head == kNvExtHead && ret == kIOReturnSuccess) {
++    if (nvIsExtHead(head) && ret == kIOReturnSuccess) {
+         int cpuonly = 0;
+         if (PE_parse_boot_argn("xegfxx3cpuonly", &cpuonly, sizeof cpuonly) && cpuonly) r.phys = 0;
+     }
+@@ -3837,7 +3843,8 @@
+ #ifdef NMX_XEGFX
+ static bool nvX3AsyncOn(void);
+ static bool nvX3AsyncBusy(void);
+-static bool nvX3AsyncQueue(NVDisplayPipe *pipe, IOSurface *s);
++static bool nvX3AsyncBusyH(unsigned head);
++static bool nvX3AsyncQueue(NVDisplayPipe *pipe, IOSurface *s, unsigned head);
+ #endif
+ bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
+ {
+@@ -3847,7 +3854,7 @@
+     if (nvX3AsyncOn()) {
+         unsigned h = 0;
+         NVAccel *a = NVAccel::gAccel;
+-        if (a && a->pipeFramebuffer(this, &h) && h == kNvExtHead) return gNvIop != 0 && !nvX3AsyncBusy();
++        if (a && a->pipeFramebuffer(this, &h) && nvIsExtHead(h)) return gNvIop != 0 && !nvX3AsyncBusyH(h);
+     }
+ #endif
+     return gNvIop != 0 && !nvAccelIopAsyncBusy(this) && !nvAccelXeFlipBusy();
+@@ -3993,7 +4000,7 @@
+     unsigned head = 0;
+     IOService *fb = a ? a->pipeFramebuffer(this, &head) : nullptr;
+     // §37.28: the colour state goes to pipe A's LUTs; X3: the external display's (head 5) never does
+-    if (head != kNvExtHead || !fb) nvIopColourNote(txn);
++    if (!nvIsExtHead(head) || !fb) nvIopColourNote(txn);
+     if (!fb) NVIOP_FAIL(kIOReturnNotAttached, "no accelerator, or pipe %p drives a framebuffer that is none of ours", this);
+ 
+     IOSurface *s  = txn->getPlaneIOSurface(0, 0);
+@@ -4002,7 +4009,7 @@
+ #ifdef NMX_XEGFX
+     // X3i: head 5's GPU wait, page-off and 8 MB copy run on a worker; WindowServer's display thread returns at once and
+     // the transaction completes (signalTransactionInterrupt) when the frame is on the external scanout.
+-    if (head == kNvExtHead && s && nvX3AsyncOn() && nvX3AsyncQueue(this, s)) {
++    if (nvIsExtHead(head) && s && nvX3AsyncOn() && nvX3AsyncQueue(this, s, head)) {
+         nvIopStat(&gIopTxnLastUs, &gIopTxnMaxUs, &gIopTxnSumUs, nvIopUsBetween(txnStart, mach_absolute_time()));
+         gIopLastTxnEnd = mach_absolute_time();
+         return kIOReturnSuccess;
+@@ -4101,7 +4108,7 @@
+     }
+ 
+     nvAccelIopHome(fb, head);
+-    if (head != kNvExtHead) nvAccelIopWaitVblank();   // X3: that is pipe A's frame counter; head 5 copies at once
++    if (!nvIsExtHead(head)) nvAccelIopWaitVblank();   // X3: that is pipe A's frame counter; head 5 copies at once
+     const unsigned int surfID = s ? (unsigned)s->getSurfaceID() : 0u;
+     const unsigned int frameNow = gDispMmio ? nvXeRd(NV_DISP_FRAME_COUNTER) : 0u;
+     if (gIopLastSurf && surfID == gIopLastSurf) OSAddAtomic64(1, &gCntIopSurfRepeat);
+@@ -4148,12 +4155,12 @@
+     // instance per pipe (xe_lpdp fbc_mask A..D, enable_fbc default on, linear allowed), and FBC keeps scanning its
+     // compressed copy until a flip nukes it.  So every head-5 copy ends with a flip to the same surface: PLANE_SURF_1_B
+     // rewritten with its own value (arms an update at the next vblank).  Boot-arg xegfxx3nosurfwrite=1 skips it.
+-    if (head == kNvExtHead && gDispMmio) {
++    if (nvIsExtHead(head) && gDispMmio) {
+         static int noSurf = -1;
+         if (noSurf < 0) { int x = 0; noSurf = (PE_parse_boot_argn("xegfxx3nosurfwrite", &x, sizeof x) && x) ? 1 : 0; }
+         if (!noSurf) {
+-            const uint32_t cur = nvXeRd(0x7119c);
+-            if (cur & ~0xfffu) { gDispMmio[0x7119c / 4] = cur; OSAddAtomic64(1, &gCntX3SurfWrites); }
++            const uint32_t reg = nvExtSurfReg(head), cur = nvXeRd(reg);   // X4: pipe B or pipe C
++            if (cur & ~0xfffu) { gDispMmio[reg / 4] = cur; OSAddAtomic64(1, &gCntX3SurfWrites); }
+         }
+     }
+     if (nvXeIsKmsFB(fb) && nvXeRestoreCopyTarget(fb) != kIOReturnSuccess) {
+@@ -4200,7 +4207,7 @@
+     // read-only evidence for head 5, on its first 3 copies and every 600th: source vs destination pixels after the copy
+     // at rows 0..1079 (destination read back through the copy's own kernel mapping), pipe B's plane registers, pipe B's
+     // underrun bit, and the GGTT PTEs of the scanout around the 256 KiB mark compared with its physical address.
+-    if (head == kNvExtHead && gDispMmio && (nh <= 3 || (nh % 3600) == 0)) {
++    if (nvIsExtHead(head) && gDispMmio && (nh <= 3 || (nh % 3600) == 0)) {
+         static const unsigned rows[8] = { 0, 16, 33, 34, 40, 100, 540, 1079 };
+         const volatile unsigned int *dst = (const volatile unsigned int *)q.kva;
+         const unsigned dpr2 = q.pitch / 4;
+@@ -4215,7 +4222,7 @@
+              (long long)gCntIopFlush);
+         ALOG("X3f: plane 1 B: CTL %08x STRIDE %08x POS %08x SIZE %08x SURF %08x OFFSET %08x BUF_CFG %08x; PIPESRC_B %08x; "
+              "DE_PIPE_IIR(B) %08x (bit31 underrun)", nvXeRd(0x71180), nvXeRd(0x71188), nvXeRd(0x7118c), nvXeRd(0x71190),
+-             nvXeRd(0x7119c), nvXeRd(0x711a4), nvXeRd(0x7127c), nvXeRd(0x6101c), nvXeRd(0x44418));
++             nvXeRd(nvExtSurfReg(head)), nvXeRd(0x711a4), nvXeRd(0x7127c), nvXeRd(0x6101c), nvXeRd(0x44418));
+         // X3h (read-only): DBUF/watermarks, interrupt masks, live surface, frame counters, transcoder B
+         ALOG("X3h: BUF_CFG A p1..5 %08x %08x %08x %08x %08x cur %08x | B p1..5 %08x %08x %08x %08x %08x cur %08x",
+              nvXeRd(0x7027c), nvXeRd(0x7037c), nvXeRd(0x7047c), nvXeRd(0x7057c), nvXeRd(0x7067c), nvXeRd(0x7017c),
+@@ -4330,7 +4337,8 @@
+ SYSCTL_UINT(_debug, OID_AUTO, nvaccel_heads_piped, CTLFLAG_RD | CTLFLAG_LOCKED, &gNvHeadsPiped, 0,
+             "bit i = head i has a display pipe that drives ITS OWN framebuffer (pipe+0x98 read back)");
+ NVACCEL_CNT(nvaccel_iop_ok_h5,        gCntIopOkHead[5],   "X3: frames copied to head 5 (the external display, XeGfxExtFramebuffer)");
+-static_assert(kNvMaxFB == 6, "kNvMaxFB changed: add debug.xegfxaccel_iop_ok_h<i> for every new head");
++NVACCEL_CNT(nvaccel_iop_ok_h6,        gCntIopOkHead[6],   "X4: frames copied to head 6 (the second external display, pipe C)");
++static_assert(kNvMaxFB == 7, "kNvMaxFB changed: add debug.xegfxaccel_iop_ok_h<i> for every new head");
+ NVACCEL_CNT(nvaccel_iop_fail,         gCntIopFail,        "K3: transactions refused (see the capped iop: log lines)");
+ NVACCEL_CNT(nvaccel_iop_empty,        gCntIopEmpty,       "K3: transactions with no plane (gamma/options only)");
+ NVACCEL_CNT(nvaccel_iop_src_res,      gCntIopSrcRes,      "K3: frames sourced from our VRAM resource");
+@@ -4746,6 +4754,29 @@
+         } else
+             ALOG("boot-armed: X3 armed but head %u (XeGfxExtFramebuffer) not ready after %u ms (published 0x%x) -- "
+                  "left out; the internal panel is unaffected", kNvExtHead, w5, gNvHeadsPublished);
++        // X4 (NVRAM xegfx-disp-ext=3): the second external display is head 6 (pipe C), registered the same way.  Its
++        // framebuffer may be offline (no second monitor at boot); it still becomes ready and gets its pipe here.
++        OSNumber *lv = OSDynamicCast(OSNumber, res->getProperty("XeGfxExtLevel"));
++        if (lv && lv->unsigned32BitValue() >= 3) {
++            unsigned w6 = 0;
++            while (gAccel && !(gAccel->fFBs[kNvExtHead2] && xgXeGfxFBGate(gAccel->fFBs[kNvExtHead2])) && w6 < 15000 &&
++                   nvBootMsSince(t0) < (uint64_t)budget) {
++                IOSleep(250); w6 += 250;
++            }
++            if (gAccel && gAccel->fFBs[kNvExtHead2] && xgXeGfxFBGate(gAccel->fFBs[kNvExtHead2])) {
++                unsigned wf = 0;
++                while (gAccel && gAccel->familyPipeInFlight() && wf < 5000) { IOSleep(100); wf += 100; }
++                if (!gAccel) { bootArmFinish(0, "the accelerator went away before head 6 registration"); return; }
++                if (!(gNvHeadsPiped & (1u << kNvExtHead2))) gAccel->triggerFromSysctl(3);
++                unsigned wp = 0;
++                while (!(gNvHeadsPiped & (1u << kNvExtHead2)) && wp < 5000) { IOSleep(250); wp += 250; }
++                ALOG("boot-armed: X4 head %u (second external display) %s after %u + %u ms (registered 0x%x piped 0x%x)",
++                     kNvExtHead2, (gNvHeadsPiped & (1u << kNvExtHead2)) ? "registered and piped" : "NOT piped", w6, wp,
++                     gNvHeadsRegistered, gNvHeadsPiped);
++            } else
++                ALOG("boot-armed: X4 armed but head %u not ready after %u ms (published 0x%x) -- left out",
++                     kNvExtHead2, w6, gNvHeadsPublished);
++        }
+     }
+ 
+     // 5/6: iop=1 -- publish IOAccelDisplayPipeCapabilities so WindowServer may use the pipe
+@@ -4848,7 +4879,7 @@
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_late);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h0);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h1);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h2);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h3);
+-    sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h4);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h5);      sysctl_register_oid(&sysctl__debug_nvaccel_igpu);
++    sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h4);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h5);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h6);      sysctl_register_oid(&sysctl__debug_nvaccel_igpu);
+ #ifdef NMX_XEGFX
+     { extern struct sysctl_oid sysctl__debug_nvaccel_scanout_copies; sysctl_register_oid(&sysctl__debug_nvaccel_scanout_copies); }
+     { extern struct sysctl_oid sysctl__debug_nvaccel_scanout_last_us, sysctl__debug_nvaccel_scanout_max_us,
+@@ -6180,9 +6211,9 @@
+ // Boot-arg xegfxx3sync=1 restores the synchronous path.
+ struct NVX3Pend { NVDisplayPipe *pipe; IOSurface *s; };
+ static IOLock *gX3Lock;
+-static struct thread_call *gX3Call;
+-static NVX3Pend gX3Next;
+-static volatile SInt32 gX3Running;
++static struct thread_call *gX3Call[2];   // X4: one worker per external head (5, 6)
++static NVX3Pend gX3Next[2];
++static volatile SInt32 gX3Running[2];
+ static SInt64 gCntX3Queued, gCntX3Dropped, gCntX3Done, gCntX3Late, gX3WorkLastUs, gX3WorkMaxUs;
+ extern "C" void _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(void *pipe, void *arg);
+ static bool nvX3AsyncOn(void)
+@@ -6191,14 +6222,15 @@
+     if (v < 0) { int x = 0; v = (PE_parse_boot_argn("xegfxx3sync", &x, sizeof x) && x) ? 0 : 1; }
+     return v == 1;
+ }
+-static bool nvX3AsyncBusy(void) { return __atomic_load_n(&gX3Running, __ATOMIC_ACQUIRE) != 0; }
++static bool nvX3AsyncBusyH(unsigned head) { return __atomic_load_n(&gX3Running[head == kNvExtHead2 ? 1 : 0], __ATOMIC_ACQUIRE) != 0; }
++static bool nvX3AsyncBusy(void) { return nvX3AsyncBusyH(kNvExtHead) || nvX3AsyncBusyH(kNvExtHead2); }
+ static void nvX3CopyOne(NVDisplayPipe *pipe, IOSurface *s)
+ {
+     if (__atomic_load_n(&gXeSysSleep, __ATOMIC_ACQUIRE)) { OSAddAtomic64(1, &gCntX3SleepSkip); return; }   // S1
+     NVAccel *a = NVAccel::gAccel;
+     unsigned head = 0;
+     IOService *fb = a ? a->pipeFramebuffer(pipe, &head) : nullptr;
+-    if (!fb || head != kNvExtHead) return;
++    if (!fb || !nvIsExtHead(head)) return;
+     const unsigned id = (unsigned)s->getSurfaceID();
+     if (!nvSurfWaitReady(id)) { OSAddAtomic64(1, &gCntX3Late); return; }
+     nvXePoBeforeScan(id, "x3");
+@@ -6256,18 +6288,19 @@
+     if (gDispMmio && !__atomic_load_n(&gXeSysSleep, __ATOMIC_ACQUIRE)) {   // X3h (+S1: never once sleep began)
+         static int noSurf = -1;
+         if (noSurf < 0) { int x = 0; noSurf = (PE_parse_boot_argn("xegfxx3nosurfwrite", &x, sizeof x) && x) ? 1 : 0; }
+-        if (!noSurf) { const uint32_t cur = nvXeRd(0x7119c); if (cur & ~0xfffu) { gDispMmio[0x7119c / 4] = cur; OSAddAtomic64(1, &gCntX3SurfWrites); } }
++        if (!noSurf) { const uint32_t reg = nvExtSurfReg(head), cur = nvXeRd(reg); if (cur & ~0xfffu) { gDispMmio[reg / 4] = cur; OSAddAtomic64(1, &gCntX3SurfWrites); } }
+     }
+     nvIopStat(&gIopCopyLastUs, &gIopCopyMaxUs, &gIopCopySumUs, nvIopUsBetween(c0, mach_absolute_time()));
+     OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
+ }
+-static void nvX3AsyncRun(void *, void *)
++static void nvX3AsyncRun(void *p0, void *)
+ {
++    const unsigned w = (unsigned)(uintptr_t)p0 ? 1u : 0u;   // X4: worker 0 = head 5, 1 = head 6
+     for (;;) {
+         IOLockLock(gX3Lock);
+-        NVX3Pend p = gX3Next;
+-        gX3Next.pipe = nullptr; gX3Next.s = nullptr;
+-        if (!p.s) { __atomic_store_n(&gX3Running, 0, __ATOMIC_RELEASE); IOLockUnlock(gX3Lock); return; }
++        NVX3Pend p = gX3Next[w];
++        gX3Next[w].pipe = nullptr; gX3Next[w].s = nullptr;
++        if (!p.s) { __atomic_store_n(&gX3Running[w], 0, __ATOMIC_RELEASE); IOLockUnlock(gX3Lock); return; }
+         IOLockUnlock(gX3Lock);
+         const uint64_t t0 = mach_absolute_time();
+         nvX3CopyOne(p.pipe, p.s);
+@@ -6279,25 +6312,26 @@
+         ((OSObject *)p.pipe)->release();
+     }
+ }
+-static bool nvX3AsyncQueue(NVDisplayPipe *pipe, IOSurface *s)
++static bool nvX3AsyncQueue(NVDisplayPipe *pipe, IOSurface *s, unsigned head)
+ {
++    const unsigned w = head == kNvExtHead2 ? 1u : 0u;
+     if (!gX3Lock) {
+         IOLock *l = IOLockAlloc();
+         if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gX3Lock)) IOLockFree(l);
+     }
+-    if (gX3Lock && !gX3Call) {   // made once, under the lock (no free path needed)
++    if (gX3Lock && !gX3Call[w]) {   // made once, under the lock (no free path needed)
+         IOLockLock(gX3Lock);
+-        if (!gX3Call) gX3Call = thread_call_allocate(nvX3AsyncRun, nullptr);
++        if (!gX3Call[w]) gX3Call[w] = thread_call_allocate(nvX3AsyncRun, (thread_call_param_t)(uintptr_t)w);
+         IOLockUnlock(gX3Lock);
+     }
+-    if (!gX3Lock || !gX3Call) return false;
++    if (!gX3Lock || !gX3Call[w]) return false;
+     ((OSObject *)s)->retain();
+     ((OSObject *)pipe)->retain();
+     IOLockLock(gX3Lock);
+-    NVX3Pend old = gX3Next;
+-    gX3Next.pipe = pipe; gX3Next.s = s;
+-    const bool start = __atomic_load_n(&gX3Running, __ATOMIC_ACQUIRE) == 0;
+-    if (start) __atomic_store_n(&gX3Running, 1, __ATOMIC_RELEASE);
++    NVX3Pend old = gX3Next[w];
++    gX3Next[w].pipe = pipe; gX3Next[w].s = s;
++    const bool start = __atomic_load_n(&gX3Running[w], __ATOMIC_ACQUIRE) == 0;
++    if (start) __atomic_store_n(&gX3Running[w], 1, __ATOMIC_RELEASE);
+     IOLockUnlock(gX3Lock);
+     OSAddAtomic64(1, &gCntX3Queued);
+     if (old.s) {   // a newer frame replaced it before the worker took it: complete it now, unshown
+@@ -6306,7 +6340,7 @@
+         _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(old.pipe, nullptr);
+         ((OSObject *)old.pipe)->release();
+     }
+-    if (start) thread_call_enter(gX3Call);
++    if (start) thread_call_enter(gX3Call[w]);
+     return true;
+ }
+ static int nvX3StatText(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.13</string>
+-	<key>CFBundleVersion</key><string>0.1.13</string>
++	<key>CFBundleShortVersionString</key><string>0.1.14</string>
++	<key>CFBundleVersion</key><string>0.1.14</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

@@ -1,0 +1,91 @@
+--- a/gpu/xkpi/src/i915/xg_display_hook.c
++++ b/gpu/xkpi/src/i915/xg_display_hook.c
+@@ -1422,6 +1422,7 @@
+ static int			 gXgX3ModeCur = -1, gXgX3ModePref = -1;
+ static unsigned char		 gXgX3Edid[XG_X3_EDID_MAX];
+ static unsigned int		 gXgX3EdidLen;
++static unsigned int		 gXgSurfARestored;	/* X3p: PLANE_SURF_1_A frames put back after a pipe B commit */
+ static unsigned int		 gXgX3Surf;	/* GGTT offset presented on PLANE_SURF_1_B, 0 = the placeholder */
+ static unsigned int		 gXgX3Presents, gXgX3Reapplied;
+ /*
+@@ -3035,6 +3036,46 @@
+ }
+ 
+ /*
++ * X3p (extdisp-extend 2026-12-16): a pipe B commit re-commits pipe A's primary plane whenever it moves the DBUF/DDB or
++ * CDCLK (4K60 on pipe B: cdclk 172800 -> 307200 and back), and i915 then points PLANE_SURF_1_A at the placeholder fb
++ * it has in its plane state.  The accel writes PLANE_SURF_1_A only when its frame changes, so after a runtime
++ * (re)plug the eDP showed the black placeholder until something redrew (00:55:54: A 0x86a04000 -> 0x17cb000).  At
++ * boot A already holds the placeholder, so the same commit is harmless there.  Save A's register before the commit and,
++ * if the commit replaced an accel frame with the placeholder, put the frame back (latched at the next vblank).
++ */
++static u32
++xg_kms_surf_a_save(void)
++{
++	if (gXgKmsDisplay == NULL || gXgKmsCrtc == NULL)
++		return (0);
++	return (intel_de_read(gXgKmsDisplay, _MMIO(0x7019c)));
++}
++
++static void
++xg_kms_surf_a_restore(u32 saved, const char *why)
++{
++	const struct intel_plane_state *pa;
++	u32 ph, now;
++	char line[160];
++
++	if (saved == 0 || gXgKmsDisplay == NULL || gXgKmsCrtc == NULL ||
++	    !to_intel_crtc_state(gXgKmsCrtc->base.state)->hw.active)
++		return;
++	pa = to_intel_plane_state(gXgKmsCrtc->base.primary->state);
++	if (pa->ggtt_vma == NULL || !pa->uapi.visible)
++		return;
++	ph = intel_plane_ggtt_offset(pa) & ~0xfffU;
++	now = intel_de_read(gXgKmsDisplay, _MMIO(0x7019c));
++	if ((saved & ~0xfffU) == ph || (now & ~0xfffU) != ph)
++		return;		/* A held the placeholder already, or the accel has flipped since */
++	intel_de_write(gXgKmsDisplay, _MMIO(0x7019c), saved);
++	gXgSurfARestored++;
++	snprintf(line, sizeof(line), "kms: X3p %s: PLANE_SURF A placeholder 0x%x -> accel frame 0x%x restored (%u), cdclk %u",
++	    why, now, saved, gXgSurfARestored, gXgKmsDisplay->cdclk.hw.cdclk);
++	xg_disp_line(gXgKmsDisplay, line);
++}
++
++/*
+  * X1: pipe B onto one external connector with its own EDID mode, the placeholder on its plane (letterboxed).  HDMI audio
+  * is off (force_audio OFF) unless A2 asks for it (audio = 1: force_audio AUTO, i915 decides from the EDID/ELD).
+  * The audio mutex is initialised in intel_display_driver_early_probe; there is no audio component (K1 skips
+@@ -3050,6 +3091,7 @@
+ 	struct drm_connector_state *cn;
+ 	char line[256];
+ 	u64 t0 = ktime_get_ns();
++	const u32 surfa = xg_kms_surf_a_save();	/* X3p */
+ 	int ret;
+ 
+ 	state = drm_atomic_state_alloc(display->drm);
+@@ -3088,6 +3130,8 @@
+ 		drm_modeset_backoff(&ctx);
+ 		goto retry;
+ 	}
++	if (ret == 0)
++		xg_kms_surf_a_restore(surfa, "pipe B commit");
+ 	if (ret == 0) {
+ 		const struct intel_crtc_state *ncs = to_intel_crtc_state(crtc->base.state);
+ 
+@@ -3147,6 +3191,7 @@
+ 	struct drm_connector_state *cn;
+ 	char line[160];
+ 	u64 t0 = ktime_get_ns();
++	const u32 surfa = xg_kms_surf_a_save();	/* X3p */
+ 	int ret;
+ 
+ 	state = drm_atomic_state_alloc(display->drm);
+@@ -3181,6 +3226,8 @@
+ 		drm_modeset_backoff(&ctx);
+ 		goto retry;
+ 	}
++	if (ret == 0)
++		xg_kms_surf_a_restore(surfa, "pipe B off");
+ 	snprintf(line, sizeof(line), "kms: X2 pipe %c off (%s): %d in %llu us", pipe_name(crtc->pipe), conn->base.name, ret,
+ 	    (unsigned long long)((ktime_get_ns() - t0) / 1000));
+ 	xg_disp_line(display, line);

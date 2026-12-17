@@ -1,0 +1,48 @@
+--- a/xe_vtoop_hook.c (video-system 374d286a)
++++ b/xe_vtoop_hook.c (integrated)
+@@ -219,11 +219,45 @@
+ 	CFRelease(items);
+ 	os_log(g_log, "vtoop: %d/4 AVD registry items now served by IntelXe in pid %d (%{public}s)", done, getpid(), getprogname());
+ 	return done;
++}
++
++/*
++ * libxejpegdec.dylib (MFX JPEG + MPEG-2 decoders, ~/hackintosh/usb/video-jpeg-20261215): loaded in the processes that
++ * load this library (Metal clients and VTDecoderXPCService; never WindowServer), but only when it is installed
++ * root-owned and one of its flag files exists. Never from inside dlopen: the load and its XeMedia_Attach() run on a
++ * queue (see the deadlock note below); XeMedia_Attach does in-process registrations, or in VTDecoderXPCService its
++ * registry takeover. Any failure (no library, no symbol, refused device) leaves Apple's decoders in place.
++ * Integrated build 2026-12-15 (video-integrated-20261215) on top of video-jpeg's libintelxeav1dec-attach.patch:
++ *   - lstat + regular file (as venc_autoreg.c), in a root-owned, not group/other-writable directory;
++ *   - WindowServer skipped (as venc_autoreg.c; it never decodes JPEG/MPEG-2 through VideoToolbox);
++ *   - XEMPEG2_OFF honoured before loading: with only enable-vt-mpeg2 and XEMPEG2_OFF set nothing is loaded.
++ */
++#define XE_MEDIA_DIR "/Library/GPUBundles/xemtl"
++#define XE_MEDIA_LIB XE_MEDIA_DIR "/libxejpegdec.dylib"
++static bool media_root_only(const char *p, bool want_reg)
++{
++	struct stat sb;
++	if (lstat(p, &sb) != 0 || sb.st_uid != 0 || (sb.st_mode & (S_IWGRP | S_IWOTH))) return false;
++	return want_reg ? S_ISREG(sb.st_mode) : S_ISDIR(sb.st_mode);
+ }
++static void xe_media_chain(const char *me)
++{
++	if (!me || !strcmp(me, "WindowServer") || getenv("XEJPEG_OFF")) return;
++	bool jpeg = media_root_only(XE_MEDIA_DIR "/enable-vt-jpeg", true);
++	bool mpeg2 = media_root_only(XE_MEDIA_DIR "/enable-vt-mpeg2", true) && !getenv("XEMPEG2_OFF");
++	if (!jpeg && !mpeg2) return;   // no flag: nothing is loaded, the process behaves exactly as with 374d286a
++	if (!media_root_only(XE_MEDIA_DIR, false) || !media_root_only(XE_MEDIA_LIB, true)) return;
++	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++		void *h = dlopen(XE_MEDIA_LIB, RTLD_NOW | RTLD_LOCAL);
++		int (*attach)(void) = h ? (int (*)(void))dlsym(h, "XeMedia_Attach") : NULL;
++		if (attach) attach();
++	});
++}
+ 
+ __attribute__((constructor)) static void xe_vtoop_init(void)
+ {
+ 	const char *me = getprogname();
++	xe_media_chain(me);
+ 	if (!me || (strcmp(me, "VTDecoderXPCService") && strcmp(me, "VTDecoderXPCServiceZonto"))) return;
+ 	g_log = os_log_create("com.hp.xegfx", "vtoop");
+ 	if (getenv("XE_VTOOP_OFF")) { os_log(g_log, "vtoop: XE_VTOOP_OFF set"); return; }

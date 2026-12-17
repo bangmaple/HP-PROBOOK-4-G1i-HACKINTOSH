@@ -1,0 +1,17 @@
+--- a/VoodooI2CHID/VoodooI2CHIDDevice.cpp
++++ b/VoodooI2CHID/VoodooI2CHIDDevice.cpp
+@@ -592,4 +592,13 @@
+     if (last_multi_touch_event == 0) {
+-        interrupt_simulator->setTimeoutMS(INTERRUPT_SIMULATOR_TIMEOUT);
++        // HP idle patch (kext-update-20261216): before the first multitouch event of the boot every
++        // polled device was read every 5 ms forever (200 wakeups + I2C transfers/s per device, e.g.
++        // with an external mouse and an untouched pad/touchscreen). Keep 5 ms only during the first
++        // 30 s of uptime, then use the same 50 ms idle rate that upstream applies after any touch.
++        // The first touch is then seen within <= 50 ms and switches to the 2 ms busy rate as before.
++        uint64_t up_ns;
++        AbsoluteTime up;
++        clock_get_uptime(&up);
++        absolutetime_to_nanoseconds(up, &up_ns);
++        interrupt_simulator->setTimeoutMS(up_ns > 30000000000ULL ? INTERRUPT_SIMULATOR_TIMEOUT_IDLE : INTERRUPT_SIMULATOR_TIMEOUT);
+         return;
+     }

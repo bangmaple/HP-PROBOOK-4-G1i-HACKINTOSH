@@ -1,0 +1,278 @@
+diff -ruN -x build s0ix-base/Makefile s0ix-p10/Makefile
+--- s0ix-base/Makefile	2026-12-17 09:40:13
++++ s0ix-p10/Makefile	2026-12-17 11:35:19
+@@ -42,7 +42,7 @@
+               $(SDK)/Library/x86_64/libkmod.a $(KMODCXX) $(CCKEXT)
+ 
+ OBJ        := $(BUILD)/$(CONFIG)/obj
+-SRCS_CPP   := $(KEXT)/$(KEXT).cpp $(KEXT)/S0ixGPU.cpp $(KEXT)/S0ixPci.cpp $(KEXT)/S0ixEcFilter.cpp $(KEXT)/S0ixLpss.cpp $(KEXT)/S0ixTpm.cpp $(KEXT)/S0ixSata.cpp $(KEXT)/S0ixArl.cpp $(KEXT)/S0ixTcss.cpp
++SRCS_CPP   := $(KEXT)/$(KEXT).cpp $(KEXT)/S0ixGPU.cpp $(KEXT)/S0ixPci.cpp $(KEXT)/S0ixEcFilter.cpp $(KEXT)/S0ixLpss.cpp $(KEXT)/S0ixTpm.cpp $(KEXT)/S0ixSata.cpp $(KEXT)/S0ixArl.cpp $(KEXT)/S0ixTcss.cpp $(KEXT)/S0ixKbd.cpp
+ SRCS_C     := $(KEXT)/kmod_info.c
+ OBJS       := $(SRCS_CPP:$(KEXT)/%.cpp=$(OBJ)/%.o) $(SRCS_C:$(KEXT)/%.c=$(OBJ)/%.o)
+ 
+diff -ruN -x build s0ix-base/S0ixStandby/S0ixKbd.cpp s0ix-p10/S0ixStandby/S0ixKbd.cpp
+--- s0ix-base/S0ixStandby/S0ixKbd.cpp	1970-01-01 08:00:00
++++ s0ix-p10/S0ixStandby/S0ixKbd.cpp	2026-12-17 11:36:05
+@@ -0,0 +1,143 @@
++//
++//  S0ixKbd.cpp
++//  S0ixStandby (HP ProBook 4 G1i sleep plan, not upstream), HP patch 10: keyboard light and early display-off.
++//
++//  Firmware (acpi-dump 12-17): LPS0 _DSM Intel fn 3 (display off) -> MSNT (1) -> EC0.ECNT (1): EC SLPT = 6 (the
++//  EC's "display off / modern standby" state), fn 4 -> SLPT = 0. S0ixStandby ran fn 3 only at IOPlatformSleepAction,
++//  i.e. after every driver slept; Windows sends it when the screen turns off. EC RAM 0x28 (EC0.KBBL) is declared but
++//  used by no ACPI method; whether it is the keyboard light is unproven, so writing it is a separate opt-in.
++//  SSDT-KBDLT adds two Darwin-only helpers on PEPD (where the _DSM already runs):
++//    KBLQ ()   read-only: bit0 Darwin, bit1 \MSND (MSNT disabled), bit2 EC region up, 8-15 KBBL, 16-19 SLPT, 24 ECUP
++//    KBLS (n)  KBBL = n, returns the previous value
++//  Boot-args (all opt-in; without SSDT-KBDLT only -s0ixdispoffearly does anything):
++//    -s0ixkbdprobe     publish "Keyboard light probe" (KBLQ now / after display off / at wake), read-only
++//    -s0ixdispoffearly LPS0 display-off _DSMs at kIOMessageSystemWillSleep (before drivers sleep) instead of the
++//                      sleep action; display-on stays in the wake action after the exit _DSM (unchanged order)
++//    s0ixkbbl=N        KBBL = N at the same point, the saved value written back right after display-on at wake
++//  A sleep that never reaches the wake action (cancelled, or not Deep Idle) is undone at kIOMessageSystemWillNotSleep
++//  / kIOMessageSystemHasPoweredOn.
++//
++//  SPDX-License-Identifier: BSD-3-Clause
++//
++
++#include "S0ixStandby.hpp"
++#include <IOKit/IOLib.h>
++#include <IOKit/IOMessage.h>
++#include <IOKit/pwr_mgt/RootDomain.h>
++#include <libkern/libkern.h>
++#include <pexpert/pexpert.h>
++
++#define LOG(fmt, ...)  s0ixLog(fmt, ##__VA_ARGS__)
++
++static void kbdBits(UInt32 q, char *out, size_t cap)
++{
++	if (q == 0xFFFFFFFF) { snprintf(out, cap, "n/a"); return; }
++	snprintf(out, cap, "0x%08x (MSND %u, EC %s, KBBL 0x%02x, SLPT %u, ECUP %u)", (unsigned)q, (unsigned)((q >> 1) & 1),
++	         (q & 4) ? "up" : "down", (unsigned)((q >> 8) & 0xFF), (unsigned)((q >> 16) & 0xF), (unsigned)((q >> 24) & 1));
++}
++
++void S0ixStandby::setupKbd()
++{
++	if (kbdSearched) return;
++	kbdSearched = true;
++	int dummy = 0, v = -1;
++	kbdProbe = PE_parse_boot_argn("-s0ixkbdprobe", &dummy, sizeof(dummy));
++	kbdEarly = PE_parse_boot_argn("-s0ixdispoffearly", &dummy, sizeof(dummy));
++	if (PE_parse_boot_argn("s0ixkbbl", &v, sizeof(v)) && v >= 0 && v <= 0xFF) kbdValue = v;
++	if (!kbdProbe && !kbdEarly && kbdValue < 0) return;
++	UInt32 q = 0xFFFFFFFF;
++	kbdHave = lps0 && lps0->evaluateInteger("KBLQ", &q) == kIOReturnSuccess && q != 0xFFFFFFFF;
++	kbdQBefore = kbdHave ? q : 0xFFFFFFFF;
++	if (!kbdHave && kbdValue >= 0) { kbdValue = -1; LOG("s0ixkbbl ignored: SSDT-KBDLT not loaded"); }
++	if (kbdEarly || kbdValue >= 0)
++		kbdNotifier = registerPrioritySleepWakeInterest(&S0ixStandby::kbdPowerHandler, this, nullptr);
++	char b[96], buf[256];
++	kbdBits(kbdQBefore, b, sizeof(b));
++	snprintf(buf, sizeof(buf), "%s%s%s; SSDT-KBDLT %s; KBLQ at setup %s; notifier %s",
++	         kbdProbe ? "-s0ixkbdprobe " : "", kbdEarly ? "-s0ixdispoffearly " : "",
++	         kbdValue >= 0 ? "s0ixkbbl set" : "no KBBL write", kbdHave ? "loaded" : "not loaded", b,
++	         kbdNotifier ? "on" : "off");
++	setProperty("Keyboard light", buf);
++	LOG("kbd: %s", buf);
++}
++
++// early = from kIOMessageSystemWillSleep (thread context, drivers still awake); else from the sleep action.
++void S0ixStandby::kbdOff(bool early)
++{
++	if (early && kbdEarly && !kbdDispOff && dsmEnabled && (dsmMask[kIntel] || dsmMask[kMicrosoft] || dsmMask[kAMD])) {
++		dsmDisplayOff();
++		kbdDispOff = true;
++		kbdEarlyCount++;
++	}
++	if (kbdHave && kbdValue >= 0 && !kbdWritten && lps0) {
++		UInt32 old = 0xFFFFFFFF;
++		OSNumber *arg = OSNumber::withNumber((unsigned long long)kbdValue, 32);
++		OSObject *params[1] = { arg };
++		if (arg && lps0->evaluateInteger("KBLS", &old, params, 1) == kIOReturnSuccess && old <= 0xFF) {
++			kbdSaved = old;
++			kbdWritten = true;
++		}
++		OSSafeReleaseNULL(arg);
++	}
++	if (kbdHave && lps0) lps0->evaluateInteger("KBLQ", &kbdQAfterOff);
++}
++
++void S0ixStandby::kbdSleep()
++{
++	kbdOff(false);   // KBBL write if the early notification did not run; probe after the display-off _DSM
++}
++
++void S0ixStandby::kbdRestore()
++{
++	if (kbdDispOff) { dsmDisplayOn(); kbdDispOff = false; }
++	if (kbdWritten && lps0) {
++		UInt32 old = 0;
++		OSNumber *arg = OSNumber::withNumber((unsigned long long)kbdSaved, 32);
++		OSObject *params[1] = { arg };
++		if (arg) lps0->evaluateInteger("KBLS", &old, params, 1);
++		OSSafeReleaseNULL(arg);
++		kbdWritten = false;
++	}
++}
++
++void S0ixStandby::kbdWake()
++{
++	if (kbdHave && lps0) lps0->evaluateInteger("KBLQ", &kbdQWake);   // before the restore: what the EC kept
++	kbdRestore();   // dsmExit already ran display-on (kbdDispOff false); writes KBBL back
++}
++
++void S0ixStandby::kbdPublish()
++{
++	if (!kbdProbe && !kbdEarly && kbdValue < 0) return;
++	char a[96], b[96], c[96], buf[400];
++	UInt32 now = 0xFFFFFFFF;
++	if (kbdHave && lps0) lps0->evaluateInteger("KBLQ", &now);
++	kbdBits(kbdQAfterOff, a, sizeof(a)); kbdBits(kbdQWake, b, sizeof(b)); kbdBits(now, c, sizeof(c));
++	snprintf(buf, sizeof(buf), "after display off: %s; at wake: %s; now: %s; early display-off %u, undone without wake %u",
++	         a, b, c, kbdEarlyCount, kbdAbortCount);
++	setProperty("Keyboard light last sleep", buf);
++}
++
++IOReturn S0ixStandby::kbdPowerHandler(void *target, void *, UInt32 messageType, IOService *, void *, vm_size_t)
++{
++	S0ixStandby *self = static_cast<S0ixStandby *>(target);
++	if (!self) return kIOReturnSuccess;
++	switch (messageType) {
++	case kIOMessageSystemWillSleep:
++		self->kbdOff(true);
++		break;
++	case kIOMessageSystemWillNotSleep:
++	case kIOMessageSystemHasPoweredOn:
++		if (self->kbdDispOff || self->kbdWritten) { self->kbdAbortCount++; self->kbdRestore(); }
++		break;
++	default:
++		break;
++	}
++	return kIOReturnSuccess;
++}
++
++void S0ixStandby::kbdFree()
++{
++	if (kbdNotifier) { kbdNotifier->remove(); kbdNotifier = nullptr; }
++	kbdRestore();
++}
+diff -ruN -x build s0ix-base/S0ixStandby/S0ixStandby.cpp s0ix-p10/S0ixStandby/S0ixStandby.cpp
+--- s0ix-base/S0ixStandby/S0ixStandby.cpp	2026-12-17 09:41:09
++++ s0ix-p10/S0ixStandby/S0ixStandby.cpp	2026-12-17 11:35:19
+@@ -533,7 +533,7 @@
+ 	setProperty("CPU model", (unsigned long long)model, 32);
+ 	setupBlockerReport(model);
+ 	if (isArrowLake(model))
+-		setProperty("HP patches", "01 ARL C-state meter, 02 ARL two-PMC blocker report (S0ixArl.cpp, set up 30 s after start; -s0ixnoarl = off), 03 ARL boot-core CC7 + raw CPUID leaf 5 (-s0ixnoarlcc7 = off), 04 live report 60 s + timer leeway (-s0ixfasttimers = off), 05 Deep Idle other CPUs halt->off (opt-in -s0ixidleoff), 06 SSRAM 00:14.2 MSE for ARL requirement masks + IOE PMC (opt-in -s0ixssramen), 07+08 TCSS D3cold around the halt via SSDT-TCSSD3 PEPD.TCSO/TCSN (opt-in -s0ixtcssd3, direct IOM TD3C with -s0ixtcssiom), 09 IOE PMC LTR at halt + opt-in s0ixioeltrignore=N");
++		setProperty("HP patches", "01 ARL C-state meter, 02 ARL two-PMC blocker report (S0ixArl.cpp, set up 30 s after start; -s0ixnoarl = off), 03 ARL boot-core CC7 + raw CPUID leaf 5 (-s0ixnoarlcc7 = off), 04 live report 60 s + timer leeway (-s0ixfasttimers = off), 05 Deep Idle other CPUs halt->off (opt-in -s0ixidleoff), 06 SSRAM 00:14.2 MSE for ARL requirement masks + IOE PMC (opt-in -s0ixssramen), 07+08 TCSS D3cold around the halt via SSDT-TCSSD3 PEPD.TCSO/TCSN (opt-in -s0ixtcssd3, direct IOM TD3C with -s0ixtcssiom), 09 IOE PMC LTR at halt + opt-in s0ixioeltrignore=N, 10 keyboard light / early display-off via SSDT-KBDLT (opt-in -s0ixkbdprobe, -s0ixdispoffearly, s0ixkbbl=N)");
+ 	// kext-audit 04: the awake-only live report ran every 10 s forever; 60 s with 25 % leeway lets the
+ 	// kernel coalesce it with other wakeups. -s0ixfasttimers restores 10 s without leeway.
+ 	if (bootArg("-s0ixfasttimers")) { liveMs = 10000; timerLeeway = false; }
+@@ -735,6 +735,7 @@
+ 	OSSafeReleaseNULL(hdaDev);
+ 	OSSafeReleaseNULL(solDev);
+ 	tcssFree();
++	kbdFree();
+ 	ishReg = nullptr;
+ 	OSSafeReleaseNULL(ishMap);
+ 	OSSafeReleaseNULL(ishDev);
+@@ -843,12 +844,24 @@
+ }
+ 
+ // Order follows the specs (and Linux s2idle): display off, then entry.
+-void S0ixStandby::dsmEntry()
++void S0ixStandby::dsmDisplayOff()
+ {
+ 	if (dsmMask[kAMD]) runIf(kAMD, kFnAmdDisplayOff);
+ 	else               runIf(kIntel, kFnDisplayOff);
+ 	runIf(kMicrosoft, kFnDisplayOff);
++}
+ 
++void S0ixStandby::dsmDisplayOn()
++{
++	runIf(kMicrosoft, kFnDisplayOn);
++	if (dsmMask[kAMD]) runIf(kAMD, kFnAmdDisplayOn);
++	else               runIf(kIntel, kFnDisplayOn);
++}
++
++void S0ixStandby::dsmEntry()
++{
++	if (!kbdDispOff) dsmDisplayOff();   // HP patch 10: already done at kIOMessageSystemWillSleep with -s0ixdispoffearly
++
+ 	if (dsmMask[kAMD]) runIf(kAMD, kFnAmdEntry);
+ 	else               runIf(kIntel, kFnEntry);
+ 	runIf(kMicrosoft, kFnMsSleepEntry);
+@@ -863,9 +876,8 @@
+ 	if (dsmMask[kAMD]) runIf(kAMD, kFnAmdExit);
+ 	else               runIf(kIntel, kFnExit);
+ 
+-	runIf(kMicrosoft, kFnDisplayOn);
+-	if (dsmMask[kAMD]) runIf(kAMD, kFnAmdDisplayOn);
+-	else               runIf(kIntel, kFnDisplayOn);
++	dsmDisplayOn();
++	kbdDispOff = false;   // HP patch 10
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -2711,6 +2723,7 @@
+ 		if (self->ishPM) self->setupIshPM();
+ 		if (self->solPM) self->setupSolPM();
+ 		if (self->tcssD3) self->setupTcssD3();
++		self->setupKbd();   // HP patch 10 (no-op without -s0ixkbdprobe / -s0ixdispoffearly / s0ixkbbl=N)
+ 		if (self->lanPM) self->setupLanPM();
+ 		if (self->lpssPM) self->setupLpssPM();
+ 		if (self->pciDump || self->l12Enabled) self->setupPciDump();
+@@ -2775,6 +2788,7 @@
+ 		trace(kTraceDsmEntry);
+ 		entered = true;
+ 	}
++	kbdSleep();   // HP patch 10: KBBL write when not done early, probe readout after display off
+ 	// Last step: nothing after us may touch PM1_EN before the halt.
+ 	rtcBlocked = false;
+ 	if (acNoRtc && pm1EnPort && onAC && lastSleepType == kSleepTypeDeepIdle) {
+@@ -2823,6 +2837,7 @@
+ 		dsmExit();
+ 		entered = false;
+ 	}
++	kbdWake();    // HP patch 10: after display on; restores KBBL (s0ixkbbl=N), probe readout
+ 	tcssWake();   // HP patch 07: after the _DSM exit, before any driver wakes (Linux: resume_noirq _PR0 on)
+ 	if (lpmSleepValid && counterPage) {
+ 		lpmRes0Wake = counterPage[(0x1C80u - 0x1000u) / 4u];
+@@ -2933,6 +2948,7 @@
+ {
+ 	if (!pendingPublish) return;
+ 	pendingPublish = false;
++	kbdPublish();   // HP patch 10
+ 	trace(kTraceDone);
+ 	if (traceByte) {
+ 		char t[48];
+diff -ruN -x build s0ix-base/S0ixStandby/S0ixStandby.hpp s0ix-p10/S0ixStandby/S0ixStandby.hpp
+--- s0ix-base/S0ixStandby/S0ixStandby.hpp	2026-12-17 09:41:09
++++ s0ix-p10/S0ixStandby/S0ixStandby.hpp	2026-12-17 11:35:19
+@@ -160,6 +160,25 @@
+ 	void runIf(Family family, uint32_t function);
+ 	void dsmEntry();
+ 	void dsmExit();
++	void dsmDisplayOff();
++	void dsmDisplayOn();
++	// HP patch 10 (S0ixKbd.cpp): keyboard light / early display-off, SSDT-KBDLT helpers PEPD.KBLQ / KBLS.
++	bool kbdProbe {false}, kbdEarly {false}, kbdSearched {false}, kbdHave {false};
++	volatile bool kbdDispOff {false};       // display-off _DSMs ran early for this sleep, display-on still due
++	bool kbdWritten {false};                 // KBBL written for this sleep, restore due
++	int kbdValue {-1};                       // s0ixkbbl=N (0..255), -1 = never write
++	UInt32 kbdSaved {0}, kbdQBefore {0xFFFFFFFF}, kbdQAfterOff {0xFFFFFFFF}, kbdQWake {0xFFFFFFFF};
++	uint32_t kbdEarlyCount {0}, kbdAbortCount {0};
++	IONotifier *kbdNotifier {nullptr};
++	void setupKbd();
++	void kbdOff(bool early);
++	void kbdSleep();
++	void kbdWake();
++	void kbdRestore();
++	void kbdPublish();
++	void kbdFree();
++	static IOReturn kbdPowerHandler(void *target, void *refCon, UInt32 messageType, IOService *provider,
++	                                void *messageArgument, vm_size_t argSize);
+ 
+ 	bool setupMeter();
+ 

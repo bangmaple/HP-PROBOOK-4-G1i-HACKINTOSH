@@ -1,0 +1,4 @@
+fd237f578c3edf01ceccc639417d4c61b60b9c013eb80a8474b465c2506ee841  core7/XeGfx.kext/Contents/MacOS/XeGfx
+cc2f55087e333a6a3c00868cb004d14e6aa93c81bdc9c49bbe946733310f89fe  patches/54-xegfx-core-tc-cold.patch
+e0fc765dabe38fa6655da170b45d7c36a01b8c058cee378a6b038a14248d447a  build-core7.sh
+09ac89ab5f5882ea35967a20090ec73b038ae81a17e427b1274c9c40413a0e99  install-tc-cold.sh

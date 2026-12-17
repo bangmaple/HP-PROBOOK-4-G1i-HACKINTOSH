@@ -1,0 +1,160 @@
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.24</string>
+-	<key>CFBundleVersion</key><string>0.1.24</string>
++	<key>CFBundleShortVersionString</key><string>0.1.25</string>
++	<key>CFBundleVersion</key><string>0.1.25</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>
+--- kexts/NVRM/accel/nvrm-accel.cpp
++++ kexts/NVRM/accel/nvrm-accel.cpp
+@@ -2601,6 +2601,59 @@
+ static int gIopXeBoostHoldMs = 150;	// debug.xegfxaccel_iop_xe_boost_hold_ms
+ static int gIopXeBoostMhz = 0;		// debug.xegfxaccel_iop_xe_boost_mhz: 0 = the maximum
+ static int gIopXeMarkMs = 200;		// debug.xegfxaccel_iop_xe_mark_ms: longest wait for the composite before arming anyway
++/* X13 (accel 0.1.25, ac-unplug-20261217): never scan out an unfinished composite.  At the AC unplug of 12-17 00:57:53 the
++   GPU stalled for more than 200 ms: mark_ms ran out and three frames were armed while their composite was still running
++   ("GPU not idle after 0 us -- arming anyway", then "composite finished 201692 us after the flip stopped waiting"), so
++   the panel showed partly drawn surfaces: the distortion.  With X13 the flip keeps waiting for its own composite up to
++   x13_ms: the last finished frame stays on the panel and WindowServer waits for this transaction as for a slow vblank.
++   Only after x13_ms is the frame armed anyway, as before.  Under X11 (the panel scans our shadow) a frame still unfinished
++   at x13_ms is dropped instead: its transaction completes without arming, nothing of WindowServer's is scanned.  The
++   stuck-worker escape hatch waits x13_ms + 250 ms, so it never completes a transaction that X13 is still holding.
++   8 expiries in a row (a mark that never clears) switch X13 off for this boot.  While X13 is on, each signal restarts
++   the hatch clock for the frames still queued, so two slow frames in a row are not taken for a stuck worker.
++   Kill switches: boot-arg xegfxx13=0, or sysctl debug.xegfxaccel_x13_ms=0 at any time.  xegfxx13=<250..2000> sets the bound. */
++static int gIopXeX13Ms = -1;		// debug.xegfxaccel_x13_ms; -1 = boot-arg not read yet
++static SInt64 gCntX13Saved, gCntX13Expired, gCntX13Dropped, gX13WaitMaxUs;
++static unsigned int gX13ExpiredRun;
++static const char *gX13OffWhy = "-";
++static int nvX13Ms(void)
++{
++    if (gIopXeX13Ms < 0) {
++        int x = 1000;
++        if (PE_parse_boot_argn("xegfxx13", &x, sizeof x)) x = x <= 0 ? 0 : x < 250 ? 250 : x > 2000 ? 2000 : x; else x = 1000;
++        gIopXeX13Ms = x;
++        ALOG("X13: unfinished composites are %s", x ? "never scanned out (wait up to xegfxx13 ms)" : "armed after mark_ms (xegfxx13=0)");
++    }
++    return gIopXeX13Ms > 2000 ? 2000 : gIopXeX13Ms;
++}
++// the whole wait for a frame's own composite before it is armed: mark_ms, or X13's longer bound
++static SInt64 nvXeMarkCapUs(void)
++{
++    const int m = gIopXeMarkMs > 0 ? gIopXeMarkMs : 100, x = nvX13Ms();
++    return (SInt64)(x > m ? x : m) * 1000;
++}
++// after the composite wait: count what X13 changed.  true = the caller may drop the frame (X13 on, still unfinished)
++static bool nvX13Note(bool marked, SInt64 waitedUs)
++{
++    const int x = nvX13Ms();
++    if (x <= 0) return false;
++    if (waitedUs > gX13WaitMaxUs) gX13WaitMaxUs = waitedUs;
++    if (marked) {
++        gX13ExpiredRun = 0;
++        if (waitedUs > (SInt64)(gIopXeMarkMs > 0 ? gIopXeMarkMs : 100) * 1000) {
++            const SInt64 n = OSAddAtomic64(1, &gCntX13Saved);
++            if (n < 16 || (n & 0xff) == 0)
++                ALOG("X13: composite finished after %lld us -- armed complete, not unfinished (%lld so far)", (long long)waitedUs, (long long)n + 1);
++        }
++        return false;
++    }
++    OSAddAtomic64(1, &gCntX13Expired);
++    if (++gX13ExpiredRun >= 8) {
++        gIopXeX13Ms = 0; gX13OffWhy = "8 expiries in a row";
++        ALOG("X13: 8 frames in a row unfinished after %d ms -- X13 off for this boot", x);
++    }
++    return true;
++}
+ static SInt64 gCntXeBoosts, gCntXeLate, gCntXeLateCleared;
+ static int gXeBoostFloor;		// MHz the floor was raised to, 0 when it is not raised
+ static int gXeBoostSaved;		// the floor before
+@@ -3155,13 +3208,14 @@
+         }
+         if (!marked) {
+             const SInt64 spent = nvIopUsBetween(tm, mach_absolute_time());
+-            const SInt64 total = (SInt64)(gIopXeMarkMs > 0 ? gIopXeMarkMs : 100) * 1000;
++            const SInt64 total = nvXeMarkCapUs();	// X13: up to x13_ms
+             marked = nvSurfWaitReadyEx(msid, (unsigned int)(total > spent ? total - spent : 1), true, gXeArmSeq ? gXeArmSeq : ~0u);
+         }
+         nvXeTlNote(&NVXeTl::mark);	// §37.9
+         const SInt64 markUs = nvIopUsBetween(tm, mach_absolute_time());
+         gXeMarkWaitLastUs = markUs; if (markUs > gXeMarkWaitMaxUs) gXeMarkWaitMaxUs = markUs;
+         if (!marked) OSAddAtomic64(1, &gCntXeMarkTimeouts);
++        (void)nvX13Note(marked, markUs);	// X13: a WindowServer surface is scanned here, so an expired frame is still armed
+         const uint64_t nowAbs = mach_absolute_time(), lastMark = gSurfMarkLastAbs;
+         uint64_t liveNs = 0; if (lastMark && lastMark < nowAbs) absolutetime_to_nanoseconds(nowAbs - lastMark, &liveNs);
+         const bool markOnly = gIopXeMarkOnly && lastMark && liveNs < 1000000000ull;
+@@ -3249,7 +3303,8 @@
+     const SInt64 since = __atomic_load_n(&gXeFlipUnsignaledSince, __ATOMIC_ACQUIRE);
+     if (since) {
+         const SInt64 age = nvIopUsBetween((uint64_t)since, mach_absolute_time());
+-        if (age > 250000) {
++        const int x13 = nvX13Ms();	// X13: never while a flip is still allowed to wait for its composite
++        if (age > (x13 > 0 ? (SInt64)(x13 + 250) * 1000 : 250000)) {
+             // The transaction is reported complete so WindowServer is never left waiting, but the deferred flip stays
+             // on: switching to the synchronous flip (the old answer) scans frames the GPU has not finished, the
+             // "previous frames come back" bug, and it stayed that way until the next boot.  The 2026-10-30 17:48 case
+@@ -3283,6 +3338,7 @@
+     if (live && gXeFlipUnsignaled > 0) {
+         __atomic_store_n(&gXeFlipUnsignaled, gXeFlipUnsignaled - 1, __ATOMIC_RELEASE);
+         if (gXeFlipUnsignaled == 0) __atomic_store_n(&gXeFlipUnsignaledSince, 0, __ATOMIC_RELEASE);
++        else if (gIopXeX13Ms > 0) __atomic_store_n(&gXeFlipUnsignaledSince, (SInt64)mach_absolute_time(), __ATOMIC_RELEASE);	// X13: progress
+     }
+     IOLockUnlock(gXeFlipLock);
+     if (!live) return;
+@@ -3505,10 +3561,17 @@
+     if (!nvX11Ensure(bytes)) return nvX11Fallback(4);
+     // the composite first (as nvAccelXeFlipArm), then the surface's newest pages
+     const uint64_t tm = mach_absolute_time();
+-    const bool marked = nvSurfWaitReadyEx(sid, (unsigned int)(gIopXeMarkMs > 0 ? gIopXeMarkMs : 100) * 1000u, true, gXeArmSeq ? gXeArmSeq : ~0u);
++    const bool marked = nvSurfWaitReadyEx(sid, (unsigned int)nvXeMarkCapUs(), true, gXeArmSeq ? gXeArmSeq : ~0u);	// X13: up to x13_ms
+     nvXeTlNote(&NVXeTl::mark);
+-    { const SInt64 mu = nvIopUsBetween(tm, mach_absolute_time()); gXeMarkWaitLastUs = mu; if (mu > gXeMarkWaitMaxUs) gXeMarkWaitMaxUs = mu; }
++    const SInt64 mu = nvIopUsBetween(tm, mach_absolute_time()); gXeMarkWaitLastUs = mu; if (mu > gXeMarkWaitMaxUs) gXeMarkWaitMaxUs = mu;
+     if (!marked) OSAddAtomic64(1, &gCntXeMarkTimeouts);
++    // X13: still unfinished and the panel scans only our shadows: drop the frame (the last finished one stays), complete it
++    if (nvX13Note(marked, mu) && gXeFlipFront == nullptr && (gX11LiveBuf >= 0 || gX11PendBuf >= 0)) {
++        nvAccelXeFlipSignal(sg);
++        const SInt64 n = OSAddAtomic64(1, &gCntX13Dropped);
++        if (n < 16 || (n & 0xff) == 0) ALOG("X13: surface %u still unfinished after %lld us -- dropped, the shadow on the panel stays (%lld so far)", sid, (long long)mu, (long long)n + 1);
++        return 1;
++    }
+     nvXePoBeforeScan(sid, "flip");
+     IOMemoryDescriptor *md = s->getMemoryDescriptor();
+     const void *src = md ? ((NVDisplayPipe *)p->pipe)->iopMapSurface(sid, md, bytes) : nullptr;
+@@ -3591,6 +3654,19 @@
+ }
+ SYSCTL_INT(_debug, OID_AUTO, xegfxaccel_x12_on, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopXeX12, 0,
+            "X12 (with X11): 1 = copy the next frame while the last shadow waits for its latch (default), 0 = wait after each arm (0.1.23); -1 = not read yet");
++static int nvX13StatText(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++    char b[400];
++    const int x = nvX13Ms();
++    snprintf(b, sizeof b, "X13 %s: bound %d ms (mark_ms %d), finished after mark_ms and armed complete %lld, expired (armed anyway) %lld, "
++             "dropped under X11 %lld, longest wait %lld us, last off reason %s", x > 0 ? "on" : "off", x, gIopXeMarkMs,
++             (long long)gCntX13Saved, (long long)gCntX13Expired, (long long)gCntX13Dropped, (long long)gX13WaitMaxUs, gX13OffWhy);
++    return SYSCTL_OUT(req, b, strlen(b) + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, xegfxaccel_x13, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, nvX13StatText, "A",
++            "X13: never scan out an unfinished composite (status)");
++SYSCTL_INT(_debug, OID_AUTO, xegfxaccel_x13_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopXeX13Ms, 0,
++           "X13: longest wait for a frame's own composite before it is armed anyway, ms (0 = off: arm after mark_ms; max 2000)");
+ SYSCTL_PROC(_debug, OID_AUTO, xegfxaccel_x11_on, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, nvX11OnSysctl, "I",
+             "X11: 0 = off (0.1.21 behaviour), 1 = adaptive shadow scanout during continuous frames, 2 = every frame");
+ // Deferred flip worker: pops one queued frame at a time, maps its pages and waits for GT idle in this thread (not
+@@ -5439,7 +5515,9 @@
+         sysctl_register_oid(&sysctl__debug_xegfxaccel_x10); sysctl_register_oid(&sysctl__debug_xegfxaccel_x10_on); (void)nvX10On(); }
+       { extern struct sysctl_oid sysctl__debug_xegfxaccel_x11, sysctl__debug_xegfxaccel_x11_on;   // X11
+         sysctl_register_oid(&sysctl__debug_xegfxaccel_x11); sysctl_register_oid(&sysctl__debug_xegfxaccel_x11_on); (void)nvX11On();
+-        { extern struct sysctl_oid sysctl__debug_xegfxaccel_x12_on; sysctl_register_oid(&sysctl__debug_xegfxaccel_x12_on); (void)nvX12On(); } } }
++        { extern struct sysctl_oid sysctl__debug_xegfxaccel_x12_on; sysctl_register_oid(&sysctl__debug_xegfxaccel_x12_on); (void)nvX12On(); }
++        { extern struct sysctl_oid sysctl__debug_xegfxaccel_x13, sysctl__debug_xegfxaccel_x13_ms;   // X13
++          sysctl_register_oid(&sysctl__debug_xegfxaccel_x13); sysctl_register_oid(&sysctl__debug_xegfxaccel_x13_ms); (void)nvX13Ms(); } } }
+     { extern struct sysctl_oid sysctl__debug_nvaccel_iop_surf_repeat, sysctl__debug_nvaccel_iop_same_refresh,
+           sysctl__debug_nvaccel_iop_copy_overrun, sysctl__debug_nvaccel_iop_copy_cross,
+           sysctl__debug_nvaccel_iop_src_changed, sysctl__debug_nvaccel_iop_map_last_us,

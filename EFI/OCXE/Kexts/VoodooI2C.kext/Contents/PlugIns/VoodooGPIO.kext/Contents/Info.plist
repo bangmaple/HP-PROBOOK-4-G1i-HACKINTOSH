@@ -17,13 +17,13 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.1</string>
+	<string>1.1.1</string>
 	<key>CFBundleSupportedPlatforms</key>
 	<array>
 		<string>MacOSX</string>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>1.1</string>
+	<string>1.1.1</string>
 	<key>DTCompiler</key>
 	<string>com.apple.compilers.llvm.clang.1_0</string>
 	<key>DTPlatformBuild</key>
@@ -96,6 +96,20 @@
 			<key>IOProviderClass</key>
 			<string>IOService</string>
 		</dict>
+		<key>VoodooGPIOMeteorLakeP</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>org.coolstar.VoodooGPIO</string>
+			<key>IOClass</key>
+			<string>VoodooGPIOMeteorLakeP</string>
+			<key>IONameMatch</key>
+			<array>
+				<string>INTC105E</string>
+				<string>INTC1083</string>
+			</array>
+			<key>IOProviderClass</key>
+			<string>IOService</string>
+		</dict>
 		<key>VoodooGPIOSunrisePointH</key>
 		<dict>
 			<key>CFBundleIdentifier</key>
@@ -131,20 +145,6 @@
 			<key>IONameMatch</key>
 			<array>
 				<string>INTC1055</string>
-			</array>
-			<key>IOProviderClass</key>
-			<string>IOService</string>
-		</dict>
-		<key>VoodooGPIOMeteorLakeP</key>
-		<dict>
-			<key>CFBundleIdentifier</key>
-			<string>org.coolstar.VoodooGPIO</string>
-			<key>IOClass</key>
-			<string>VoodooGPIOMeteorLakeP</string>
-			<key>IONameMatch</key>
-			<array>
-				<string>INTC105E</string>
-				<string>INTC1083</string>
 			</array>
 			<key>IOProviderClass</key>
 			<string>IOService</string>

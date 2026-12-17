@@ -8,14 +8,6 @@
 		<array>
 			<dict>
 				<key>Comment</key>
-				<string>HP DSDT patched for macOS ACPICA 2016: module-level If(PCHS!=4 / PCHA==0 / PU2C / PU3C) -&gt; Scope (scripts/make_dsdt.sh)</string>
-				<key>Enabled</key>
-				<true/>
-				<key>Path</key>
-				<string>DSDT.aml</string>
-			</dict>
-			<dict>
-				<key>Comment</key>
 				<string>MADT rebuilt: x2APIC(type 9) -&gt; Local APIC(type 0) for macOS</string>
 				<key>Enabled</key>
 				<true/>
@@ -82,7 +74,7 @@
 				<key>Comment</key>
 				<string>SSDT-SBUS</string>
 				<key>Enabled</key>
-				<true/>
+				<false/>
 				<key>Path</key>
 				<string>SSDT-SBUS.aml</string>
 			</dict>
@@ -90,7 +82,7 @@
 				<key>Comment</key>
 				<string>SSDT-MCHC</string>
 				<key>Enabled</key>
-				<true/>
+				<false/>
 				<key>Path</key>
 				<string>SSDT-MCHC.aml</string>
 			</dict>
@@ -125,6 +117,70 @@
 				<true/>
 				<key>Path</key>
 				<string>SSDT-HPECWAKE.aml</string>
+			</dict>
+			<dict>
+				<key>Comment</key>
+				<string>hp-fnkeys v2: VoodooPS2 RMCF, HP mic mute e001/e002 -&gt; F20 (hpfnkeysd); macOS only</string>
+				<key>Enabled</key>
+				<true/>
+				<key>Path</key>
+				<string>SSDT-HPFNKEYS.aml</string>
+			</dict>
+			<dict>
+				<key>Comment</key>
+				<string>acpi-opt-20261215 C3: UART0/GSPI0 (no macOS driver) -&gt; D3hot at boot, Darwin only</string>
+				<key>Enabled</key>
+				<true/>
+				<key>Path</key>
+				<string>SSDT-LPSSD3.aml</string>
+			</dict>
+			<dict>
+				<key>Comment</key>
+				<string>compat-audit-20261215: SSDT-HPBATS v2 battery temp + mfg date (CBIS/CBSS)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>Path</key>
+				<string>SSDT-HPBATS.aml</string>
+			</dict>
+			<dict>
+				<key>Comment</key>
+				<string>sleep-audit-20261215: BAT0.BTST shadow, idle &gt;=97% -&gt; full (AC dark wakes)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>Path</key>
+				<string>SSDT-HPBATFULL.aml</string>
+			</dict>
+			<dict>
+				<key>Comment</key>
+				<string>acpi-errfix E1 SSDT-ECREG: EC0._REG/ECRI 8-bit ITLB + PRIT deferred, Darwin only (needs acpi-split E1 patch)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>Path</key>
+				<string>SSDT-ECREG.aml</string>
+			</dict>
+			<dict>
+				<key>Comment</key>
+				<string>acpi-split-20261216 SSDT-GPEMLC v2: _LC7/_LA7 under GP1E, only if renamed (needs acpi-split E2 patches)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>Path</key>
+				<string>SSDT-GPEMLC.aml</string>
+			</dict>
+			<dict>
+				<key>Comment</key>
+				<string>acpi-split-20261216: RTC _CRS IO(0x70) length 2 on Darwin only (needs acpi-split RTC patch)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>Path</key>
+				<string>SSDT-RTCFIX.aml</string>
+			</dict>
+			<dict>
+				<key>Comment</key>
+				<string>acpi-split-20261216: CNVW.WRST._STA Ones on Darwin only (needs acpi-split CNVW patch)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>Path</key>
+				<string>SSDT-CNVWSTA.aml</string>
 			</dict>
 		</array>
 		<key>Delete</key>
@@ -174,7 +230,1007 @@
 				<key>BaseSkip</key>
 				<integer>0</integer>
 				<key>Comment</key>
-				<string>_OSI to XOSI rename - requires SSDT-XOSI.aml</string>
+				<string>acpi-split A: If (PCHA == Zero) in Scope(_SB.PC00) -&gt; Scope(^PC00)  [IICB/I2C helpers]</string>
+				<key>Count</key>
+				<integer>1</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oEopk1BDSEEAFEEpSQ==
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				EEopXlBDMDCjFEEpSQ==
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split A: If (PCHS != 4) in Scope(_SB.PC00) -&gt; Scope(^PC00)</string>
+				<key>Count</key>
+				<integer>1</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oDaSk1BDSFMKBFuCK1M=
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				EDZeUEMwMKOjo1uCK1M=
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split A: root If (PCHS != 4) -&gt; Scope(\)  [PC00 devices: XHCI, HDAS, ...]</string>
+				<key>Count</key>
+				<integer>1</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oIXrAZKTUENIUwoEEI3oAQ==
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				EIXrAVwAo6Ojo6OjEI3oAQ==
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split A: XHCI.RHUB If (CondRefOf (PU2C)) + If (1 &lt;= PU2C) -&gt; Scope(^RHUB) x2 [HS01] [Count 2: PC00 + dead PC02 twin]</string>
+				<key>Count</key>
+				<integer>2</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oEQpWxJQVTJDAKAVkpQBUFUyQ1uCC0g=
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				EEQpXlJIVUKjoxAVXlJIVUKjo1uCC0g=
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split A: XHCI.RHUB If (2 &lt;= PU2C) -&gt; Scope(^RHUB) [HS02] [Count 2: PC00 + dead PC02 twin]</string>
+				<key>Count</key>
+				<integer>2</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oBeSlAoCUFUyQ1uCDEg=
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				EBdeUkhVQqOjo1uCDEg=
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split A: XHCI.RHUB If (3 &lt;= PU2C) -&gt; Scope(^RHUB) [HS03] [Count 2: PC00 + dead PC02 twin]</string>
+				<key>Count</key>
+				<integer>2</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oEEKkpQKA1BVMkNbgkUJ
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				EEEKXlJIVUKjo6NbgkUJ
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split A: XHCI.RHUB If (4 &lt;= PU2C) -&gt; Scope(^RHUB) [HS04] [Count 2: PC00 + dead PC02 twin]</string>
+				<key>Count</key>
+				<integer>2</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oBeSlAoEUFUyQ1uCDEg=
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				EBdeUkhVQqOjo1uCDEg=
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split A: XHCI.RHUB If (5 &lt;= PU2C) -&gt; Scope(^RHUB) [HS05] [Count 2: PC00 + dead PC02 twin]</string>
+				<key>Count</key>
+				<integer>2</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oEEKkpQKBVBVMkNbgkUJ
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				EEEKXlJIVUKjo6NbgkUJ
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split A: XHCI.RHUB If (6 &lt;= PU2C) -&gt; Scope(^RHUB) [HS06] [Count 2: PC00 + dead PC02 twin]</string>
+				<key>Count</key>
+				<integer>2</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oBeSlAoGUFUyQ1uCDEg=
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				EBdeUkhVQqOjo1uCDEg=
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split A: XHCI.RHUB If (7 &lt;= PU2C) -&gt; Scope(^RHUB) [HS07] [Count 2: PC00 + dead PC02 twin]</string>
+				<key>Count</key>
+				<integer>2</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oBeSlAoHUFUyQ1uCDEg=
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				EBdeUkhVQqOjo1uCDEg=
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split A: XHCI.RHUB If (8 &lt;= PU2C) -&gt; Scope(^RHUB) [HS08] [Count 2: PC00 + dead PC02 twin]</string>
+				<key>Count</key>
+				<integer>2</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oBeSlAoIUFUyQ1uCDEg=
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				EBdeUkhVQqOjo1uCDEg=
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split A: XHCI.RHUB If (9 &lt;= PU2C) -&gt; Scope(^RHUB) [HS09] [Count 2: PC00 + dead PC02 twin]</string>
+				<key>Count</key>
+				<integer>2</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oBeSlAoJUFUyQ1uCDEg=
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				EBdeUkhVQqOjo1uCDEg=
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split A: XHCI.RHUB If (10 &lt;= PU2C) -&gt; Scope(^RHUB) [HS10] [Count 2: PC00 + dead PC02 twin]</string>
+				<key>Count</key>
+				<integer>2</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oBeSlAoKUFUyQ1uCDEg=
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				EBdeUkhVQqOjo1uCDEg=
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split A: XHCI.RHUB If (CondRefOf (PU3C)) + If (1 &lt;= PU3C) -&gt; Scope(^RHUB) x2 [SS01] [Count 2: PC00 + dead PC02 twin]</string>
+				<key>Count</key>
+				<integer>2</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oE0TWxJQVTNDAKAckpQBUFUzQ1uCElM=
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				EE0TXlJIVUKjoxAcXlJIVUKjo1uCElM=
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split A: XHCI.RHUB If (2 &lt;= PU3C) -&gt; Scope(^RHUB) [SS02] [Count 2: PC00 + dead PC02 twin]</string>
+				<key>Count</key>
+				<integer>2</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oB6SlAoCUFUzQ1uCE1M=
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				EB5eUkhVQqOjo1uCE1M=
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split A: root If (PCHS != 4) -&gt; Scope(\)  [PC00 devices, incl. CNVW scope]</string>
+				<key>Count</key>
+				<integer>1</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oIQ+ApKTUENIUwoEEEFVLg==
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				EIQ+AlwAo6Ojo6OjEEFVLg==
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split A: root If (PCHA == Zero) -&gt; Scope(\)  [HDAS.RTKC ...]</string>
+				<key>Count</key>
+				<integer>1</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oEMXk1BDSEEAEEYEXw==
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				EEMXXACjo6OjEEYEXw==
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split A: root If (PCHA == Zero) -&gt; Scope(\)  [RP12 ...]</string>
+				<key>Count</key>
+				<integer>1</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oEJOk1BDSEEAEElNLw==
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				EEJOXACjo6OjEElNLw==
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split A: root Else { Scope (_SB.PC00) { AWAC } } -&gt; Scope (\_SB.PC00) (PCHS != 4)</string>
+				<key>Count</key>
+				<integer>1</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oUM8EEA8Ll9TQl9QQzAwW4JDOw==
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				EEM8XC5fU0JfUEMwMKOjW4JDOw==
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split E3: CNVW If (CRFP == 1) / If (CWFC == 1) -&gt; Scope(^PC00) x2 (PciConfig PC00 msg)</string>
+				<key>Count</key>
+				<integer>1</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oEg4k0NSRlABoE83k0NXRkMBW4JFN0NOVlc=
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				EEg4XlBDMDCjEE83XlBDMDCjW4JFN0NOVlc=
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split E2: \_GPE If (CondRefOf (GP1E)) / If (GP1E != 0) -&gt; Scope(\_GPE), _LC7 -&gt; XLC7 (needs SSDT-GPEMLC v2)</string>
+				<key>Count</key>
+				<integer>1</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oCtbEkdQMUUAoCKSk0dQMUUAFBlfTEM3
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				ECtcX0dQRaOjECJcX0dQRaOjFBlYTEM3
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split E2: \_GPE If (CondRefOf (GP1E)) / If (GP1E != 0) -&gt; Scope(\_GPE), _LA7 -&gt; XLA7 (needs SSDT-GPEMLC v2)</string>
+				<key>Count</key>
+				<integer>1</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				oEYEWxJHUDFFAKA8kpNHUDFFABQzX0xBNw==
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				EEYEXF9HUEWjoxA8XF9HUEWjoxQzWExBNw==
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split E1: EC0.ECRI calls ITLB/PRIT -&gt; XTLB/XPRI (needs SSDT-ECREG; pinned to BIOS DSDT length)</string>
+				<key>Count</key>
+				<integer>1</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				cEdCQVBgSVRMQlNCVE5gCoFQUklU
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				cEdCQVBgWFRMQlNCVE5gCoFYUFJJ
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>359504</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split RTC: \_SB.PC00.LPCB.RTC Name (_CRS) -&gt; XCRS (needs SSDT-RTCFIX)</string>
+				<key>Count</key>
+				<integer>1</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				CF9DUlMREAoNRwFwAHAAAQgiAAF5AA==
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				CFhDUlMREAoNRwFwAHAAAQgiAAF5AA==
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split CNVW: CNVW.WRST _STA -&gt; XSTA [Count 2: PC00 + dead PC02 twin] (needs SSDT-CNVWSTA)</string>
+				<key>Count</key>
+				<integer>2</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				FAhfU1RBAKQBFAZfT05f
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				OERFQSAgICA=
+				</data>
+				<key>Replace</key>
+				<data>
+				FAhYU1RBAKQBFAZfT05f
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-split XOSI: _OSI -&gt; XOSI in DSDT only (needs SSDT-XOSI)</string>
 				<key>Count</key>
 				<integer>0</integer>
 				<key>Enabled</key>
@@ -190,6 +1246,7 @@
 				</data>
 				<key>OemTableId</key>
 				<data>
+				OERFQSAgICA=
 				</data>
 				<key>Replace</key>
 				<data>
@@ -204,6 +1261,7 @@
 				<integer>0</integer>
 				<key>TableSignature</key>
 				<data>
+				RFNEVA==
 				</data>
 			</dict>
 			<dict>
@@ -212,14 +1270,14 @@
 				<key>BaseSkip</key>
 				<integer>0</integer>
 				<key>Comment</key>
-				<string>Enable CNVi: CNVW _STA -&gt; Ones</string>
+				<string>acpi-opt-20261215 C2: PLT_RTD3 If (RD3S == One) -&gt; Ones for hidden RP01 (ACPICA 2016 Scope-in-MLC error)</string>
 				<key>Count</key>
-				<integer>0</integer>
+				<integer>1</integer>
 				<key>Enabled</key>
 				<true/>
 				<key>Find</key>
 				<data>
-				FAhfU1RBAKQBFAZfT05f
+				k1JEM1MBEEL6XC8DX1NCX1BDMDBSUDAx
 				</data>
 				<key>Limit</key>
 				<integer>0</integer>
@@ -228,10 +1286,11 @@
 				</data>
 				<key>OemTableId</key>
 				<data>
+				UExUX1JURDM=
 				</data>
 				<key>Replace</key>
 				<data>
-				FAhfU1RBAKT/FAZfT05f
+				k1JEM1P/EEL6XC8DX1NCX1BDMDBSUDAx
 				</data>
 				<key>ReplaceMask</key>
 				<data>
@@ -239,9 +1298,50 @@
 				<key>Skip</key>
 				<integer>0</integer>
 				<key>TableLength</key>
-				<integer>0</integer>
+				<integer>161225</integer>
 				<key>TableSignature</key>
 				<data>
+				U1NEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>acpi-opt-20261215 C2: PLT_RTD3 If (RD3S == One) -&gt; Ones for hidden RP06 (ACPICA 2016 Scope-in-MLC error)</string>
+				<key>Count</key>
+				<integer>1</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				k1JEM1MBEEL6XC8DX1NCX1BDMDBSUDA2
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				UExUX1JURDM=
+				</data>
+				<key>Replace</key>
+				<data>
+				k1JEM1P/EEL6XC8DX1NCX1BDMDBSUDA2
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>161225</integer>
+				<key>TableSignature</key>
+				<data>
+				U1NEVA==
 				</data>
 			</dict>
 		</array>
@@ -849,6 +1949,24 @@
 			</dict>
 			<dict>
 				<key>Arch</key>
+				<string>x86_64</string>
+				<key>BundlePath</key>
+				<string>SMCHPSensors.kext</string>
+				<key>Comment</key>
+				<string>SMCHPSensors 1.0.0: PSys power (PSYS), CPU core voltage (VCAC)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>ExecutablePath</key>
+				<string>Contents/MacOS/SMCHPSensors</string>
+				<key>MaxKernel</key>
+				<string></string>
+				<key>MinKernel</key>
+				<string></string>
+				<key>PlistPath</key>
+				<string>Contents/Info.plist</string>
+			</dict>
+			<dict>
+				<key>Arch</key>
 				<string>Any</string>
 				<key>BundlePath</key>
 				<string>USBToolBox.kext</string>
@@ -1189,6 +2307,24 @@
 				<key>PlistPath</key>
 				<string>Contents/Info.plist</string>
 			</dict>
+			<dict>
+				<key>Arch</key>
+				<string>x86_64</string>
+				<key>BundlePath</key>
+				<string>IntelNPUPoL.kext</string>
+				<key>Comment</key>
+				<string>npu-20261215 proof of life (inert without npupol boot-arg)</string>
+				<key>Enabled</key>
+				<false/>
+				<key>ExecutablePath</key>
+				<string>Contents/MacOS/IntelNPUPoL</string>
+				<key>MaxKernel</key>
+				<string></string>
+				<key>MinKernel</key>
+				<string>22.0.0</string>
+				<key>PlistPath</key>
+				<string>Contents/Info.plist</string>
+			</dict>
 		</array>
 		<key>Block</key>
 		<array/>
@@ -1346,7 +2482,7 @@
 			<key>TakeoffDelay</key>
 			<integer>0</integer>
 			<key>Timeout</key>
-			<integer>5</integer>
+			<integer>2</integer>
 		</dict>
 		<key>Debug</key>
 		<dict>
@@ -1365,7 +2501,7 @@
 			<key>SysReport</key>
 			<false/>
 			<key>Target</key>
-			<integer>67</integer>
+			<integer>17</integer>
 		</dict>
 		<key>Entries</key>
 		<array/>
@@ -1495,7 +2631,7 @@
 				AAAAAAAAAAAAAAAAAAA=
 				</data>
 				<key>boot-args</key>
-				<string>keepsyms=1 -v debug=0x100 msgbuf=33554432 -amfipassbeta amfi_get_out_of_my_way=0x1 amfi=0x80 ipc_control_port_options=0 itlwm_cc=VN voodoo-layout-id=97 -ibtcompatbeta -cpufbeta -cputsbeta ctra2=unifypset ctra2_hwp=auto xegfxaccelboot=1 nmxintel itlwm_he=1 -vi2c-force-polling -s0ixd3 -s0ixnogpureset -s0ixwifipm -s0ixdbg xegfx.irqoff_check=0 -btleadv -itllog -itlfwcrashrec -itlawdlnocoexmulti -itlawdlfix4 -itlawdlfix5 -itlawdlfixdfs2 -itlawdlfixdfsapple -itlfixdfs2nosp</string>
+				<string>keepsyms=1 -amfipassbeta amfi_get_out_of_my_way=0x1 amfi=0x80 ipc_control_port_options=0 itlwm_cc=VN voodoo-layout-id=97 -ibtcompatbeta -cpufbeta -cputsbeta ctra2=unifypset ctra2_hwp=auto xegfxaccelboot=1 nmxintel itlwm_he=1 -vi2c-force-polling -s0ixd3 -s0ixnogpureset -s0ixwifipm xegfx.irqoff_check=0 -btleadv -btlfxa2dpcheck -itlfwcrashrec -itlawdlnocoexmulti hphwp_pl1=1024 hphwp_pl2=1024 arlhwp_epp=32 hphwp_dc_pl4=120 vhda-lateprobe=2 itlfixdfs2rocucast=2 itlawdlrx153mac=1 itlawdlsuibump=2000 itlawdlmcastrep=3 itlawdlfilter=5 itlawdlboost=160 itlawdlcfg=0x3e33dffffff xegfxx11=1 launchd_shutdown_report_timeout=0 itlaudit=0x2a87 itlnekovar=12</string>
 				<key>csr-active-config</key>
 				<data>
 				QwoAAA==
@@ -1602,7 +2738,7 @@
 			<key>AdviseFeatures</key>
 			<false/>
 			<key>MLB</key>
-			<string>XXXXXXXXXXXXXXXXX</string>
+			<string>00000000000000000</string>
 			<key>MaxBIOSVersion</key>
 			<false/>
 			<key>ProcessorType</key>
@@ -1618,7 +2754,7 @@
 			<key>SystemProductName</key>
 			<string>MacBookPro16,2</string>
 			<key>SystemSerialNumber</key>
-			<string>XXXXXXXXXXXX</string>
+			<string>000000000000</string>
 			<key>SystemUUID</key>
 			<string>00000000-0000-0000-0000-000000000000</string>
 		</dict>
@@ -1833,7 +2969,7 @@
 			<key>TextRenderer</key>
 			<string>BuiltinGraphics</string>
 			<key>UIScale</key>
-			<integer>2</integer>
+			<integer>1</integer>
 			<key>UgaPassThrough</key>
 			<false/>
 		</dict>

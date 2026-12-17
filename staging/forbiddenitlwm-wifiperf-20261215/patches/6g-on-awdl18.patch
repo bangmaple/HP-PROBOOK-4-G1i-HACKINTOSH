@@ -1,0 +1,1635 @@
+diff -ruN --exclude=.git a/ForbiddenItlwm/AirportItlwmSkywalkInterface.cpp t6g/ForbiddenItlwm/AirportItlwmSkywalkInterface.cpp
+--- a/ForbiddenItlwm/AirportItlwmSkywalkInterface.cpp	2026-12-14 14:51:10
++++ t6g/ForbiddenItlwm/AirportItlwmSkywalkInterface.cpp	2026-12-15 14:56:44
+@@ -43,6 +43,8 @@
+         ret |= APPLE80211_C_FLAG_2GHZ;
+     if (flags & IEEE80211_CHAN_5GHZ)
+         ret |= APPLE80211_C_FLAG_5GHZ;
++    if (flags & IEEE80211_CHAN_6GHZ)
++        ret |= APPLE80211_C_FLAG_6GHZ;
+     ret |= (APPLE80211_C_FLAG_ACTIVE | APPLE80211_C_FLAG_20MHZ);
+     return ret;
+ }
+@@ -54,6 +56,8 @@
+         ret |= APPLE80211_C_FLAG_2GHZ;
+     if (flags & IEEE80211_CHAN_5GHZ)
+         ret |= APPLE80211_C_FLAG_5GHZ;
++    if (flags & IEEE80211_CHAN_6GHZ)
++        ret |= APPLE80211_C_FLAG_6GHZ;
+     if (!(flags & IEEE80211_CHAN_PASSIVE))
+         ret |= APPLE80211_C_FLAG_ACTIVE;
+     if (flags & IEEE80211_CHAN_DFS)
+@@ -562,7 +566,7 @@
+         memset(cd, 0, sizeof(apple80211_channel_data));
+         cd->version = APPLE80211_VERSION;
+         cd->channel.version = APPLE80211_VERSION;
+-        cd->channel.channel = ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan);
++        cd->channel.channel = ieee80211_chan2number(ic, ic->ic_bss->ni_chan);
+         cd->channel.flags = ieeeChanFlag2apple(ic->ic_bss->ni_chan->ic_flags, ic->ic_bss->ni_chw);
+         return kIOReturnSuccess;
+     }
+@@ -1059,7 +1063,7 @@
+     // Never past the reply's array (audit P-V03).
+     for (int i = 0; i < IEEE80211_CHAN_MAX && ad->num_channels < APPLE80211_MAX_CHANNELS; i++) {
+         if (ic->ic_channels[i].ic_freq != 0) {
+-            ad->supported_channels[ad->num_channels].channel = ieee80211_chan2ieee(ic, &ic->ic_channels[i]);
++            ad->supported_channels[ad->num_channels].channel = ieee80211_chan2number(ic, &ic->ic_channels[i]);
+             ad->supported_channels[ad->num_channels].flags = ieeeChanFlag2appleScanFlagVentura(ic->ic_channels[i].ic_flags);
+             ad->num_channels++;
+         }
+@@ -1311,7 +1315,7 @@
+     result->asr_age = (uint32_t)(airport_up_time() - fNextNodeToSend->ni_age_ts);
+     result->asr_cap = fNextNodeToSend->ni_capinfo;
+     result->asr_channel.version = APPLE80211_VERSION;
+-    result->asr_channel.channel = ieee80211_chan2ieee(fHalService->get80211Controller(), fNextNodeToSend->ni_chan);
++    result->asr_channel.channel = ieee80211_chan2number(fHalService->get80211Controller(), fNextNodeToSend->ni_chan);
+     result->asr_channel.flags = ieeeChanFlag2appleScanFlagVentura(fNextNodeToSend->ni_chan->ic_flags);
+     result->asr_noise = -fHalService->getDriverInfo()->getBSSNoise();
+     result->asr_rssi = -(0 - IWM_MIN_DBM - fNextNodeToSend->ni_rssi);
+diff -ruN --exclude=.git a/ForbiddenItlwm/AirportItlwmV2.cpp t6g/ForbiddenItlwm/AirportItlwmV2.cpp
+--- a/ForbiddenItlwm/AirportItlwmV2.cpp	2026-12-15 14:34:21
++++ t6g/ForbiddenItlwm/AirportItlwmV2.cpp	2026-12-15 14:56:44
+@@ -1232,7 +1232,12 @@
+             itlSubmitMgmtFrame(interface, p, 12, metadata, sizeof(*metadata));
+         }
+     } sink = {pool, this};
+-    const uint32_t band = channel <= 14 ? APPLE80211_C_FLAG_2GHZ : APPLE80211_C_FLAG_5GHZ;
++    // channel is the HAL's ic_channels[] index: the number on 2.4/5 GHz, 182-240 on 6 GHz.
++    uint32_t band = channel <= 14 ? APPLE80211_C_FLAG_2GHZ : APPLE80211_C_FLAG_5GHZ;
++    if (channel >= IEEE80211_6GHZ_CHAN_FIRST_IDX && channel <= IEEE80211_6GHZ_CHAN_LAST_IDX) {
++        band = APPLE80211_C_FLAG_6GHZ;
++        channel = IEEE80211_6GHZ_IDX2CHAN(channel);
++    }
+     const IOReturn result = ItlAWDL::copyManagementFrame(sink, frame, length, channel, band, rssi);
+     if (result == kIOReturnSuccess) {
+         ++managementSubmissions;
+@@ -3903,6 +3908,16 @@
+     // WCL uses this capability together with the BSS HE IE for PHY reporting.
+     if (caps & IEEE80211_C_HE)
+         cd->capabilities[17] |= 0x80;
++    // Native WCL is6GSupported reads capability byte 11, bit 6 (Ersiter/Eric-AirportItlwm 8a66d05).
++    // Set only when the HAL actually built a 6 GHz channel (-itlwm6g and firmware support).
++    {
++        auto *hic = fHalService->get80211Controller();
++        for (unsigned i = IEEE80211_6GHZ_CHAN_FIRST_IDX; i <= IEEE80211_6GHZ_CHAN_LAST_IDX; ++i)
++            if (IEEE80211_IS_CHAN_6GHZ(&hic->ic_channels[i]) && hic->ic_channels[i].ic_freq) {
++                cd->capabilities[11] |= 0x40;
++                break;
++            }
++    }
+ #else
+     cd->capabilities[2] = 0xFF; // BURST, WME, SHORT_GI_40MHZ, SHORT_GI_20MHZ, WOW, TSN, ?, ?
+     cd->capabilities[3] = 0x2B;
+diff -ruN --exclude=.git a/ForbiddenItlwm/AirportSTAIOCTL.cpp t6g/ForbiddenItlwm/AirportSTAIOCTL.cpp
+--- a/ForbiddenItlwm/AirportSTAIOCTL.cpp	2026-12-14 14:51:10
++++ t6g/ForbiddenItlwm/AirportSTAIOCTL.cpp	2026-12-15 14:56:44
+@@ -320,6 +320,8 @@
+         ret |= APPLE80211_C_FLAG_2GHZ;
+     if (flags & IEEE80211_CHAN_5GHZ)
+         ret |= APPLE80211_C_FLAG_5GHZ;
++    if (flags & IEEE80211_CHAN_6GHZ)
++        ret |= APPLE80211_C_FLAG_6GHZ;
+     ret |= (APPLE80211_C_FLAG_ACTIVE | APPLE80211_C_FLAG_20MHZ);
+     return ret;
+ }
+@@ -332,6 +334,8 @@
+         ret |= APPLE80211_C_FLAG_2GHZ;
+     if (flags & IEEE80211_CHAN_5GHZ)
+         ret |= APPLE80211_C_FLAG_5GHZ;
++    if (flags & IEEE80211_CHAN_6GHZ)
++        ret |= APPLE80211_C_FLAG_6GHZ;
+     if (!(flags & IEEE80211_CHAN_PASSIVE))
+         ret |= APPLE80211_C_FLAG_ACTIVE;
+     if (flags & IEEE80211_CHAN_DFS)
+@@ -387,7 +391,7 @@
+         memset(cd, 0, sizeof(apple80211_channel_data));
+         cd->version = APPLE80211_VERSION;
+         cd->channel.version = APPLE80211_VERSION;
+-        cd->channel.channel = ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan);
++        cd->channel.channel = ieee80211_chan2number(ic, ic->ic_bss->ni_chan);
+         cd->channel.flags = ieeeChanFlag2apple(ic->ic_bss->ni_chan->ic_flags, ic->ic_bss->ni_chw);
+         return kIOReturnSuccess;
+     }
+@@ -1112,9 +1116,9 @@
+     ad->version = APPLE80211_VERSION;
+     ad->num_channels = 0;
+     struct ieee80211com *ic = fHalService->get80211Controller();
+-    for (int i = 0; i < IEEE80211_CHAN_MAX; i++) {
++    for (int i = 0; i < IEEE80211_CHAN_MAX && ad->num_channels < APPLE80211_MAX_CHANNELS; i++) {
+         if (ic->ic_channels[i].ic_freq != 0) {
+-            ad->supported_channels[ad->num_channels].channel = ieee80211_chan2ieee(ic, &ic->ic_channels[i]);
++            ad->supported_channels[ad->num_channels].channel = ieee80211_chan2number(ic, &ic->ic_channels[i]);
+ #if __IO80211_TARGET < __MAC_13_0
+             ad->supported_channels[ad->num_channels].flags = ieeeChanFlag2apple(ic->ic_channels[i].ic_flags, -1);
+ #else
+@@ -1466,7 +1470,7 @@
+     result->asr_age = (uint32_t)(airport_up_time() - fNextNodeToSend->ni_age_ts);
+     result->asr_cap = fNextNodeToSend->ni_capinfo;
+     result->asr_channel.version = APPLE80211_VERSION;
+-    result->asr_channel.channel = ieee80211_chan2ieee(ic, fNextNodeToSend->ni_chan);
++    result->asr_channel.channel = ieee80211_chan2number(ic, fNextNodeToSend->ni_chan);
+ #if __IO80211_TARGET < __MAC_13_0
+     result->asr_channel.flags = ieeeChanFlag2apple(fNextNodeToSend->ni_chan->ic_flags, -1);
+ #else
+diff -ruN --exclude=.git a/ForbiddenItlwm/AirportVirtualIOCTL.cpp t6g/ForbiddenItlwm/AirportVirtualIOCTL.cpp
+--- a/ForbiddenItlwm/AirportVirtualIOCTL.cpp	2026-12-14 14:51:10
++++ t6g/ForbiddenItlwm/AirportVirtualIOCTL.cpp	2026-12-15 14:56:44
+@@ -286,7 +286,8 @@
+     data->version = APPLE80211_VERSION;
+     for (int i = 0; i < IEEE80211_CHAN_MAX; i++) {
+         struct ieee80211_channel *channel = &ic->ic_channels[i];
+-        if (channel->ic_freq != 0) {
++        // This list has no band field: a 6 GHz channel would alias the 2.4/5 GHz one with its number.
++        if (channel->ic_freq != 0 && !IEEE80211_IS_CHAN_6GHZ(channel)) {
+             int chanNum = ieee80211_chan2ieee(ic, channel);
+             data->chan_num[data->num_chan_specs] = chanNum;
+             data->support_80Mhz[data->num_chan_specs] = IEEE80211_IS_CHAN_VHT80(channel);
+diff -ruN --exclude=.git a/ForbiddenItlwm/WCL/WCL.cpp t6g/ForbiddenItlwm/WCL/WCL.cpp
+--- a/ForbiddenItlwm/WCL/WCL.cpp	2026-12-14 14:51:10
++++ t6g/ForbiddenItlwm/WCL/WCL.cpp	2026-12-15 14:56:44
+@@ -17,6 +17,13 @@
+ #include <crypto/sha1.h>
+ #include <WCLScanDiag.hpp>
+ 
++// AirportWCL band index for a HAL channel (chanspec band bits, channel lists).
++static unsigned wclChannelBand(const ieee80211_channel *channel)
++{
++    return IEEE80211_IS_CHAN_6GHZ(channel) ? AirportWCL::kBand6GHz :
++        IEEE80211_IS_CHAN_5GHZ(channel) ? AirportWCL::kBand5GHz : AirportWCL::kBand2GHz;
++}
++
+ extern IOCommandGate *_fCommandGate;
+ 
+ namespace {
+@@ -306,8 +313,10 @@
+                 if (!isset(ic->ic_chan_active, i) || !channel->ic_freq)
+                     continue;
+                 auto &entry = info->channels[info->count++];
+-                entry.channel = i;
+-                entry.channelSpec = uint16_t(i | (IEEE80211_IS_CHAN_5GHZ(channel) ? 0xd000 : 0x1000));
++                entry.channel = uint8_t(ieee80211_chan2number(ic, channel));
++                entry.channelSpec = AirportWCL::channelSpec20(entry.channel, wclChannelBand(channel));
++                if (IEEE80211_IS_CHAN_6GHZ(channel))
++                    info->supports6GHz = 1;
+                 if (channel->ic_flags & IEEE80211_CHAN_DFS)
+                     entry.flags |= 2;
+                 if (channel->ic_flags & IEEE80211_CHAN_PASSIVE)
+@@ -568,8 +577,11 @@
+     ieee80211com *ic = fHalService->get80211Controller();
+     if (!node->ni_chan || node->ni_chan == IEEE80211_CHAN_ANYC)
+         return;
++    // channel: ic_channels[] index (the WCL scan bitmap uses it); number: what macOS sees.
+     unsigned channel = ieee80211_chan2ieee(ic, node->ni_chan);
+-    if (!channel || channel > 196)
++    const unsigned number = ieee80211_chan2number(ic, node->ni_chan);
++    if (!channel || channel > IEEE80211_CHAN_MAX || !number || number > 233 ||
++        (!IEEE80211_IS_CHAN_6GHZ(node->ni_chan) && number > 196))
+         return;
+     size_t size = sizeof(AirportWCL::BeaconMetadata) + length;
+     auto metadata = static_cast<AirportWCL::BeaconMetadata *>(IOMalloc(size));
+@@ -577,8 +589,8 @@
+         return;
+     *metadata = {};
+     metadata->ieLength = uint32_t(length);
+-    metadata->channelSpec = uint16_t(channel | (IEEE80211_IS_CHAN_5GHZ(node->ni_chan) ? 0xd000 : 0x1000));
+-    metadata->channel = channel;
++    metadata->channelSpec = AirportWCL::channelSpec20(number, wclChannelBand(node->ni_chan));
++    metadata->channel = number;
+     uint32_t ssidLength = node->ni_esslen;
+     const uint8_t *ssid = node->ni_essid;
+     if (ssidLength == 0 && wclHasHiddenSsid &&
+@@ -1595,7 +1607,7 @@
+         const ieee80211_channel *channel = &ic->ic_channels[i];
+         if (!isset(ic->ic_chan_active, i) || !channel->ic_freq)
+             continue;
+-        AirportWCL::appendChannel(*info, i, IEEE80211_IS_CHAN_5GHZ(channel),
++        AirportWCL::appendChannel(*info, ieee80211_chan2number(ic, channel), wclChannelBand(channel),
+             channel->ic_flags & IEEE80211_CHAN_DFS,
+             channel->ic_flags & IEEE80211_CHAN_PASSIVE,
+             IEEE80211_IS_CHAN_HT40(channel) || IEEE80211_IS_CHAN_VHT40(channel),
+diff -ruN --exclude=.git a/ForbiddenItlwm/WCL/WCL.hpp t6g/ForbiddenItlwm/WCL/WCL.hpp
+--- a/ForbiddenItlwm/WCL/WCL.hpp	2026-12-14 14:51:10
++++ t6g/ForbiddenItlwm/WCL/WCL.hpp	2026-12-15 14:56:44
+@@ -270,9 +270,17 @@
+     uint8_t reserved1[2];
+     uint32_t firmwareChannelSpec[400];
+     uint32_t channelBitmap[400];
+-    uint8_t reserved2[0x2720 - 0x1910];
++    uint8_t reserved2[400];
++    /*
++     * Per Ersiter/Eric-AirportItlwm (WCL.hpp, 0x1aa0): IO80211 takes any
++     * channel above 14 for 5 GHz unless this byte is set, so a 6 GHz channel
++     * needs it to be advertised as 6 GHz.
++     */
++    uint8_t sixGHz[400];
++    uint8_t reserved3[0x2720 - 0x1c30];
+ };
+ static_assert(sizeof(NativeChannelInfo) == 0x2720, "CHANNELS_INFO native size");
++static_assert(offsetof(NativeChannelInfo, sixGHz) == 0x1aa0, "CHANNELS_INFO 6 GHz flag");
+ static_assert(offsetof(NativeChannelInfo, country) == 8, "CHANNELS_INFO country");
+ static_assert(offsetof(NativeChannelInfo, count) == 0xc, "CHANNELS_INFO count");
+ static_assert(offsetof(NativeChannelInfo, channelSpec) == 0xe, "CHANNELS_INFO chanspec");
+@@ -285,13 +293,27 @@
+ static_assert(offsetof(NativeChannelInfo, firmwareChannelSpec) == 0xc90, "CHANNELS_INFO firmware chanspec");
+ static_assert(offsetof(NativeChannelInfo, channelBitmap) == 0x12d0, "CHANNELS_INFO bitmap");
+ 
+-inline bool appendChannel(NativeChannelInfo &info, unsigned channel, bool fiveGHz,
++/*
++ * 20 MHz chanspec for a channel number and band. Band bits: 2.4 GHz 0x0000,
++ * 5 GHz 0xc000, 6 GHz 0x4000 (the value Ersiter/Eric-AirportItlwm uses and
++ * reports working with macOS 26), plus 0x1000 for 20 MHz.
++ */
++enum ChannelBandIndex : unsigned { kBand2GHz = 0, kBand5GHz = 1, kBand6GHz = 2 };
++inline uint16_t channelSpec20(unsigned channel, unsigned band) {
++    if (!channel || channel > 255)
++        return 0;
++    return uint16_t(channel | 0x1000 | (band == kBand5GHz ? 0xc000 : band == kBand6GHz ? 0x4000 : 0));
++}
++
++inline bool appendChannel(NativeChannelInfo &info, unsigned channel, unsigned band,
+                           bool dfs, bool passive, bool supports40MHz, bool supports80MHz)
+ {
+     if (!channel || channel > 255 || info.count >= 400)
+         return false;
++    const bool fiveGHz = band == kBand5GHz, sixGHz = band == kBand6GHz;
+     unsigned index = info.count++;
+-    uint16_t spec = uint16_t(channel | (fiveGHz ? 0xd000 : 0x1000));
++    uint16_t spec = channelSpec20(channel, band);
++    info.sixGHz[index] = sixGHz;
+     info.channelSpec[index] = spec;
+     info.firmwareChannelSpec[index] = spec;
+     info.channel[index] = channel;
+@@ -299,7 +321,7 @@
+     info.passive[index] = passive;
+     info.supports40MHz[index] = supports40MHz;
+     info.supports80MHz[index] = supports80MHz;
+-    info.channelBitmap[index] = 3U | (fiveGHz ? 4U : 0U) |
++    info.channelBitmap[index] = 3U | (fiveGHz ? 4U : sixGHz ? 0x200U : 0U) |
+         (dfs ? 8U : 0U) | (passive ? 32U : 0U);
+     return true;
+ }
+@@ -575,8 +597,19 @@
+     for (uint32_t i = 0; i < count; ++i) {
+         const uint8_t *entry = p + 0x58 + size_t(i) * 12;
+         uint32_t channel = read32(entry + 4), flags = read32(entry + 8);
+-        // Do not confuse 6 GHz channel numbers with overlapping 2.4 GHz ones.
+-        if (!channel || channel > 196 || (flags & 0x2000))
++        /*
++         * The bitmap is indexed like the HAL's ic_channels[]: 2.4/5 GHz at
++         * their number, 6 GHz (APPLE80211_C_FLAG_6GHZ, 0x2000) at
++         * 181 + (N + 3) / 4, so 6 GHz numbers never alias 2.4 GHz ones.
++         */
++        if (flags & 0x2000) {
++            if (channel >= 1 && channel <= 233 && (channel - 1) % 4 == 0) {
++                const unsigned index = 181 + (channel + 3) / 4;
++                out.channels[index / 8] |= 1U << (index % 8);
++            }
++            continue;
++        }
++        if (!channel || channel > 196)
+             continue;
+         if (((flags & 0x8) && channel > 14) || ((flags & 0x10) && channel <= 14))
+             continue;
+diff -ruN --exclude=.git a/include/Airport/apple80211_var.h t6g/include/Airport/apple80211_var.h
+--- a/include/Airport/apple80211_var.h	2026-12-14 14:51:10
++++ t6g/include/Airport/apple80211_var.h	2026-12-15 14:56:44
+@@ -259,6 +259,7 @@
+     // extension channel is below.
+     APPLE80211_C_FLAG_80MHZ        = 0x400,  // name made up - set if channelWidth == 80 && 5ghz && AC
+     APPLE80211_C_FLAG_160MHZ       = 0x800,  // zxystd: Apple Broadcom not use it, but we can use!
++    APPLE80211_C_FLAG_6GHZ         = 0x2000, // 6 GHz; value as used by Ersiter/Eric-AirportItlwm (8a66d05)
+ };
+ 
+ enum apple80211_rate_flag
+diff -ruN --exclude=.git a/include/He6Ghz.hpp t6g/include/He6Ghz.hpp
+--- a/include/He6Ghz.hpp	1970-01-01 08:00:00
++++ t6g/include/He6Ghz.hpp	2026-12-15 14:56:44
+@@ -0,0 +1,84 @@
++// -itlwm6g: pure 6 GHz helpers shared by net80211 and the host test (tests/he_6ghz.cpp).
++//
++// 1. The BSS width from the 6 GHz Operation Information of an HE Operation element
++//    (IEEE 802.11ax-2021 9.4.2.249; Linux ieee80211_chandef_he_6ghz_oper()).
++// 2. The HE 6 GHz Band Capabilities value we send (9.4.2.263, element extension 59;
++//    Linux ieee80211_put_he_6ghz_cap()).
++#ifndef HE6GHZ_HPP
++#define HE6GHZ_HPP
++
++#include <stddef.h>
++#include <stdint.h>
++
++namespace ItlHe6 {
++
++constexpr uint32_t kOpVhtInfo = 0x00004000;     // IEEE80211_HE_OPERATION_VHT_OPER_INFO
++constexpr uint32_t kOpCoHosted = 0x00008000;    // IEEE80211_HE_OPERATION_CO_HOSTED_BSS
++constexpr uint32_t kOp6GhzInfo = 0x00020000;    // IEEE80211_HE_OPERATION_6GHZ_OP_INFO
++
++// 6 GHz channel number to centre frequency (channel 2 is the odd one at 5935 MHz).
++constexpr unsigned mhz(unsigned channel) { return channel == 2 ? 5935 : 5950 + 5 * channel; }
++constexpr bool validNumber(unsigned channel) { return channel >= 1 && channel <= 233 && (channel - 1) % 4 == 0; }
++
++struct Chandef {
++    bool ok;            // false: no usable 6 GHz Operation Information (HE is then not used)
++    unsigned width;     // 20, 40, 80 or 160
++    unsigned centre;    // MHz
++};
++
++// opt/optLen: the optional part of the HE Operation element after the basic HE-MCS set.
++// usable(centre, width): every 20 MHz channel of that span is one we may use.
++template <class Usable>
++inline Chandef chandef(unsigned primary, unsigned primaryMHz, uint32_t params, const uint8_t *opt, size_t optLen,
++                       bool cap160, Usable usable) {
++    Chandef out{false, 20, primaryMHz};
++    if (!(params & kOp6GhzInfo) || !opt)
++        return out;
++    size_t off = ((params & kOpVhtInfo) ? 3 : 0) + ((params & kOpCoHosted) ? 1 : 0);
++    if (off + 5 > optLen)
++        return out;
++    const uint8_t *op = opt + off;   // primary, control, ccfs0, ccfs1, minimum rate
++    if (op[0] != primary)
++        return out;
++    out.ok = true;
++    const unsigned ccfs0 = op[2], ccfs1 = op[3];
++    switch (op[1] & 3) {
++    case 1: out.width = 40; out.centre = mhz(ccfs0); break;
++    case 2: out.width = 80; out.centre = mhz(ccfs0); break;
++    case 3:
++        // CCFS1 is the 160 MHz centre, CCFS0 the 80 MHz half that holds the primary.
++        out.width = 80; out.centre = mhz(ccfs0);
++        if (cap160 && ccfs1 && (ccfs1 > ccfs0 ? ccfs1 - ccfs0 : ccfs0 - ccfs1) == 8) {
++            out.width = 160; out.centre = mhz(ccfs1);
++        }
++        break;
++    default: break;
++    }
++    // The primary has to sit inside the span.
++    if (out.width > 20 && (primaryMHz + 10 > out.centre + out.width / 2 || primaryMHz + out.width / 2 < out.centre + 10)) {
++        out.width = 20; out.centre = primaryMHz;
++    }
++    if (out.width == 160 && !usable(out.centre, 160u)) {
++        out.width = 80;
++        out.centre = primaryMHz < out.centre ? out.centre - 40 : out.centre + 40;
++    }
++    if (out.width >= 40 && !usable(out.centre, out.width)) {
++        out.width = 20; out.centre = primaryMHz;
++    }
++    return out;
++}
++
++// ampduParams: HT A-MPDU parameters byte; vhtcaps/htcaps: our VHT/HT capability fields.
++inline uint16_t bandCapa(uint8_t ampduParams, uint32_t vhtcaps, uint16_t htcaps) {
++    uint16_t capa = uint16_t((ampduParams & 0x1c) >> 2);         // minimum MPDU start spacing, bits 0-2
++    capa |= uint16_t(((vhtcaps >> 23) & 7) << 3);                // maximum A-MPDU length exponent, bits 3-5
++    capa |= uint16_t((vhtcaps & 3) << 6);                         // maximum MPDU length, bits 6-7
++    capa |= uint16_t(((htcaps & 0x000c) >> 2) << 9);              // SM power save, bits 9-10
++    if (vhtcaps & 0x10000000) capa |= 0x1000;                     // RX antenna pattern consistency
++    if (vhtcaps & 0x20000000) capa |= 0x2000;                     // TX antenna pattern consistency
++    return capa;
++}
++
++}  // namespace ItlHe6
++
++#endif
+diff -ruN --exclude=.git a/itl80211/openbsd/net80211/ieee80211.c t6g/itl80211/openbsd/net80211/ieee80211.c
+--- a/itl80211/openbsd/net80211/ieee80211.c	2026-12-14 14:56:36
++++ t6g/itl80211/openbsd/net80211/ieee80211.c	2026-12-15 14:56:44
+@@ -207,7 +207,8 @@
+                 ic->ic_modecaps |= 1<<IEEE80211_MODE_11N;
+             if (IEEE80211_IS_CHAN_AC(c))
+                 ic->ic_modecaps |= 1<<IEEE80211_MODE_11AC;
+-            if (IEEE80211_IS_CHAN_N(c) && (ic->ic_flags & IEEE80211_F_HEON)) {
++            if ((IEEE80211_IS_CHAN_N(c) || IEEE80211_IS_CHAN_6GHZ(c)) &&
++                (ic->ic_flags & IEEE80211_F_HEON)) {
+                 ic->ic_modecaps |= 1<<IEEE80211_MODE_11AX;
+                 ic->ic_caps |= IEEE80211_C_HE;
+             }
+@@ -299,7 +300,11 @@
+ u_int
+ ieee80211_mhz2ieee(u_int freq, u_int flags)
+ {
+-    if (flags & IEEE80211_CHAN_2GHZ) {    /* 2GHz band */
++    if (flags & IEEE80211_CHAN_6GHZ) {    /* 6GHz band */
++        if (freq == 5935)                 /* channel 2 */
++            return 2;
++        return (freq - 5950) / 5;
++    } else if (flags & IEEE80211_CHAN_2GHZ) {    /* 2GHz band */
+         if (freq == 2484)
+             return 14;
+         if (freq < 2484)
+@@ -315,6 +320,8 @@
+             return (freq - 2407) / 5;
+         if (freq < 5000)
+             return 15 + ((freq - 2512) / 20);
++        if (freq > 5950)                  /* 6GHz: above 5 GHz channel 181 (5905) */
++            return (freq - 5950) / 5;
+         return (freq - 5000) / 5;
+     }
+ }
+@@ -336,12 +343,59 @@
+ }
+ 
+ /*
++ * Convert channel to the IEEE channel number used on the air, by the
++ * firmware and by macOS. Differs from ieee80211_chan2ieee() (the index into
++ * ic_channels[]) only for 6 GHz channels.
++ */
++u_int
++ieee80211_chan2number(struct ieee80211com *ic, const struct ieee80211_channel *c)
++{
++    if (c == IEEE80211_CHAN_ANYC)
++        return IEEE80211_CHAN_ANY;
++    if (ic->ic_channels <= c && c <= &ic->ic_channels[IEEE80211_CHAN_MAX]) {
++        if (c->ic_flags & IEEE80211_CHAN_6GHZ)
++            return ieee80211_mhz2ieee(c->ic_freq, c->ic_flags);
++        return c - ic->ic_channels;
++    }
++    return ieee80211_chan2ieee(ic, c);
++}
++
++/*
++ * Map a channel number and a band (IEEE80211_CHAN_2GHZ/5GHZ/6GHZ, or 0 for
++ * "2.4/5 GHz, whichever the number says") to the index into ic_channels[].
++ * Returns 0 if the channel is not one the driver set up.
++ */
++u_int
++ieee80211_ieee2chanidx(struct ieee80211com *ic, u_int chan, u_int flags)
++{
++    u_int idx;
++
++    if (flags & IEEE80211_CHAN_6GHZ) {
++        if (!IEEE80211_6GHZ_VALID_CHAN(chan))
++            return 0;
++        idx = IEEE80211_6GHZ_CHAN2IDX(chan);
++    } else {
++        idx = chan;
++    }
++    if (idx == 0 || idx > IEEE80211_CHAN_MAX || ic->ic_channels[idx].ic_flags == 0)
++        return 0;
++    if (((ic->ic_channels[idx].ic_flags & IEEE80211_CHAN_6GHZ) != 0) !=
++        ((flags & IEEE80211_CHAN_6GHZ) != 0))
++        return 0;
++    return idx;
++}
++
++/*
+  * Convert IEEE channel number to MHz frequency.
+  */
+ u_int
+ ieee80211_ieee2mhz(u_int chan, u_int flags)
+ {
+-    if (flags & IEEE80211_CHAN_2GHZ) {    /* 2GHz band */
++    if (flags & IEEE80211_CHAN_6GHZ) {    /* 6GHz band */
++        if (chan == 2)
++            return 5935;
++        return 5950 + chan * 5;
++    } else if (flags & IEEE80211_CHAN_2GHZ) {    /* 2GHz band */
+         if (chan == 14)
+             return 2484;
+         if (chan < 14)
+@@ -1167,9 +1221,15 @@
+         IEEE80211_CHAN_A,    /* IEEE80211_MODE_11A */
+         IEEE80211_CHAN_B,    /* IEEE80211_MODE_11B */
+         IEEE80211_CHAN_PUREG,    /* IEEE80211_MODE_11G */
+-        IEEE80211_CHAN_HT,    /* IEEE80211_MODE_11N */
+-        IEEE80211_CHAN_VHT | IEEE80211_CHAN_HT,    /* IEEE80211_MODE_11AC */
+-        IEEE80211_CHAN_VHT | IEEE80211_CHAN_HT,    /* IEEE80211_MODE_11AX */
++        /*
++         * 6 GHz channels carry neither HT nor VHT flags (HE only), but the
++         * active set built for 11n/11ac/11ax must keep them: the driver moves
++         * to 11ac/11ax as soon as it joins such an AP and still has to scan
++         * 6 GHz afterwards.
++         */
++        IEEE80211_CHAN_HT | IEEE80211_CHAN_6GHZ,    /* IEEE80211_MODE_11N */
++        IEEE80211_CHAN_VHT | IEEE80211_CHAN_HT | IEEE80211_CHAN_6GHZ,    /* IEEE80211_MODE_11AC */
++        IEEE80211_CHAN_VHT | IEEE80211_CHAN_HT | IEEE80211_CHAN_6GHZ,    /* IEEE80211_MODE_11AX */
+     };
+     const struct ieee80211_channel *c;
+     u_int modeflags;
+@@ -1352,7 +1412,7 @@
+     }
+     
+     /* Deduce a legacy mode based on the channel characteristics. */
+-    if (IEEE80211_IS_CHAN_5GHZ(chan))
++    if (IEEE80211_IS_CHAN_5GHZ(chan) || IEEE80211_IS_CHAN_6GHZ(chan))
+         return IEEE80211_MODE_11A;
+     else if (chan->ic_flags & (IEEE80211_CHAN_OFDM|IEEE80211_CHAN_DYN))
+         return IEEE80211_MODE_11G;
+diff -ruN --exclude=.git a/itl80211/openbsd/net80211/ieee80211_input.c t6g/itl80211/openbsd/net80211/ieee80211_input.c
+--- a/itl80211/openbsd/net80211/ieee80211_input.c	2026-12-14 14:56:36
++++ t6g/itl80211/openbsd/net80211/ieee80211_input.c	2026-12-15 14:56:44
+@@ -1802,6 +1802,13 @@
+      else
+          bchan = ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan);
+     chan = bchan;
++    /*
++     * bchan is an index into ic_channels[]. On 6 GHz it is not the channel
++     * number, and 6 GHz beacons carry no DS Parameter Set or HT Operation
++     * channel (those number 2.4/5 GHz channels), so keep the receive channel.
++     */
++    const int rx6ghz = bchan <= IEEE80211_CHAN_MAX &&
++        IEEE80211_IS_CHAN_6GHZ(&ic->ic_channels[bchan]);
+     erp = 0;
+     dtim_count = dtim_period = 0;
+     while (frm + 2 <= efrm) {
+@@ -1824,7 +1831,8 @@
+                     ic->ic_stats.is_rx_elem_toosmall++;
+                     break;
+                 }
+-                chan = frm[2];
++                if (!rx6ghz)
++                    chan = frm[2];
+                 break;
+             case IEEE80211_ELEMID_XRATES:
+                 xrates = frm;
+@@ -1861,7 +1869,8 @@
+                     break;
+                 }
+                 htop = frm;
+-                chan = frm[2];
++                if (!rx6ghz)
++                    chan = frm[2];
+                 break;
+             case IEEE80211_ELEMID_TIM:
+                 if (frm[1] > 3) {
+@@ -2875,6 +2884,7 @@
+     associd = LE_READ_2(frm); frm += 2;
+     
+     rates = xrates = edcaie = wmmie = htcaps = htop = vhtcap = vhtopmode = hecap = heopmode = NULL;
++    ni->ni_he_6ghz_capa = 0;
+     while (frm + 2 <= efrm) {
+         if (frm + 2 + frm[1] > efrm) {
+             ic->ic_stats.is_rx_elem_toosmall++;
+@@ -2934,6 +2944,9 @@
+                     case IEEE80211_ELEMID_EXT_HE_SPR:
+                         break;
+                     case IEEE80211_ELEMID_EXT_HE_6GHZ_CAPA:
++                        /* HE 6 GHz Band Capabilities: A-MPDU limits for 6 GHz (no HT element there). */
++                        if (frm[1] >= 3)
++                            ni->ni_he_6ghz_capa = LE_READ_2(frm + 3);
+                         break;
+                 }
+                 break;
+diff -ruN --exclude=.git a/itl80211/openbsd/net80211/ieee80211_ioctl.c t6g/itl80211/openbsd/net80211/ieee80211_ioctl.c
+--- a/itl80211/openbsd/net80211/ieee80211_ioctl.c	2026-12-14 14:56:36
++++ t6g/itl80211/openbsd/net80211/ieee80211_ioctl.c	2026-12-15 14:56:44
+@@ -98,7 +98,7 @@
+ 	bcopy(ni->ni_essid, nr->nr_nwid, IEEE80211_NWID_LEN);
+ 
+ 	/* Channel and rates */
+-	nr->nr_channel = ieee80211_chan2ieee(ic, ni->ni_chan);
++	nr->nr_channel = ieee80211_chan2number(ic, ni->ni_chan);
+ 	if (ni->ni_chan != IEEE80211_CHAN_ANYC)
+         nr->nr_chan_flags = ni->ni_chan->ic_flags;
+ 	if (ic->ic_curmode != IEEE80211_MODE_11N)
+@@ -828,7 +828,7 @@
+ 			chan = ic->ic_bss->ni_chan;
+ 			break;
+ 		}
+-		chanreq->i_channel = ieee80211_chan2ieee(ic, chan);
++		chanreq->i_channel = ieee80211_chan2number(ic, chan);
+ 		break;
+ 	case SIOCG80211ALLCHANS:
+ 		error = kernel_copyout(ic->ic_channels,
+diff -ruN --exclude=.git a/itl80211/openbsd/net80211/ieee80211_node.c t6g/itl80211/openbsd/net80211/ieee80211_node.c
+--- a/itl80211/openbsd/net80211/ieee80211_node.c	2026-12-14 14:56:36
++++ t6g/itl80211/openbsd/net80211/ieee80211_node.c	2026-12-15 14:56:44
+@@ -487,8 +487,8 @@
+     if (ni->ni_capinfo & IEEE80211_CAPINFO_PRIVACY)
+         score += 4;
+     
+-    /* 5GHz with a good signal */
+-    if (IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) &&
++    /* 5 or 6GHz with a good signal */
++    if ((IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) || IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)) &&
+         ni->ni_rssi > min_5ghz_rssi)
+         score += 2;
+     
+@@ -1418,7 +1418,8 @@
+             if (IEEE80211_IS_CHAN_2GHZ(ni->ni_chan) &&
+                 (selbs2 == NULL || ni->ni_rssi > selbs2->ni_rssi))
+                 selbs2 = ni;
+-            else if (IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) &&
++            else if ((IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) ||
++                      IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)) &&
+                      (selbs5 == NULL || ni->ni_rssi > selbs5->ni_rssi))
+                 selbs5 = ni;
+         } else if (selbs == NULL || ni->ni_rssi > selbs->ni_rssi)
+diff -ruN --exclude=.git a/itl80211/openbsd/net80211/ieee80211_node.h t6g/itl80211/openbsd/net80211/ieee80211_node.h
+--- a/itl80211/openbsd/net80211/ieee80211_node.h	2026-12-14 14:56:36
++++ t6g/itl80211/openbsd/net80211/ieee80211_node.h	2026-12-15 14:56:44
+@@ -475,6 +475,7 @@
+     uint16_t        ni_he_oper_nss_set;
+     uint8_t         ni_he_optional[9];
+     uint8_t         ni_he_mu_edca[13]; /* QoS info + four AC records */
++    uint16_t        ni_he_6ghz_capa;   /* AP's HE 6 GHz Band Capabilities (ext 59), 0 = absent */
+     uint32_t        ni_he_txrate_kbps; /* Last firmware HE SU rate, 0 if unknown */
+     uint8_t         ni_he_tx_nss;
+     uint8_t         ni_he_requested; /* HE capabilities sent in association request */
+@@ -736,6 +737,7 @@
+ void ieee80211_clear_vhtcaps(struct ieee80211_node *);
+ int ieee80211_setup_hecaps(struct ieee80211_node *, const uint8_t *,
+                            uint8_t);
++int ieee80211_he_6ghz_chandef(struct ieee80211com *, struct ieee80211_node *);
+ int ieee80211_setup_heop(struct ieee80211_node *, const uint8_t *,
+     uint8_t);
+ int ieee80211_setup_rates(struct ieee80211com *,
+diff -ruN --exclude=.git a/itl80211/openbsd/net80211/ieee80211_output.c t6g/itl80211/openbsd/net80211/ieee80211_output.c
+--- a/itl80211/openbsd/net80211/ieee80211_output.c	2026-12-14 14:56:36
++++ t6g/itl80211/openbsd/net80211/ieee80211_output.c	2026-12-15 14:56:44
+@@ -43,6 +43,7 @@
+  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+  */
+ 
++#include <He6Ghz.hpp>
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/mbuf.h>
+@@ -812,7 +813,7 @@
+ {
+ 	*frm++ = IEEE80211_ELEMID_DSPARMS;
+     *frm++ = 1;
+-    *frm++ = ieee80211_chan2ieee(ic, ni->ni_chan);
++    *frm++ = ieee80211_chan2number(ic, ni->ni_chan);
+     return frm;
+ }
+ 
+@@ -1368,6 +1369,23 @@
+     return frm;
+ }
+ 
++/*
++ * HE 6 GHz Band Capabilities element (IEEE 802.11ax-2021 9.4.2.263, element
++ * extension 59), mandatory in an association request on 6 GHz, where it
++ * stands in for the A-MPDU and MPDU limits of the HT/VHT elements. Built
++ * from our own HT/VHT values as Linux ieee80211_put_he_6ghz_cap() does.
++ */
++u_int8_t *
++ieee80211_add_he_6ghz_capa(u_int8_t *frm, struct ieee80211com *ic)
++{
++    const uint16_t capa = ItlHe6::bandCapa(ic->ic_ampdu_params, ic->ic_vhtcaps, ic->ic_htcaps);
++    *frm++ = IEEE80211_ELEMID_EXTENSION;
++    *frm++ = 3;
++    *frm++ = IEEE80211_ELEMID_EXT_HE_6GHZ_CAPA;
++    LE_WRITE_2(frm, capa);
++    return frm + 2;
++}
++
+ #ifndef IEEE80211_STA_ONLY
+ /*
+  * Add an HT Operation element to a frame (see 7.3.2.58).
+@@ -1377,7 +1395,7 @@
+ {
+ 	*frm++ = IEEE80211_ELEMID_HTOP;
+     *frm++ = 22;
+-    *frm++ = ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan);
++    *frm++ = ieee80211_chan2number(ic, ic->ic_bss->ni_chan);
+     *frm++ = ic->ic_bss->ni_htop0;
+     LE_WRITE_2(frm, ic->ic_bss->ni_htop1); frm += 2;
+     LE_WRITE_2(frm, ic->ic_bss->ni_htop2); frm += 2;
+@@ -1742,8 +1760,10 @@
+ 	u_int8_t *frm;
+ 	u_int16_t capinfo;
+ 	/* VHT is only defined for 5 GHz; do not advertise it on 2.4 GHz. */
++	/* Neither HT nor VHT elements go out on 6 GHz (Linux mlme.c does the same). */
++	const int six = IEEE80211_IS_CHAN_6GHZ(ni->ni_chan);
+ 	int vht_on = (ic->ic_flags & IEEE80211_F_VHTON) &&
+-	    !IEEE80211_IS_CHAN_2GHZ(ni->ni_chan);
++	    !IEEE80211_IS_CHAN_2GHZ(ni->ni_chan) && !six;
+ 
+ 	m = ieee80211_getmgmt(MBUF_DONTWAIT, MT_DATA,
+ 	    2 + 2 +
+@@ -1767,6 +1787,7 @@
+ 	    ((ic->ic_flags & IEEE80211_F_HTON) ? sizeof(struct ieee80211_ie_htcap) + sizeof(struct ieee80211_wme_info) : 0) +
+         (vht_on ? sizeof(struct ieee80211_ie_vhtcap) + 2 : 0) +
+         ((ic->ic_flags & IEEE80211_F_HEON) ? (sizeof(struct ieee80211_he_cap_elem) + 2 + 1 + sizeof(struct ieee80211_he_mcs_nss_supp) + IEEE80211_HE_PPE_THRES_MAX_LEN) : 0)
++        + (six ? 2 + 1 + 2 : 0)     /* HE 6 GHz Band Capabilities */
+         + 9
+ 	);
+ 	if (m == NULL)
+@@ -1823,7 +1844,8 @@
+ 		frm = ieee80211_add_wpa(frm, ic, ni);
+ 	}
+ 	if (ic->ic_flags & IEEE80211_F_HTON) {
+-		frm = ieee80211_add_htcaps(frm, ic);
++		if (!six)
++			frm = ieee80211_add_htcaps(frm, ic);
+ 		frm = ieee80211_add_wme_info(frm, ic);
+ 	}
+     
+@@ -1833,6 +1855,8 @@
+     ni->ni_he_requested = ieee80211_he_supported(ic, ni);
+     if (ni->ni_he_requested)
+         frm = ieee80211_add_hecaps(frm, ic);
++    if (six && ni->ni_he_requested)
++        frm = ieee80211_add_he_6ghz_capa(frm, ic);
+     /*
+      * Append the Apple Device IE (OUI 00:17:f2, type 0x0a, TLV 0x00 len 1 val 0x04),
+      * matching WCLWnmAgent::addAppleDeviceIE. iOS Personal Hotspot in hidden Instant
+diff -ruN --exclude=.git a/itl80211/openbsd/net80211/ieee80211_proto.c t6g/itl80211/openbsd/net80211/ieee80211_proto.c
+--- a/itl80211/openbsd/net80211/ieee80211_proto.c	2026-12-14 14:56:36
++++ t6g/itl80211/openbsd/net80211/ieee80211_proto.c	2026-12-15 14:56:44
+@@ -47,6 +47,7 @@
+  * IEEE 802.11 protocol support.
+  */
+ 
++#include <He6Ghz.hpp>
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/mbuf.h>
+@@ -710,7 +711,8 @@
+ 
+     for (freq = center - width / 2 + 10; freq < center + width / 2;
+          freq += 20) {
+-        chan = ieee80211_mhz2ieee(freq, c->ic_flags);
++        chan = ieee80211_ieee2chanidx(ic, ieee80211_mhz2ieee(freq, c->ic_flags),
++            c->ic_flags & IEEE80211_CHAN_6GHZ);
+         if (chan == 0 || chan > IEEE80211_CHAN_MAX ||
+             ic->ic_channels[chan].ic_freq != freq ||
+             (ic->ic_channels[chan].ic_flags & perm) == 0)
+@@ -742,7 +744,8 @@
+     } else
+         return 0;
+ 
+-    chan = ieee80211_mhz2ieee(sec, c->ic_flags);
++    chan = ieee80211_ieee2chanidx(ic, ieee80211_mhz2ieee(sec, c->ic_flags),
++        c->ic_flags & IEEE80211_CHAN_6GHZ);
+     if (chan == 0 || chan > IEEE80211_CHAN_MAX ||
+         ic->ic_channels[chan].ic_flags == 0 ||
+         ic->ic_channels[chan].ic_freq != sec)
+@@ -941,9 +944,17 @@
+         (ni->ni_flags & (IEEE80211_NODE_HECAP | IEEE80211_NODE_HEOP)) !=
+             (IEEE80211_NODE_HECAP | IEEE80211_NODE_HEOP))
+         return 0;
+-    if (ni->ni_he_oper_params & (IEEE80211_HE_OPERATION_TWT_REQUIRED |
+-        IEEE80211_HE_OPERATION_6GHZ_OP_INFO))
++    if (ni->ni_he_oper_params & IEEE80211_HE_OPERATION_TWT_REQUIRED)
+         return 0;
++    /*
++     * 6 GHz Operation Information is understood only on a 6 GHz channel
++     * (ieee80211_he_6ghz_chandef()); elsewhere it stays a reason to skip HE.
++     * With ic_he_6ghz_only (-itlwm6g on MLD firmware) HE is for 6 GHz only.
++     */
++    if (!IEEE80211_IS_CHAN_6GHZ(ni->ni_chan) &&
++        ((ni->ni_he_oper_params & IEEE80211_HE_OPERATION_6GHZ_OP_INFO) ||
++         ic->ic_he_6ghz_only))
++        return 0;
+     uint16_t tx = ieee80211_he_mcs_intersection(
+         le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80),
+         le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_80));
+@@ -967,14 +978,68 @@
+     return 1;
+ }
+ 
++/* Whether every 20 MHz channel of [centre - width/2, centre + width/2] is a 6 GHz channel we set up. */
++static int
++ieee80211_he_6ghz_span_usable(struct ieee80211com *ic, u_int centre, u_int width)
++{
++    u_int freq;
++
++    if (centre < 5945 || width < 20)
++        return 0;
++    for (freq = centre - width / 2 + 10; freq < centre + width / 2; freq += 20) {
++        u_int idx = ieee80211_ieee2chanidx(ic,
++            ieee80211_mhz2ieee(freq, IEEE80211_CHAN_6GHZ), IEEE80211_CHAN_6GHZ);
++        if (idx == 0 || ic->ic_channels[idx].ic_freq != freq)
++            return 0;
++    }
++    return 1;
++}
++
++/*
++ * The BSS width on 6 GHz comes from the 6 GHz Operation Information of the
++ * HE Operation element (IEEE 802.11ax-2021 9.4.2.249, Linux
++ * ieee80211_chandef_he_6ghz_oper()): primary channel, width, CCFS0/1.
++ * Sets ni_chw and ic_center_freq1. Returns 0 when the element has no such
++ * information or names another primary channel, in which case HE is not
++ * used (the AP is then joined as a legacy 11a BSS at 20 MHz, which a 6 GHz
++ * AP normally refuses).
++ */
++int
++ieee80211_he_6ghz_chandef(struct ieee80211com *ic, struct ieee80211_node *ni)
++{
++    struct ieee80211_channel *c = ni->ni_chan;
++
++    if (!(ni->ni_flags & IEEE80211_NODE_HEOP) || !IEEE80211_IS_CHAN_6GHZ(c))
++        return 0;
++    const ItlHe6::Chandef def = ItlHe6::chandef(ieee80211_chan2number(ic, c), c->ic_freq,
++        ni->ni_he_oper_params, ni->ni_he_optional, sizeof(ni->ni_he_optional),
++        (ic->ic_he_cap_elem.phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G) != 0,
++        [ic](unsigned centre, unsigned width) {
++            return ieee80211_he_6ghz_span_usable(ic, centre, width) != 0;
++        });
++    if (!def.ok)
++        return 0;
++    ni->ni_chw = def.width == 160 ? IEEE80211_CHAN_WIDTH_160 :
++        def.width == 80 ? IEEE80211_CHAN_WIDTH_80 :
++        def.width == 40 ? IEEE80211_CHAN_WIDTH_40 : IEEE80211_CHAN_WIDTH_20;
++    c->ic_center_freq1 = def.centre;
++    c->ic_center_freq2 = 0;
++    XYLog("HE 6 GHz: channel %u width %u centre %u\n", ieee80211_chan2number(ic, c), def.width, def.centre);
++    return 1;
++}
++
+ void
+ ieee80211_he_negotiate(struct ieee80211com *ic, struct ieee80211_node *ni)
+ {
+     ni->ni_flags &= ~IEEE80211_NODE_HE;
+     ni->ni_he_txrate_kbps = 0;
+     ni->ni_he_tx_nss = 0;
++    /* 6 GHz has no HT: HE stands alone there (IEEE 802.11ax-2021 26.17.2). */
++    const bool six = IEEE80211_IS_CHAN_6GHZ(ni->ni_chan);
+     if (!ni->ni_he_requested || !ieee80211_he_supported(ic, ni) ||
+-        !(ni->ni_flags & IEEE80211_NODE_HT) || !(ni->ni_flags & IEEE80211_NODE_QOS))
++        (!six && !(ni->ni_flags & IEEE80211_NODE_HT)) || !(ni->ni_flags & IEEE80211_NODE_QOS))
++        return;
++    if (six && !ieee80211_he_6ghz_chandef(ic, ni))
+         return;
+     uint16_t tx = ieee80211_he_mcs_intersection(le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80),
+         le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_80));
+diff -ruN --exclude=.git a/itl80211/openbsd/net80211/ieee80211_proto.h t6g/itl80211/openbsd/net80211/ieee80211_proto.h
+--- a/itl80211/openbsd/net80211/ieee80211_proto.h	2026-12-14 14:56:36
++++ t6g/itl80211/openbsd/net80211/ieee80211_proto.h	2026-12-15 14:56:44
+@@ -157,6 +157,7 @@
+ extern	u_int8_t *ieee80211_add_tie(u_int8_t *, u_int8_t, u_int32_t);
+ extern  u_int8_t *ieee80211_add_vhtcaps(u_int8_t *, struct ieee80211com *);
+ extern  u_int8_t *ieee80211_add_hecaps(u_int8_t *, struct ieee80211com *);
++extern  u_int8_t *ieee80211_add_he_6ghz_capa(u_int8_t *, struct ieee80211com *);
+ extern	int ieee80211_parse_rsn(struct ieee80211com *, const u_int8_t *,
+ 		struct ieee80211_rsnparams *);
+ extern	int ieee80211_parse_wpa(struct ieee80211com *, const u_int8_t *,
+diff -ruN --exclude=.git a/itl80211/openbsd/net80211/ieee80211_var.h t6g/itl80211/openbsd/net80211/ieee80211_var.h
+--- a/itl80211/openbsd/net80211/ieee80211_var.h	2026-12-14 14:56:45
++++ t6g/itl80211/openbsd/net80211/ieee80211_var.h	2026-12-15 14:56:44
+@@ -319,7 +319,24 @@
+ #define IEEE80211_CHAN_VHT80    0x08000000 /* VHT80 channel */
+ #define IEEE80211_CHAN_VHT160    0x10000000 /* VHT160 channel */
+ #define IEEE80211_CHAN_VHT80_80    0x20000000 /* VHT80+80 channel */
++#define IEEE80211_CHAN_6GHZ    0x40000000 /* 6 GHz spectrum channel */
+ 
++/*
++ * 6 GHz channel numbers (1, 5, ... 233) overlap the 2.4 and 5 GHz numbers, so
++ * ic_channels[] is indexed by a channel *index*: 2.4/5 GHz channels sit at their
++ * own number, 6 GHz channel N at 181 + (N + 3) / 4 (182 .. 240). Use
++ * ieee80211_chan2ieee() for the index (bitmaps, ic_channels[]) and
++ * ieee80211_chan2number() for the number that goes on the air, to the firmware
++ * or to macOS. ieee80211_ieee2chanidx() maps a (number, band) pair back.
++ */
++#define IEEE80211_6GHZ_CHAN_FIRST_IDX   182
++#define IEEE80211_6GHZ_CHAN_LAST_IDX    240
++#define IEEE80211_6GHZ_CHAN2IDX(_n)     (181 + ((_n) + 3) / 4)
++#define IEEE80211_6GHZ_IDX2CHAN(_i)     (((_i) - 181) * 4 - 3)
++#define IEEE80211_6GHZ_VALID_CHAN(_n)   ((_n) >= 1 && (_n) <= 233 && (((_n) - 1) % 4) == 0)
++/* Preferred scanning channels: 5, 21, 37, ... 229 (IEEE 802.11ax-2021 26.17.2.3.3). */
++#define IEEE80211_6GHZ_IS_PSC(_n)       ((_n) >= 5 && (_n) <= 229 && (((_n) - 5) % 16) == 0)
++
+ #define IEEE80211_CHAN_HT40    (IEEE80211_CHAN_HT40U | IEEE80211_CHAN_HT40D)
+ #define IEEE80211_CHAN_HT    (IEEE80211_CHAN_HT20 | IEEE80211_CHAN_HT40)
+ 
+@@ -329,7 +346,7 @@
+                 | IEEE80211_CHAN_VHT160)
+ 
+ #define IEEE80211_CHAN_ALL  \
+-    (IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ | \
++    (IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ | IEEE80211_CHAN_6GHZ | \
+     IEEE80211_CHAN_CCK | IEEE80211_CHAN_OFDM | IEEE80211_CHAN_PASSIVE | IEEE80211_CHAN_DYN | IEEE80211_CHAN_XR | \
+     IEEE80211_CHAN_HT | IEEE80211_CHAN_VHT)
+ 
+@@ -362,6 +379,8 @@
+ 	(((_c)->ic_flags & IEEE80211_CHAN_2GHZ) != 0)
+ #define	IEEE80211_IS_CHAN_5GHZ(_c) \
+ 	(((_c)->ic_flags & IEEE80211_CHAN_5GHZ) != 0)
++#define	IEEE80211_IS_CHAN_6GHZ(_c) \
++	(((_c)->ic_flags & IEEE80211_CHAN_6GHZ) != 0)
+ #define	IEEE80211_IS_CHAN_OFDM(_c) \
+ 	(((_c)->ic_flags & IEEE80211_CHAN_OFDM) != 0)
+ #define	IEEE80211_IS_CHAN_CCK(_c) \
+@@ -556,6 +575,11 @@
+ 	int			ic_sae_pt_valid;
+ 	int			ic_sae_pwe_valid;
+ 	int			ic_wpa3;
++	/*
++	 * -itlwm6g on MLD firmware: HE is negotiated only with 6 GHz APs.
++	 * 0 everywhere else, so 2.4/5 GHz behave as without the flag.
++	 */
++	int			ic_he_6ghz_only;
+ 	CTimeout*		ic_rsn_timeout;
+ 	int			ic_tkip_micfail;
+ 	u_int64_t		ic_tkip_micfail_last_tsc;
+@@ -783,6 +807,9 @@
+ u_int	ieee80211_mhz2ieee(u_int, u_int);
+ u_int	ieee80211_chan2ieee(struct ieee80211com *,
+ 		const struct ieee80211_channel *);
++u_int	ieee80211_chan2number(struct ieee80211com *,
++		const struct ieee80211_channel *);
++u_int	ieee80211_ieee2chanidx(struct ieee80211com *, u_int, u_int);
+ u_int	ieee80211_ieee2mhz(u_int, u_int);
+ int	ieee80211_min_basic_rate(struct ieee80211com *);
+ int	ieee80211_max_basic_rate(struct ieee80211com *);
+diff -ruN --exclude=.git a/itlwm/ItlNetworkUserClient.cpp t6g/itlwm/ItlNetworkUserClient.cpp
+--- a/itlwm/ItlNetworkUserClient.cpp	2026-12-14 14:51:10
++++ t6g/itlwm/ItlNetworkUserClient.cpp	2026-12-15 14:56:44
+@@ -130,7 +130,7 @@
+     st->op_mode = ic->ic_curmode > 0 ? (enum itl_phy_mode)(ic->ic_curmode - 1) : ITL80211_MODE_11A;
+     st->max_mcs = ic_bss->ni_txmcs;
+     st->cur_mcs = ic_bss->ni_txmcs;
+-    st->channel = ieee80211_chan2ieee(ic, ic_bss->ni_chan);
++    st->channel = ieee80211_chan2number(ic, ic_bss->ni_chan);
+     switch (ic->ic_bss->ni_chw) {
+         case IEEE80211_CHAN_WIDTH_40:
+             st->band_width = 40;
+@@ -381,7 +381,7 @@
+     bzero(ni, sizeof(*ni));
+     
+     ni->ni_rsncaps = that->fNextNodeToSend->ni_capinfo;;
+-    ni->channel = ieee80211_chan2ieee(ic, that->fNextNodeToSend->ni_chan);
++    ni->channel = ieee80211_chan2number(ic, that->fNextNodeToSend->ni_chan);
+     ni->ni_rsncipher = (enum itl80211_cipher)that->fNextNodeToSend->ni_rsncipher;
+     ni->rsn_akms = that->fNextNodeToSend->ni_rsnakms;
+     ni->rsn_ciphers = that->fNextNodeToSend->ni_rsnciphers;
+diff -ruN --exclude=.git a/itlwm/hal_iwx/ItlIwx.cpp t6g/itlwm/hal_iwx/ItlIwx.cpp
+--- a/itlwm/hal_iwx/ItlIwx.cpp	2026-12-15 10:42:34
++++ t6g/itlwm/hal_iwx/ItlIwx.cpp	2026-12-15 14:56:44
+@@ -1748,16 +1748,18 @@
+    36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92,
+    96, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
+    149, 153, 157, 161, 165, 169, 173, 177, 181,
+-#ifdef notyet
+-   /* 6-7 GHz */
++   /*
++    * 6-7 GHz. These numbers repeat 2.4/5 GHz ones; iwx_init_channel_map()
++    * stores them at IEEE80211_6GHZ_CHAN2IDX() and only with -itlwm6g.
++    */
+    1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61, 65, 69,
+    73, 77, 81, 85, 89, 93, 97, 101, 105, 109, 113, 117, 121, 125, 129,
+    133, 137, 141, 145, 149, 153, 157, 161, 165, 169, 173, 177, 181, 185,
+    189, 193, 197, 201, 205, 209, 213, 217, 221, 225, 229, 233
+-#endif
+ };
+ 
+ #define IWX_NUM_2GHZ_CHANNELS    14
++#define IWX_NUM_5GHZ_CHANNELS    37    /* 36 .. 181 in both tables */
+ #define IWX_FIRST_2GHZ_HT_MINUS        5
+ #define IWX_LAST_2GHZ_HT_PLUS        9
+ 
+@@ -2076,7 +2078,30 @@
+     return isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_MLD_API_SUPPORT);
+ }
+ 
++/*
++ * 6 GHz is used only when asked for (-itlwm6g) on a UHB card whose firmware
++ * puts a band in the scan channel config (SCAN_EXT_CHAN_VER) and in received
++ * frames (BAND_IN_RX_DATA): without both the driver cannot tell 6 GHz channel
++ * N from 2.4/5 GHz channel N.
++ */
++bool ItlIwx::
++iwx_6ghz_usable(struct iwx_softc *sc)
++{
++    return sc->sc_6ghz_enabled && sc->sc_uhb_supported &&
++        isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_SCAN_EXT_CHAN_VER) &&
++        isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_BAND_IN_RX_DATA);
++}
++
++/* The firmware's PHY band for a channel (PHY context, link, scan). */
+ uint8_t ItlIwx::
++iwx_chan_band(const struct ieee80211_channel *c)
++{
++    if (IEEE80211_IS_CHAN_6GHZ(c))
++        return IWX_PHY_BAND_6;
++    return IEEE80211_IS_CHAN_2GHZ(c) ? IWX_PHY_BAND_24 : IWX_PHY_BAND_5;
++}
++
++uint8_t ItlIwx::
+ iwx_lookup_notif_ver(struct iwx_softc *sc, uint8_t grp, uint8_t cmd)
+ {
+     const struct iwx_fw_cmd_version *entry;
+@@ -5973,10 +5998,23 @@
+     int ch_idx;
+     struct ieee80211_channel *channel;
+     uint32_t ch_flags;
+-    int is_5ghz;
++    int is_5ghz, is_6ghz;
+     int flags, hw_value;
+     int nchan;
+     const uint8_t *nvm_channels;
++    /*
++     * The UHB profile layout (110 entries) follows the card's configuration;
++     * whether its 6 GHz part is used follows -itlwm6g and the firmware: the
++     * scan channel config must carry a band (API 58, SCAN_EXT_CHAN_VER) and
++     * received frames must say which band they came in on (API 59,
++     * BAND_IN_RX_DATA), since 6 GHz channel numbers repeat 2.4/5 GHz ones.
++     */
++    const bool use6ghz = iwx_6ghz_usable(sc);
++    /* -itlwm6g diagnostic: what the firmware's profile (NVM or LAR/MCC reply) says about 6 GHz. */
++    unsigned six_entries = 0, six_valid = 0, six_active = 0, six_psc_valid = 0, six_indoor = 0;
++    char six_psc[160];
++    int six_psc_used = 0;
++    six_psc[0] = 0;
+ 
+     if (sc->sc_uhb_supported) {
+         nchan = nitems(iwx_nvm_channels_uhb);
+@@ -5993,22 +6031,46 @@
+         else
+             ch_flags = le16_to_cpup(channel_profile_v3 + ch_idx);
+ 
+-        is_5ghz = ch_idx >= IWX_NUM_2GHZ_CHANNELS;
++        is_6ghz = ch_idx >= IWX_NUM_2GHZ_CHANNELS + IWX_NUM_5GHZ_CHANNELS;
++        is_5ghz = ch_idx >= IWX_NUM_2GHZ_CHANNELS && !is_6ghz;
+         if (is_5ghz && !data->sku_cap_band_52GHz_enable)
+             ch_flags &= ~IWX_NVM_CHANNEL_VALID;
++        if (is_6ghz && sc->sc_6ghz_enabled) {
++            const unsigned n6 = sc->sc_uhb_supported ? iwx_nvm_channels_uhb[ch_idx] : 0;
++            ++six_entries;
++            if (ch_flags & IWX_NVM_CHANNEL_VALID) {
++                ++six_valid;
++                six_active += (ch_flags & IWX_NVM_CHANNEL_ACTIVE) ? 1 : 0;
++                six_indoor += (ch_flags & IWX_NVM_CHANNEL_INDOOR_ONLY) ? 1 : 0;
++                six_psc_valid += IEEE80211_6GHZ_IS_PSC(n6) ? 1 : 0;
++            }
++            if (IEEE80211_6GHZ_IS_PSC(n6) && six_psc_used >= 0 && size_t(six_psc_used) < sizeof(six_psc))
++                six_psc_used += snprintf(six_psc + six_psc_used, sizeof(six_psc) - six_psc_used,
++                    "%s%u=%x", six_psc_used ? " " : "", n6, ch_flags & 0xffff);
++        }
++        if (is_6ghz && !use6ghz)
++            ch_flags &= ~IWX_NVM_CHANNEL_VALID;
+         
+-        if (ch_flags & IWX_NVM_CHANNEL_160MHZ)
++        if (!is_6ghz && (ch_flags & IWX_NVM_CHANNEL_160MHZ))
+             data->vht160_supported = true;
+ 
+         hw_value = nvm_channels[ch_idx];
+-        channel = &ic->ic_channels[hw_value];
+-        for (unsigned k = 0; k < nitems(kItlChanFlagsDiag); ++k)   // awdl13: raw flags for ITLAWDLChanFlags
+-            if (kItlChanFlagsDiag[k] == hw_value)
+-                itlChanFlagsRaw[k] = ch_flags | 0x80000000U;
+-        if ((ch_flags & IWX_NVM_CHANNEL_VALID) && (ch_flags & IWX_NVM_CHANNEL_GO_CONCURRENT))
+-            setbit(awdlCoexIrConcurrent, hw_value);
+-        else
+-            clrbit(awdlCoexIrConcurrent, hw_value);
++        if (is_6ghz) {
++            /*
++             * 6 GHz has no AWDL use: keep the 2.4/5 GHz IR-concurrent bits
++             * and the awdl13 raw-flag diagnostic (both keyed by number).
++             */
++            channel = &ic->ic_channels[IEEE80211_6GHZ_CHAN2IDX(hw_value)];
++        } else {
++            channel = &ic->ic_channels[hw_value];
++            for (unsigned k = 0; k < nitems(kItlChanFlagsDiag); ++k)   // awdl13: raw flags for ITLAWDLChanFlags
++                if (kItlChanFlagsDiag[k] == hw_value)
++                    itlChanFlagsRaw[k] = ch_flags | 0x80000000U;
++            if ((ch_flags & IWX_NVM_CHANNEL_VALID) && (ch_flags & IWX_NVM_CHANNEL_GO_CONCURRENT))
++                setbit(awdlCoexIrConcurrent, hw_value);
++            else
++                clrbit(awdlCoexIrConcurrent, hw_value);
++        }
+ 
+         if (!(ch_flags & IWX_NVM_CHANNEL_VALID)) {
+             channel->ic_freq = 0;
+@@ -6016,7 +6078,15 @@
+             continue;
+         }
+ 
+-        if (!is_5ghz) {
++        if (is_6ghz) {
++            /*
++             * HE only: no HT/VHT flags, so net80211 never offers HT/VHT
++             * elements here. ieee80211_setmode() keeps 6 GHz channels in
++             * the 11n/11ac/11ax active sets by their band flag.
++             */
++            flags = IEEE80211_CHAN_6GHZ;
++            channel->ic_flags = IEEE80211_CHAN_OFDM | IEEE80211_CHAN_6GHZ;
++        } else if (!is_5ghz) {
+             flags = IEEE80211_CHAN_2GHZ;
+             channel->ic_flags
+                 = IEEE80211_CHAN_CCK
+@@ -6032,10 +6102,12 @@
+         if (!(ch_flags & IWX_NVM_CHANNEL_ACTIVE))
+             channel->ic_flags |= IEEE80211_CHAN_PASSIVE;
+ 
+-        if (data->sku_cap_11n_enable)
++        if (data->sku_cap_11n_enable && !is_6ghz)
+             channel->ic_flags |= IEEE80211_CHAN_HT20;
+ 
+-        if (!is_5ghz && (ch_flags & IWX_NVM_CHANNEL_40MHZ)) {
++        if (is_6ghz) {
++            /* widths for 6 GHz come from the HE operation; nothing to set */
++        } else if (!is_5ghz && (ch_flags & IWX_NVM_CHANNEL_40MHZ)) {
+             if (hw_value <= IWX_LAST_2GHZ_HT_PLUS) {
+                 channel->ic_flags |= IEEE80211_CHAN_HT40U;
+             }
+@@ -6050,7 +6122,7 @@
+             }
+         }
+ 
+-        if (data->sku_cap_11ac_enable) {
++        if (data->sku_cap_11ac_enable && !is_6ghz) {
+             if (ch_flags & IWX_NVM_CHANNEL_80MHZ) {
+                 channel->ic_flags |= IEEE80211_CHAN_VHT80;
+             }
+@@ -6068,8 +6140,22 @@
+         DPRINTFN(3, ("Ch. %d Flags %x [%sGHz] - No traffic\n",
+               hw_value,
+               channel->ic_flags,
++              IEEE80211_IS_CHAN_6GHZ(channel) ? "6" :
+               (!IEEE80211_IS_CHAN_2GHZ(channel)) ? "5.2" : "2.4"));
+     }
++    if (sc->sc_6ghz_enabled) {
++        char six[320];
++        snprintf(six, sizeof(six),
++            "source=%s profile=%d uhb=%d api58=%d api59=%d usable=%d entries=%u valid=%u active=%u indoor=%u "
++            "psc_valid=%u psc[%s]",
++            channel_profile_v4 && !channel_profile_v3 ? "v4" : channel_profile_v3 ? "v3" : "?",
++            nchan_profile, sc->sc_uhb_supported,
++            isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_SCAN_EXT_CHAN_VER) ? 1 : 0,
++            isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_BAND_IN_RX_DATA) ? 1 : 0,
++            use6ghz ? 1 : 0, six_entries, six_valid, six_active, six_indoor, six_psc_valid, six_psc);
++        sc->sc_pcitag->setProperty("Itlwm6GHzChannelMap", six);
++        XYLog("itlwm6g: %s\n", six);
++    }
+     // Which of the listener's candidate channels allow IR-concurrent use (diagnostic, set on every map).
+     char irc[32];
+     snprintf(irc, sizeof(irc), "6=%d 44=%d 149=%d", isset(awdlCoexIrConcurrent, 6) ? 1 : 0,
+@@ -6346,13 +6432,21 @@
+     memset(&ic->ic_he_mcs_nss_supp, 0xff, sizeof(ic->ic_he_mcs_nss_supp));
+     memset(ic->ic_ppe_thres, 0, sizeof(ic->ic_ppe_thres));
+     uint8_t version = iwx_lookup_cmd_ver(sc, IWX_DATA_PATH_GROUP, IWX_STA_HE_CTXT_CMD);
++    /*
++     * -itlwm6g on MLD firmware (no STA_HE_CTXT_CMD; HE parameters travel in
++     * LINK_CONFIG and STA_CONFIG): HE only towards 6 GHz APs, where it is
++     * mandatory. 2.4/5 GHz keep the non-HE behaviour of MLD firmware.
++     */
++    ic->ic_he_6ghz_only = 0;
++    const bool mldHe6 = (version == IWX_FW_CMD_VER_UNKNOWN || version == 0) &&
++        iwx_use_mld_api(sc) && iwx_6ghz_usable(sc);
+     /* Preinit builds modecaps before media_init enables HT. Requiring HTON
+      * here would omit 11ax from the initial capability table permanently.
+      * Negotiation still requires HT and QoS on the associated node. */
+     if (!sc->sc_nvm.sku_cap_11ax_enable ||
+         !(ic->ic_userflags & IEEE80211_F_HEON) ||
+         (ic->ic_userflags & IEEE80211_F_NOVHT) ||
+-        (version != 1 && version != 2))
++        (version != 1 && version != 2 && !mldHe6))
+         return;
+     unsigned rx = iwx_num_of_ant(iwx_fw_valid_rx_ant(sc));
+     unsigned tx = iwx_num_of_ant(iwx_fw_valid_tx_ant(sc));
+@@ -6385,6 +6479,10 @@
+         ic->ic_he_mcs_nss_supp.tx_mcs_160 = ic->ic_he_mcs_nss_supp.tx_mcs_80;
+     }
+     ic->ic_flags |= IEEE80211_F_HEON;
++    if (mldHe6) {
++        ic->ic_he_6ghz_only = 1;
++        sc->sc_pcitag->setProperty("Itlwm6GHzHE", "MLD: HE for 6 GHz APs only");
++    }
+     XYLog("Experimental HE enabled: context-v%u rx80=%04x tx80=%04x width-bits=%02x\n",
+         version, le16toh(ic->ic_he_mcs_nss_supp.rx_mcs_80),
+         le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80), ic->ic_he_cap_elem.phy_cap_info[0]);
+@@ -15055,7 +15153,19 @@
+     
+     len = le16toh(desc->mpdu_len);
+     const bool rxDescAx = sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210;
+-    const uint8_t rxDescChan = rxDescAx ? desc->v3.channel : desc->v1.channel;
++    /*
++     * rxDescChan is the index into ic_channels[]: the channel number on 2.4
++     * and 5 GHz, IEEE80211_6GHZ_CHAN2IDX() on 6 GHz. With BAND_IN_RX_DATA the
++     * firmware puts the band in mac_phy_idx bits 6-7 (Linux
++     * IWL_RX_MPDU_MAC_PHY_BAND_BAND_MASK); 6 GHz numbers repeat 2.4/5 GHz ones.
++     */
++    const uint8_t rxDescChanNum = rxDescAx ? desc->v3.channel : desc->v1.channel;
++    uint8_t rxDescChanIdx = rxDescChanNum;
++    if (rxDescAx && isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_BAND_IN_RX_DATA) &&
++        ((desc->mac_phy_idx & IWX_RX_MPDU_MAC_PHY_BAND_MASK) >> IWX_RX_MPDU_MAC_PHY_BAND_POS) == IWX_PHY_BAND_6)
++        rxDescChanIdx = IEEE80211_6GHZ_VALID_CHAN(rxDescChanNum) ?
++            uint8_t(IEEE80211_6GHZ_CHAN2IDX(rxDescChanNum)) : 0;
++    const uint8_t rxDescChan = rxDescChanIdx;
+     const uint32_t rxDescRate = le32toh(rxDescAx ? desc->v3.rate_n_flags : desc->v1.rate_n_flags);
+     const uint8_t rxDescMask = rxDescAx ? desc->v3.mac_context : 0;
+     if (ic->ic_opmode == IEEE80211_M_MONITOR) {
+@@ -15271,7 +15381,7 @@
+     awdlRxPhyInfo = phy_info;
+     if (sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210) {
+         rate_n_flags = le32toh(desc->v3.rate_n_flags);
+-        chanidx = desc->v3.channel;
++        chanidx = rxDescChan;
+         device_timestamp = desc->v3.gp2_on_air_rise;
+         rxi.rxi_tstamp = (uint32_t)le64toh(desc->v3.tsf_on_air_rise);
+     } else {
+@@ -16279,9 +16389,8 @@
+     cmd.action = htole32(action);
+     cmd.lmac_id = htole32(iwx_lmac_id(sc, chan));
+     
+-    cmd.ci.band = IEEE80211_IS_CHAN_2GHZ(chan) ?
+-    IWX_PHY_BAND_24 : IWX_PHY_BAND_5;
+-    cmd.ci.channel = htole32(ieee80211_chan2ieee(ic, chan));
++    cmd.ci.band = iwx_chan_band(chan);
++    cmd.ci.channel = htole32(ieee80211_chan2number(ic, chan));
+     cmd.ci.width = iwx_get_channel_width(ic, chan);
+     cmd.ci.ctrl_pos = iwx_get_ctrl_pos(ic, chan);
+ 
+@@ -16368,9 +16477,8 @@
+     cmd.action = htole32(action);
+     cmd.apply_time = htole32(apply_time);
+     
+-    cmd.ci.band = IEEE80211_IS_CHAN_2GHZ(chan) ?
+-    IWX_PHY_BAND_24 : IWX_PHY_BAND_5;
+-    cmd.ci.channel = htole32(ieee80211_chan2ieee(ic, chan));
++    cmd.ci.band = iwx_chan_band(chan);
++    cmd.ci.channel = htole32(ieee80211_chan2number(ic, chan));
+     cmd.ci.width = iwx_get_channel_width(ic, chan);
+     cmd.ci.ctrl_pos = iwx_get_ctrl_pos(ic, chan);
+ 
+@@ -16467,9 +16575,8 @@
+     cmd.action = htole32(action);
+     cmd.apply_time = htole32(apply_time);
+     
+-    cmd.ci.band = IEEE80211_IS_CHAN_2GHZ(chan) ?
+-    IWX_PHY_BAND_24 : IWX_PHY_BAND_5;
+-    cmd.ci.channel = ieee80211_chan2ieee(ic, chan);
++    cmd.ci.band = iwx_chan_band(chan);
++    cmd.ci.channel = ieee80211_chan2number(ic, chan);
+     cmd.ci.width = iwx_get_channel_width(ic, chan);
+     cmd.ci.ctrl_pos = iwx_get_ctrl_pos(ic, chan);
+     
+@@ -18572,18 +18679,33 @@
+                 ieee80211_chan2ieee(ic, c)))
+             continue;
+ #endif
+-        /* No 6 GHz representation here; don't mislabel it as 5 GHz in v17. */
+-        if (scan_ver == 17 && !IEEE80211_IS_CHAN_2GHZ(c) &&
++        const bool is6 = IEEE80211_IS_CHAN_6GHZ(c);
++        /*
++         * 6 GHz needs a band in the channel config. Without hints from a
++         * Reduced Neighbor Report only the preferred scanning channels are
++         * worth visiting (Linux skips the rest the same way), which also
++         * keeps the list inside the 67 slots of a v12+ request. A channel
++         * list macOS asked for explicitly is honoured as given.
++         */
++#ifdef AIRPORT_WCL
++        const bool explicitList = ic->ic_wcl_scan_requested && ic->ic_wcl_scan_restricted;
++#else
++        const bool explicitList = false;
++#endif
++        if (is6 && (!iwx_6ghz_usable(sc) ||
++                    !(scan_ver >= 14 && scan_ver != IWX_FW_CMD_VER_UNKNOWN) ||
++                    (!explicitList && !IEEE80211_6GHZ_IS_PSC(ieee80211_chan2number(ic, c)))))
++            continue;
++        if (!is6 && scan_ver == 17 && !IEEE80211_IS_CHAN_2GHZ(c) &&
+             !IEEE80211_IS_CHAN_5GHZ(c))
+             continue;
+ 
+-        channel_num = ieee80211_mhz2ieee(c->ic_freq, 0);
++        channel_num = ieee80211_chan2number(ic, c);
+         chan->flags = 0;
+         if ((scan_ver >= 14 && scan_ver != IWX_FW_CMD_VER_UNKNOWN) ||
+             isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_SCAN_EXT_CHAN_VER)) {
+             chan->v2.channel_num = channel_num;
+-            const uint8_t band = IEEE80211_IS_CHAN_2GHZ(c) ?
+-                IWX_PHY_BAND_24 : IWX_PHY_BAND_5;
++            const uint8_t band = iwx_chan_band(c);
+             if (scan_ver == 17)
+                 chan->flags = htole32((uint32_t)band << IWX_CHAN_CFG_FLAGS_BAND_POS);
+             else
+@@ -18607,6 +18729,17 @@
+             chan->flags = (chan->flags & ~htole32(0xffffu)) |
+                 htole32(ItlNativeScan::ssidMask(nativeScan.request) & 0xffffu);
+ #endif
++        /*
++         * 6 GHz: listen only. Probing there has its own rules (short SSID,
++         * 20 TU wait for unsolicited probe responses, no HT/VHT elements)
++         * that this request does not carry yet. In a request that also
++         * holds 2.4/5 GHz channels Linux marks 6 GHz ones FORCE_PASSIVE
++         * (iwl_mvm_umac_scan_cfg_channels_v7); the low bits are BSSID and
++         * short-SSID bitmaps there, not SSID selectors.
++         */
++        if (is6)
++            chan->flags = (chan->flags & ~htole32(0x07ffffffu)) |
++                htole32(IWX_UHB_CHAN_CFG_FLAG_FORCE_PASSIVE);
+         chan++;
+         nchan++;
+     }
+@@ -18947,7 +19080,8 @@
+     for (c = &ic->ic_channels[1], nchan = 0;
+          c <= &ic->ic_channels[IEEE80211_CHAN_MAX] &&
+          nchan < sc->sc_capa_n_scan_channels; c++) {
+-        if (c->ic_flags == 0)
++        /* The legacy (non-reduced) scan config has no band: 2.4/5 GHz only. */
++        if (c->ic_flags == 0 || IEEE80211_IS_CHAN_6GHZ(c))
+             continue;
+         scan_config->channel_array[nchan++] =
+         ieee80211_mhz2ieee(c->ic_freq, 0);
+@@ -21556,6 +21690,32 @@
+     cmd.bi = htole32(ni->ni_intval);
+     cmd.dtim_interval = htole32(ni->ni_intval * ni->ni_dtimperiod);
+ 
++    /*
++     * -itlwm6g: HE parameters of a 6 GHz BSS (only such a node can have
++     * IEEE80211_NODE_HE on MLD firmware), as Linux iwl_mvm_link_changed()
++     * fills them from the HE Operation and MU EDCA elements.
++     */
++    if ((modify_mask & IWX_LINK_CONTEXT_MODIFY_HE_PARAMS) &&
++        (ni->ni_flags & IEEE80211_NODE_HE) && ic->ic_he_6ghz_only) {
++        struct iwx_he_sta_context_cmd he;
++        uint32_t flags = 0;
++        iwx_build_he_sta(ni, &he);
++        cmd.htc_trig_based_pkt_ext = he.htc_trig_based_pkt_ext;
++        cmd.frame_time_rts_th = he.frame_time_rts_th;
++        cmd.bss_color = he.bss_color;
++        if (le32toh(he.flags) & IWX_HE_BSS_COLOR_DIS)
++            flags |= IWX_LINK_FLG_BSS_COLOR_DIS;
++        if (le32toh(he.flags) & IWX_HE_MU_EDCA_CW) {
++            flags |= IWX_LINK_FLG_MU_EDCA_CW;
++            memcpy(cmd.trig_based_txf, he.trig_based_txf, sizeof(cmd.trig_based_txf));
++        }
++        if (ni->ni_he_cap_elem.mac_cap_info[5] & IEEE80211_HE_MAC_CAP5_OM_CTRL_UL_MU_DATA_DIS_RX)
++            cmd.ul_mu_data_disable = 1;
++        cmd.flags = htole32(flags);
++        cmd.flags_mask = htole32(IWX_LINK_FLG_BSS_COLOR_DIS | IWX_LINK_FLG_MU_EDCA_CW);
++    } else
++        cmd.modify_mask &= ~htole32(IWX_LINK_CONTEXT_MODIFY_HE_PARAMS);
++
+     return iwx_send_cmd_pdu(sc, iwx_cmd_id(IWX_LINK_CONFIG_CMD,
+         IWX_MAC_CONF_GROUP, 0), 0, sizeof(cmd), &cmd);
+ #undef IWX_EXP2
+@@ -21601,6 +21761,30 @@
+             agg_size = (ni->ni_vhtcaps &
+                 IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK) >>
+                 IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT;
++        /*
++         * -itlwm6g, 6 GHz HE BSS (Linux iwl_mvm_get_sta_ampdu_dens() and
++         * iwl_mvm_mld_cfg_sta()): A-MPDU limits from the AP's HE 6 GHz Band
++         * Capabilities plus the HE exponent extension; packet extension,
++         * HTC and ACK-enabled from its HE Capabilities.
++         */
++        if ((ni->ni_flags & IEEE80211_NODE_HE) && sc->sc_ic.ic_he_6ghz_only &&
++            IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)) {
++            struct iwx_he_sta_context_cmd he;
++            mpdu_dens = ni->ni_he_6ghz_capa & 0x0007;
++            agg_size = (ni->ni_he_6ghz_capa & 0x0038) >> 3;
++            agg_size += u8_get_bits(ni->ni_he_cap_elem.mac_cap_info[3],
++                IEEE80211_HE_MAC_CAP3_MAX_AMPDU_LEN_EXP_MASK);
++            iwx_build_he_sta(ni, &he);
++            memset(cmd.pkt_ext, 7, sizeof(cmd.pkt_ext));
++            for (unsigned ss = 0; ss < 2; ss++)
++                for (unsigned bw = 0; bw < 4; bw++) {
++                    cmd.pkt_ext[ss][bw][0] = he.pkt_ext[ss][bw][0];
++                    cmd.pkt_ext[ss][bw][1] = he.pkt_ext[ss][bw][1];
++                }
++            cmd.htc_flags = he.htc_flags;
++            if (ni->ni_he_cap_elem.mac_cap_info[2] & IEEE80211_HE_MAC_CAP2_ACK_EN)
++                cmd.ack_enabled = htole32(1);
++        }
+         if (agg_size > (IWX_STA_FLG_MAX_AGG_SIZE_4M >>
+             IWX_STA_FLG_MAX_AGG_SIZE_SHIFT))
+             agg_size = IWX_STA_FLG_MAX_AGG_SIZE_4M >>
+@@ -22360,7 +22544,7 @@
+     /* Channel 44 was flagged passive in an earlier run; record what we join. */
+     if (in->in_ni.ni_chan && in->in_ni.ni_chan != IEEE80211_CHAN_ANYC) {
+         sc->sc_pcitag->setProperty("ItlwmMldAuthChan",
+-            ieee80211_chan2ieee(&sc->sc_ic, in->in_ni.ni_chan), 32);
++            ieee80211_chan2number(&sc->sc_ic, in->in_ni.ni_chan), 32);
+         sc->sc_pcitag->setProperty("ItlwmMldAuthChanFlags",
+             in->in_ni.ni_chan->ic_flags, 32);
+     }
+@@ -22619,11 +22803,14 @@
+ 
+     step = IWX_MLD_STEP_RUN_LINK;
+     iwx_mld_probe(sc, step, 0);
++    // -itlwm6g: HE parameters only for an HE (6 GHz) BSS; the mask is unchanged otherwise.
+     err = iwx_mld_link_config_cmd(sc, in, IWX_FW_CTXT_ACTION_MODIFY,
+         IWX_LINK_CONTEXT_MODIFY_RATES_INFO |
+         IWX_LINK_CONTEXT_MODIFY_PROTECT_FLAGS |
+         IWX_LINK_CONTEXT_MODIFY_QOS_PARAMS |
+-        IWX_LINK_CONTEXT_MODIFY_BEACON_TIMING, 1);
++        IWX_LINK_CONTEXT_MODIFY_BEACON_TIMING |
++        ((in->in_ni.ni_flags & IEEE80211_NODE_HE) && sc->sc_ic.ic_he_6ghz_only ?
++         IWX_LINK_CONTEXT_MODIFY_HE_PARAMS : 0), 1);
+     if (err)
+         goto fail;
+ 
+@@ -32705,6 +32892,11 @@
+     sc->sc_xtal_latency = sc->sc_cfg_params->xtal_latency;
+     sc->sc_tx_with_siso_diversity = sc->sc_cfg->tx_with_siso_diversity;
+     sc->sc_uhb_supported = sc->sc_cfg->uhb_supported;
++    {
++        int dummy;
++        sc->sc_6ghz_enabled = sc->sc_uhb_supported &&
++            PE_parse_boot_argn("-itlwm6g", &dummy, sizeof(dummy));
++    }
+     
+     /* Allocate DMA memory for loading firmware. */
+     ItlStartupStage(sc->sc_pcitag, "hal:dma-firmware-context");
+diff -ruN --exclude=.git a/itlwm/hal_iwx/ItlIwx.hpp t6g/itlwm/hal_iwx/ItlIwx.hpp
+--- a/itlwm/hal_iwx/ItlIwx.hpp	2026-12-15 10:42:34
++++ t6g/itlwm/hal_iwx/ItlIwx.hpp	2026-12-15 14:56:44
+@@ -556,6 +556,8 @@
+     int    iwx_run(struct iwx_softc *);
+     int    iwx_run_stop(struct iwx_softc *);
+     bool    iwx_use_mld_api(struct iwx_softc *);
++    bool    iwx_6ghz_usable(struct iwx_softc *);
++    uint8_t iwx_chan_band(const struct ieee80211_channel *);
+     void    iwx_mld_probe(struct iwx_softc *, uint32_t, int);
+     int    iwx_mld_mac_config_cmd(struct iwx_softc *, struct iwx_node *, uint32_t, int);
+     int    iwx_mld_link_config_cmd(struct iwx_softc *, struct iwx_node *, uint32_t,
+diff -ruN --exclude=.git a/itlwm/hal_iwx/if_iwxreg.h t6g/itlwm/hal_iwx/if_iwxreg.h
+--- a/itlwm/hal_iwx/if_iwxreg.h	2026-12-15 03:22:26
++++ t6g/itlwm/hal_iwx/if_iwxreg.h	2026-12-15 14:56:44
+@@ -3385,7 +3385,12 @@
+ /* Supported bands */
+ #define IWX_PHY_BAND_5  (0)
+ #define IWX_PHY_BAND_24 (1)
++#define IWX_PHY_BAND_6  (2)
+ 
++/* iwx_rx_mpdu_desc.mac_phy_idx: band of the received frame (BAND_IN_RX_DATA). */
++#define IWX_RX_MPDU_MAC_PHY_BAND_POS   6
++#define IWX_RX_MPDU_MAC_PHY_BAND_MASK  0xc0
++
+ /* Supported channel width, vary if there is VHT support */
+ #define IWX_PHY_VHT_CHANNEL_MODE20    (0x0)
+ #define IWX_PHY_VHT_CHANNEL_MODE40    (0x1)
+@@ -4916,6 +4921,12 @@
+ #define IWX_LINK_CONTEXT_MODIFY_BSS_COLOR_DISABLE (1 << 6)
+ #define IWX_LINK_CONTEXT_MODIFY_EHT_PARAMS      (1 << 7)
+ 
++/* LINK_CONFIG flags / flags_mask (Linux enum iwl_link_ctx_flags). */
++#define IWX_LINK_FLG_BSS_COLOR_DIS      (1 << 0)
++#define IWX_LINK_FLG_MU_EDCA_CW         (1 << 1)
++#define IWX_LINK_FLG_RU_2MHZ_BLOCK      (1 << 2)
++#define IWX_LINK_FLG_NDP_FEEDBACK_ENABLED (1 << 3)
++
+ #define IWX_LINK_PROT_FLG_TGG_PROTECT   (1 << 0)
+ #define IWX_LINK_PROT_FLG_HT_PROT       (1 << 1)
+ #define IWX_LINK_PROT_FLG_FAT_PROT      (1 << 2)
+@@ -7333,6 +7344,10 @@
+  * @iter_interval:    interval between two scan iterations on one channel.
+  */
+ #define IWX_CHAN_CFG_FLAGS_BAND_POS 30
++/* 6 GHz (UHB) channel config flags, scan v14+ (Linux enum iwl_uhb_chan_cfg_flags). */
++#define IWX_UHB_CHAN_CFG_FLAG_UNSOLICITED_PROBE_RES (1U << 24)
++#define IWX_UHB_CHAN_CFG_FLAG_PSC_CHAN_NO_LISTEN    (1U << 25)
++#define IWX_UHB_CHAN_CFG_FLAG_FORCE_PASSIVE         (1U << 26)
+ struct iwx_scan_channel_cfg_umac {
+     uint32_t flags;
+     union {
+diff -ruN --exclude=.git a/itlwm/hal_iwx/if_iwxvar.h t6g/itlwm/hal_iwx/if_iwxvar.h
+--- a/itlwm/hal_iwx/if_iwxvar.h	2026-12-14 15:00:06
++++ t6g/itlwm/hal_iwx/if_iwxvar.h	2026-12-15 14:56:44
+@@ -860,6 +860,8 @@
+     int sc_low_latency_xtal;
+     
+     int sc_uhb_supported;
++    /* -itlwm6g: build 6 GHz channels from the UHB profile (needs firmware APIs 58 and 59). */
++    int sc_6ghz_enabled;
+ 
+ #if NBPFILTER > 0
+ 	caddr_t			sc_drvbpf;
+diff -ruN --exclude=.git a/tests/he_6ghz.cpp t6g/tests/he_6ghz.cpp
+--- a/tests/he_6ghz.cpp	1970-01-01 08:00:00
++++ t6g/tests/he_6ghz.cpp	2026-12-15 14:56:44
+@@ -0,0 +1,72 @@
++// -itlwm6g: 6 GHz Operation Information -> BSS width, and the HE 6 GHz Band Capabilities we send (He6Ghz.hpp).
++#include <He6Ghz.hpp>
++#include <cassert>
++#include <cstdio>
++using namespace ItlHe6;
++
++static bool all(unsigned, unsigned) { return true; }
++static bool none(unsigned, unsigned) { return false; }
++// Only 80 MHz and narrower spans are usable (e.g. a card without 160 MHz channels set up).
++static bool upTo80(unsigned, unsigned width) { return width <= 80; }
++
++int main() {
++    assert(mhz(1) == 5955 && mhz(37) == 6135 && mhz(2) == 5935 && mhz(233) == 7115);
++    assert(validNumber(1) && validNumber(233) && !validNumber(2) && !validNumber(3) && !validNumber(237));
++
++    // 80 MHz on 37 (block 33-45, CCFS0 39): no VHT info, no co-hosted BSS.
++    const uint8_t op80[9] = {37, 2, 39, 0, 6};
++    Chandef d = chandef(37, mhz(37), kOp6GhzInfo, op80, sizeof(op80), true, all);
++    assert(d.ok && d.width == 80 && d.centre == mhz(39));
++    // Same with VHT info (3 bytes) and co-hosted BSS indicator (1 byte) in front.
++    const uint8_t op80b[9] = {0, 0, 0, 0, 37, 2, 39, 0, 6};
++    d = chandef(37, mhz(37), kOp6GhzInfo | kOpVhtInfo | kOpCoHosted, op80b, sizeof(op80b), true, all);
++    assert(d.ok && d.width == 80 && d.centre == mhz(39));
++    // Truncated: the info would run past the stored bytes.
++    d = chandef(37, mhz(37), kOp6GhzInfo | kOpVhtInfo | kOpCoHosted, op80b, 8, true, all);
++    assert(!d.ok);
++    // No 6 GHz information at all.
++    d = chandef(37, mhz(37), 0, op80, sizeof(op80), true, all);
++    assert(!d.ok);
++    // Another primary than the channel we heard it on.
++    d = chandef(33, mhz(33), kOp6GhzInfo, op80, sizeof(op80), true, all);
++    assert(!d.ok);
++
++    // 160 MHz on 37: CCFS0 39 (the 80 MHz half), CCFS1 47 (160 MHz centre, 33-61).
++    const uint8_t op160[9] = {37, 3, 39, 47, 6};
++    d = chandef(37, mhz(37), kOp6GhzInfo, op160, sizeof(op160), true, all);
++    assert(d.ok && d.width == 160 && d.centre == mhz(47));
++    // Without 160 MHz capability: the 80 MHz half.
++    d = chandef(37, mhz(37), kOp6GhzInfo, op160, sizeof(op160), false, all);
++    assert(d.ok && d.width == 80 && d.centre == mhz(39));
++    // 160 MHz span not usable: 80 MHz half that holds the primary (centre 47 - 40 MHz = 39).
++    d = chandef(37, mhz(37), kOp6GhzInfo, op160, sizeof(op160), true, upTo80);
++    assert(d.ok && d.width == 80 && d.centre == mhz(39));
++    // Primary in the upper half: 53 in 49-61, 80 MHz centre 55, 160 MHz centre 47.
++    const uint8_t op160u[9] = {53, 3, 55, 47, 6};
++    d = chandef(53, mhz(53), kOp6GhzInfo, op160u, sizeof(op160u), true, upTo80);
++    assert(d.ok && d.width == 80 && d.centre == mhz(55));
++    // Nothing wider than 20 usable.
++    d = chandef(37, mhz(37), kOp6GhzInfo, op160, sizeof(op160), true, none);
++    assert(d.ok && d.width == 20 && d.centre == mhz(37));
++    // 40 MHz on 37 (pair 37-41, CCFS0 39).
++    const uint8_t op40[9] = {37, 1, 39, 0, 6};
++    d = chandef(37, mhz(37), kOp6GhzInfo, op40, sizeof(op40), true, all);
++    assert(d.ok && d.width == 40 && d.centre == mhz(39));
++    // A centre that doesn't hold the primary (bogus CCFS0): 20 MHz.
++    const uint8_t opBad[9] = {37, 2, 55, 0, 6};
++    d = chandef(37, mhz(37), kOp6GhzInfo, opBad, sizeof(opBad), true, all);
++    assert(d.ok && d.width == 20 && d.centre == mhz(37));
++    // 20 MHz.
++    const uint8_t op20[9] = {5, 0, 5, 0, 6};
++    d = chandef(5, mhz(5), kOp6GhzInfo, op20, sizeof(op20), true, all);
++    assert(d.ok && d.width == 20 && d.centre == mhz(5));
++
++    // Band capabilities: A-MPDU spacing 4 us (5 << 2), VHT exponent 7, max MPDU 11454 (2),
++    // SM power save disabled (3 << 2), no antenna pattern bits.
++    const uint16_t capa = bandCapa(5 << 2, (7u << 23) | 2u, 3 << 2);
++    assert((capa & 7) == 5 && ((capa >> 3) & 7) == 7 && ((capa >> 6) & 3) == 2 && ((capa >> 9) & 3) == 3);
++    assert(!(capa & 0x3000) && !(capa & 0x0100) && !(capa & 0xc800));
++    assert(bandCapa(0, 0x30000000u, 0) == 0x3000);
++    std::puts("HE 6 GHz operation chandef and band capabilities: passed");
++    return 0;
++}
+diff -ruN --exclude=.git a/tests/ht_primary_channel.py t6g/tests/ht_primary_channel.py
+--- a/tests/ht_primary_channel.py	2026-12-14 14:51:10
++++ t6g/tests/ht_primary_channel.py	2026-12-15 14:56:44
+@@ -23,6 +23,7 @@
+     Controller controller{{}}; Controller *ic = &controller;
+     Rx rx{{received}}; Rx *rxi = &rx;
+     unsigned chan = received, bchan = received;
++    const bool rx6ghz = false;  // 6 GHz patch series: 2.4/5 GHz frames keep the element's channel
+     bool isprobe = false;
+     unsigned char element[24] = {{61, (unsigned char)length, (unsigned char)advertised}};
+     const unsigned char *frm = element, *htop = nullptr;
+diff -ruN --exclude=.git a/tests/wcl_6ghz.cpp t6g/tests/wcl_6ghz.cpp
+--- a/tests/wcl_6ghz.cpp	1970-01-01 08:00:00
++++ t6g/tests/wcl_6ghz.cpp	2026-12-15 14:56:44
+@@ -0,0 +1,51 @@
++// 6 GHz in the WCL helpers (WCL.hpp): chanspec band bits, CHANNELS_INFO entries, and scan requests whose
++// 6 GHz channels (APPLE80211_C_FLAG_6GHZ, 0x2000) land in the HAL-index bitmap (181 + (N + 3) / 4).
++#include <WCL.hpp>
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++using namespace AirportWCL;
++
++static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
++static bool bit(const uint8_t *map, unsigned i) { return map[i / 8] & (1U << (i % 8)); }
++
++int main() {
++    assert(channelSpec20(6, kBand2GHz) == 0x1006);
++    assert(channelSpec20(36, kBand5GHz) == 0xd024);
++    assert(channelSpec20(37, kBand6GHz) == 0x5025);
++    assert(channelSpec20(0, kBand6GHz) == 0);
++
++    static NativeChannelInfo info;
++    memset(&info, 0, sizeof(info));
++    assert(appendChannel(info, 149, kBand5GHz, false, false, true, true));
++    assert(appendChannel(info, 149, kBand6GHz, false, true, false, false));
++    assert(info.count == 2);
++    assert(info.channelSpec[0] == 0xd095 && !info.sixGHz[0] && (info.channelBitmap[0] & 4));
++    assert(info.channelSpec[1] == 0x5095 && info.sixGHz[1] && (info.channelBitmap[1] & 0x200) &&
++           !(info.channelBitmap[1] & 4) && (info.channelBitmap[1] & 32));
++
++    // A scan request: 2.4 GHz 1, 5 GHz 149, 6 GHz 1 and 149, an invalid 6 GHz 2, and a mislabelled 2.4 GHz 36.
++    const struct { uint32_t channel, flags; } entries[] = {
++        {1, 0x8}, {149, 0x10}, {1, 0x2000}, {149, 0x2000}, {2, 0x2000}, {36, 0x8}};
++    const uint32_t count = sizeof(entries) / sizeof(entries[0]);
++    std::vector<uint8_t> buffer(0x58 + count * 12);
++    put32(&buffer[0x40], 1);          // type
++    put32(&buffer[0x54], count);
++    for (uint32_t i = 0; i < count; ++i) {
++        put32(&buffer[0x58 + i * 12 + 4], entries[i].channel);
++        put32(&buffer[0x58 + i * 12 + 8], entries[i].flags);
++    }
++    ScanRequest scan;
++    assert(decodeScan(buffer.data(), buffer.size(), scan));
++    assert(bit(scan.channels, 1) && bit(scan.channels, 149));
++    assert(bit(scan.channels, 182));               // 6 GHz 1
++    assert(bit(scan.channels, 181 + (149 + 3) / 4)); // 6 GHz 149 -> 219
++    assert(!bit(scan.channels, 36));               // 2.4 GHz flag with a 5 GHz number
++    unsigned set = 0;
++    for (unsigned i = 0; i < 256; ++i) set += bit(scan.channels, i);
++    assert(set == 4);                              // 6 GHz 2 is not a 20 MHz channel
++    assert(scanChannelSelected(scan.channels, true, 219) && !scanChannelSelected(scan.channels, true, 183));
++    std::puts("WCL 6 GHz chanspecs, channel info and scan channel bitmap: passed");
++    return 0;
++}
+diff -ruN --exclude=.git a/tools/test_awdl.py t6g/tools/test_awdl.py
+--- a/tools/test_awdl.py	2026-12-15 14:33:04
++++ t6g/tools/test_awdl.py	2026-12-15 14:56:44
+@@ -7,7 +7,7 @@
+ 
+ root = Path(__file__).resolve().parents[1]
+ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-tests-") as directory:
+-    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_observation", "awdl_regulatory", "awdl_tx_burst", "awdl_peer_schedule", "awdl_peer_slots", "awdl_amsdu", "awdl_channel_mix", "awdl_airtime", "awdl_rx_dup", "awdl_sched_restart", "awdl_slot_diag", "awdl_frame_dump", "awdl_ba_tx_rules", "awdl_listener_width", "awdl_chain_rssi", "awdl_session_follow", "awdl_exec_plan", "awdl_peer_cache", "awdl_cache_stations", "awdl_election", "awdl_follow_windows", "awdl_follow_extras", "awdl_fixdfs2_roc", "awdl_rx_diag16", "awdl_pkt_diag17", "awdl_sui_bump18", "awdl_build_guard", "btleadv_hci", "btleadv_verify", "btleadv_advlog", "btleadv_kcsymbol", "btleadv_irk", "eapol_key_length", "ptk_derive", "wcl_transition", "wcl_sae", "wcl_scan_ssid", "wcl_hidden_ssid", "wcl_scan_diag", "counted_copy", "scan_cursor", "infra_report", "native_scan"):
++    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_observation", "awdl_regulatory", "awdl_tx_burst", "awdl_peer_schedule", "awdl_peer_slots", "awdl_amsdu", "awdl_channel_mix", "awdl_airtime", "awdl_rx_dup", "awdl_sched_restart", "awdl_slot_diag", "awdl_frame_dump", "awdl_ba_tx_rules", "awdl_listener_width", "awdl_chain_rssi", "awdl_session_follow", "awdl_exec_plan", "awdl_peer_cache", "awdl_cache_stations", "awdl_election", "awdl_follow_windows", "awdl_follow_extras", "awdl_fixdfs2_roc", "awdl_rx_diag16", "awdl_pkt_diag17", "awdl_sui_bump18", "awdl_build_guard", "btleadv_hci", "btleadv_verify", "btleadv_advlog", "btleadv_kcsymbol", "btleadv_irk", "eapol_key_length", "ptk_derive", "wcl_transition", "wcl_sae", "wcl_scan_ssid", "wcl_hidden_ssid", "wcl_scan_diag", "wcl_6ghz", "he_6ghz", "counted_copy", "scan_cursor", "infra_report", "native_scan"):
+         output = Path(directory) / name
+         subprocess.run([
+             "xcrun", "clang++", "-std=c++14",

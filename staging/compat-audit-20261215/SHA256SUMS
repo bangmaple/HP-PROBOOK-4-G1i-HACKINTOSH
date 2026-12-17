@@ -1,0 +1,5 @@
+fd479a2d06289ef88a0ee981aa5d10231bf2e64ca2dba39bd62b5a738d645235  apply_config.py
+8f2d8d5f2932446ee0297239afbbb1ac454ea70e78ec24e1c3fccb8511d1a3dd  extdisp-enable/README.md
+8ebf3f6af93ee0ccbf7e540b1d45cd8eb16671711953360ead3ed8f1652b32f7  extdisp-enable/verify.sh
+4e3c1bd796a736a960005b1318a49fca2f0d392f357e39cc86373ddb02f743f0  battery-sensors/SSDT-HPBATS.aml
+684f6467386da75b9772b62ffd1cbcf403dc2042f923f280277b33b8799ca1e0  ec-obf-ab/fan-props-saved.plist

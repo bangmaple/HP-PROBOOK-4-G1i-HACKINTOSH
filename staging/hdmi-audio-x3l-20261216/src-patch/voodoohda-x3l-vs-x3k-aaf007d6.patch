@@ -1,0 +1,227 @@
+diff -ru VoodooHDA-x3k-base/tranc/VoodooHDADevice.cpp VoodooHDA/tranc/VoodooHDADevice.cpp
+--- VoodooHDA-x3k-base/tranc/VoodooHDADevice.cpp	2026-12-16 18:10:13
++++ VoodooHDA/tranc/VoodooHDADevice.cpp	2026-12-16 18:19:41
+@@ -225,6 +225,17 @@
+ 	bzero(mSlotActRet, sizeof(mSlotActRet));
+ 	mRelinkAt = 135;	/* 30 s into the 5 min window */
+ 	mRelinkSkipLogged = false;
++	mHwSuspended = false;
++	mSleepFix = true;
++	mPollTick = 0;
++	mX3lFix = true;
++	boot_arg = 1;
++	if (PE_parse_boot_argn("vhda-x3l", &boot_arg, sizeof boot_arg) && boot_arg == 0)
++		mX3lFix = false;
++	boot_arg = 1;
++	if (PE_parse_boot_argn("vhda-sleepfix", &boot_arg, sizeof boot_arg) && boot_arg == 0)
++		mSleepFix = false;
++	boot_arg = 0;
+ 	if (PE_parse_boot_argn("vhda-lateprobe", &boot_arg, sizeof boot_arg))
+ 		mLateProbeMode = (boot_arg > 3U) ? 3U : boot_arg;
+ 	else if (PE_parse_boot_argn("-vhdalateprobe", &boot_arg, sizeof boot_arg))
+@@ -1171,6 +1182,13 @@
+ 		//logMsg("VoodooHDADevice[%p]::suspend\n", this);
+ 
+ 	LOCK();
++	if (mSleepFix) {
++		/* kext-audit x3k-a1: the 10 s poll timer runs on our own workloop and kept sending ~250 codec verbs per
++		 * tick to the reset controller during sleep (each verb then busy-waits up to 20 ms in sendCommands) */
++		mHwSuspended = true;
++		if (mTimerSource)
++			mTimerSource->cancelTimeout();
++	}
+ 		//Slice - trace PCI
+ /*	for (int i=0; i<0xff; i+=16) {
+ 		for(int j=0; j<15; j+=4)
+@@ -1201,6 +1219,8 @@
+ //	logMsg("Resetting controller...\n");
+ 	if (!resetController(false)) {
+ 		errorMsg("error: resetController failed\n");
++		if (mSleepFix)
++			UNLOCK();	/* kext-audit: stock returned with mLock held */
+ 		return false;
+ 	}
+ 
+@@ -1321,6 +1341,12 @@
+ 		IOLog("VoodooHDA HDMI: resume: STATESTS 0x%04x, late probe re-armed for 60 s\n",
+ 				(unsigned)readData16(HDAC_STATESTS));
+ 	}
++	if (mSleepFix && mHwSuspended) {
++		mHwSuspended = false;
++		mPollTick = 0;	/* publish the diag state on the first tick after wake */
++		if (mTimerSource && mTimerSource->isEnabled())
++			armPollTimer(2000);
++	}
+ 
+ 	UNLOCK();
+ 
+@@ -2122,6 +2148,15 @@
+ 
+ 	if (!mCodecs[cad] || !commands || (commands->numCommands < 1))
+ 		return;
++	UInt32 gctl;
++	if (mSleepFix && mHwSuspended && ((gctl = readData32(HDAC_GCTL)) == 0xffffffffU || !(gctl & HDAC_GCTL_CRST))) {
++		/* x3l (sleepfix): between suspend() and resume() the link is in reset (or the controller in D3, reads all
++		 * ones); a verb would busy-wait up to 20 ms with mLock held */
++		for (int i = 0; i < commands->numCommands; i++)
++			if (commands->responses)
++				commands->responses[i] = HDAC_INVALID;
++		return;
++	}
+ 
+ 	codec = mCodecs[cad];
+ 	codec->commands = commands;
+@@ -2857,6 +2892,9 @@
+     device->logMsg("total interrupts: %lld (%lld channel interrupts)\n", device->mTotalInt,
+ 			device->mTotalChanInt);
+ 
++	if (device->mSleepFix && device->mHwSuspended)
++		return;	/* kext-audit: asleep; resume() re-arms */
++
+ 	if (device->mLateProbeTicks > 0) {
+ 		device->mLateProbeTicks--;
+ 		/* hdmi-audio x3, mode 3: if the display codec has not shown up 30 s / 2 min after start, reset the link
+@@ -2868,14 +2906,35 @@
+ 	}
+ 
+ 	device->lock(__FUNCTION__);
++	if (device->mSleepFix && device->mHwSuspended) {	/* suspend() ran while we waited for mLock */
++		device->unlock(__FUNCTION__);
++		return;
++	}
+ 	device->intelHdmiPollPresence();
+ 	device->unlock(__FUNCTION__);
+ 	if (device->mLateProbeMode)
+ 		device->headsetMicPoll();	/* x3d: the combo-jack mic is visible only with a headset plugged */
+ 
+-	source->setTimeoutMS(device->mLateProbeTicks > 0 ? 2000 : 10000);
++	device->mPollTick++;
++	if (device->mSleepFix && device->mHwSuspended)
++		return;
++	if (device->mSleepFix)
++		device->armPollTimer(device->mLateProbeTicks > 0 ? 2000 : 10000);
++	else
++		source->setTimeoutMS(device->mLateProbeTicks > 0 ? 2000 : 10000);
+ }
+ 
++/* kext-audit x3k-a1: re-arm with leeway (20 %) so the kernel can coalesce the poll with other wakeups */
++void VoodooHDADevice::armPollTimer(UInt32 ms)
++{
++	if (!mTimerSource)
++		return;
++	AbsoluteTime interval, leeway;
++	nanoseconds_to_absolutetime((UInt64)ms * 1000000ULL, &interval);
++	nanoseconds_to_absolutetime((UInt64)ms * 200000ULL, &leeway);
++	mTimerSource->setTimeout(kIOTimeOptionsWithLeeway, interval, leeway);
++}
++
+ /********************************************************************************************/
+ /********************************************************************************************/
+ 
+@@ -3512,7 +3571,9 @@
+ 	}
+ 	if (mLateProbeMode)
+ 		intelUnshareAll();	/* x3i: idle pins must not sit on an active output's converter, before any stream */
+-	if (mLateProbeMode)
++	/* kext-audit x3k-a2: the ioreg diag readout (~150 verbs) once a minute instead of every tick; always during
++	 * the late-probe window and on the first tick after start/wake */
++	if (mLateProbeMode && (!mSleepFix || mLateProbeTicks > 0 || (mPollTick % 6) == 0))
+ 		intelHdmiPublishState();
+ }
+ 
+@@ -3795,6 +3856,10 @@
+ 	int n = 0;
+ 
+ 	LOCK();
++	if (mSleepFix && mHwSuspended) {
++		UNLOCK();
++		return;
++	}
+ 	for (int i = 0; i < mNumChannels && n < 8; i++) {
+ 		nid_t pin = headsetMicPin(&mChannels[i]);
+ 		if (pin == (nid_t)-1)
+diff -ru VoodooHDA-x3k-base/tranc/VoodooHDADevice.h VoodooHDA/tranc/VoodooHDADevice.h
+--- VoodooHDA-x3k-base/tranc/VoodooHDADevice.h	2026-12-16 18:10:13
++++ VoodooHDA/tranc/VoodooHDADevice.h	2026-12-16 18:17:13
+@@ -463,6 +463,13 @@
+ 	int mChannelsCap;	/* mChannels capacity when mLateProbeMode != 0 (no realloc after start) */
+ 	bool mLateProbing;	/* inside lateProbeCodecs() */
+ 	bool mStarted;	/* initHardware() has created the boot-time engines */
++	/* kext-audit 20261216 (x3k-a1): sleep quiesce for the poll timer. vhda-sleepfix=0 restores x3k behaviour. */
++	volatile bool mHwSuspended;	/* suspend() done, resume() not yet: no codec verbs, timer not re-armed */
++	bool mSleepFix;	/* default on */
++	UInt32 mPollTick;	/* 10 s poll counter (diag publish throttle) */
++	void armPollTimer(UInt32 ms);
++	/* x3l: per-direction OSS levels (the analog output and headset-mic engines share one pcmDevice); vhda-x3l=0 = x3k */
++	bool mX3lFix;
+ 	void lateProbeCodecs();
+ 	/* hdmi-audio x3: device-entry select, mode 3 relink, wake re-arm (all only with vhda-lateprobe) */
+ 	int mRelinksLeft;
+diff -ru VoodooHDA-x3k-base/tranc/VoodooHDAEngine.cpp VoodooHDA/tranc/VoodooHDAEngine.cpp
+--- VoodooHDA-x3k-base/tranc/VoodooHDAEngine.cpp	2026-12-16 18:10:13
++++ VoodooHDA/tranc/VoodooHDAEngine.cpp	2026-12-16 18:17:13
+@@ -364,6 +364,13 @@
+ 	return false;
+ }
+ 
++/* x3l: OSS mixer devices that belong to the playback side */
++static bool vhdaOssIsOutput(int n)
++{
++	return n == SOUND_MIXER_VOLUME || n == SOUND_MIXER_BASS || n == SOUND_MIXER_TREBLE || n == SOUND_MIXER_SYNTH ||
++		n == SOUND_MIXER_PCM || n == SOUND_MIXER_ALTPCM || n == SOUND_MIXER_OGAIN || n == SOUND_MIXER_PHONEOUT;
++}
++
+ static bool vhdaHasSpeaker(const char *n)
+ {
+ 	for (; n && *n; n++)
+@@ -946,6 +953,10 @@
+ 	}
+ 
+ 	idupper = mChannel->streamId << 16;
++	if (mDevice->mLateProbeMode && mDevice->mX3lFix) {
++		/* x3l: an unmute before any volume change restored 0 (fields start zeroed): start from the control's value */
++		oldOutVolumeLeft = oldOutVolumeRight = oldInputGain = mDevice->mMixerDefaults[initOssDev];
++	}
+ 
+ 	if (mChannel->funcGroup->audio.assocs[mChannel->assocNum].digital) {
+ 		/* hdmi-audio x3f (vhda-lateprobe only): Intel HDMI/DP pins have no amplifier, so the output gets a software
+@@ -1186,7 +1197,14 @@
+ 		}
+ 		// cue8chalk: this seems to be needed when pin configs aren't set properly
+ 		if (mEnableVolumeChangeFix) {
++			/* x3l: the analog output engine and the headset-mic input engine share ONE pcmDevice (createPcms pairs
++			 * the play and rec assocs), so this loop let the mic gain set the speaker/headphone level (and a mic
++			 * level of 0 muted the DAC and dropped EAPD).  Each engine now sets only its own direction's levels. */
++			bool split = mDevice->mLateProbeMode && mDevice->mX3lFix;
++			bool out = ossDev == SOUND_MIXER_VOLUME;
+ 			for (int n = 0; n < SOUND_MIXER_NRDEVICES; n++){
++				if (split && vhdaOssIsOutput(n) != out)
++					continue;
+ 				mDevice->audioCtlOssMixerSet(pcmDevice, n, newValue, newValue);
+ 			}
+ 		}
+@@ -1226,9 +1244,14 @@
+     
+ 	PcmDevice *pcmDevice = mChannel->pcmDevice;
+     
++	/* x3l: MuteFix zeroes SOUND_MIXER_PCM, the OUTPUT level, on the shared pcmDevice; for the headset-mic engine that
++	 * muted the speaker/headphone DAC (and unmute restored PCM to the mic gain).  The input engine mutes its own MIC. */
++	bool muteFix = mEnableMuteFix;
++	if (mDevice->mLateProbeMode && mDevice->mX3lFix && ossDev != SOUND_MIXER_VOLUME)
++		muteFix = false;
+ 	if (newValue) {
+         // VertexBZ: Mute fix
+-        if(mEnableMuteFix){
++        if(muteFix){
+           mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_PCM, 0, 0);
+         } else {
+           mDevice->audioCtlOssMixerSet(pcmDevice, ossDev, 0, 0);
+@@ -1239,7 +1262,7 @@
+ 		}
+ 
+         // VertexBZ: Mute fix
+-        if(mEnableMuteFix){
++        if(muteFix){
+             mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_PCM,
+                                          (ossDev == SOUND_MIXER_VOLUME) ? oldOutVolumeLeft : oldInputGain,
+                                          (ossDev == SOUND_MIXER_VOLUME) ? oldOutVolumeRight: oldInputGain);

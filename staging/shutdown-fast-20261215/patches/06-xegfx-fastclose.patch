@@ -1,0 +1,75 @@
+diff -ruN a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-15 16:34:19
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-15 16:34:35
+@@ -2548,6 +2548,14 @@
+ 	 * (Legion N-225 to N-227). The guard can override both per experiment.
+ 	 */
+ 	strlcpy(xg_env, "compat.linuxkpi.i915_disable_display=1 compat.linuxkpi.i915_enable_guc=3", sizeof(xg_env));
++	/*
++	 * HP shutdown-fast: NVRAM xegfx-fastclose = 1 (sudo nvram xegfx-fastclose=%01%00%00%00) lets i915's postclose leave
++	 * a closing client's freed objects to mm.free_work (overlay i915_driver.c).  Absent or any other value: upstream.
++	 */
++	if (xg_nvram_u32("xegfx-fastclose") == 1) {
++		strlcat(xg_env, " xegfx.fastclose=1", sizeof(xg_env));
++		IOLog("XeGfx: fastclose armed by NVRAM xegfx-fastclose=1\n");
++	}
+ 	for (auto *o : gOids)
+ 		sysctl_register_oid(o);
+ 	IOService::publishResource("XeGfxArm");
+diff -ruN a/gpu/xkpi/src/i915/i915_driver.c b/gpu/xkpi/src/i915/i915_driver.c
+--- a/gpu/xkpi/src/i915/i915_driver.c	2026-12-15 16:34:19
++++ b/gpu/xkpi/src/i915/i915_driver.c	2026-12-15 16:34:35
+@@ -1,3 +1,4 @@
++/* HP shutdown-fast overlay of drm-kmod drivers/gpu/drm/i915/i915_driver.c (MIT): i915_driver_postclose under xegfx.fastclose */
+ /* i915_drv.c -- i830,i845,i855,i865,i915 driver -*- linux-c -*-
+  */
+ /*
+@@ -956,17 +957,47 @@
+ 	return 0;
+ }
+ 
++#ifdef __FreeBSD__
++/*
++ * HP shutdown-fast (XeGfx, ~/hackintosh/usb/shutdown-fast-20261215): with the tunable xegfx.fastclose=1 (NVRAM
++ * xegfx-fastclose = 1, appended to xg_env by xg_kext.cpp) postclose does not free the closing client's objects on the
++ * closing thread.  They are already on mm.free_list, and i915_gem_free_object() queued mm.free_work when it put them
++ * there; the worker (and every later i915_gem_create, which flushes too) frees them.  Before this, the process exit of
++ * WindowServer spent ~0.5-2 s in drm_file_free -> __i915_gem_free_objects -> xg_vm_x_release (one IOKit buffer per
++ * page), which is the launchd shutdown stall.  Nothing is skipped: the same objects are freed, by the worker.
++ * Default (tunable absent or 0): unchanged upstream behaviour.
++ */
++#include <sys/kernel.h>	/* TUNABLE_INT_FETCH */
++static int xg_fastclose = -1;	/* -1 = not read yet; a racy first read only reads the same tunable twice */
++#endif
++
+ static void i915_driver_postclose(struct drm_device *dev, struct drm_file *file)
+ {
+ 	struct drm_i915_file_private *file_priv = file->driver_priv;
++	struct drm_i915_private *i915 = to_i915(dev);
+ 
+ 	i915_gem_context_close(file);
+ 	i915_drm_client_put(file_priv->client);
+ 
+ 	kfree_rcu(file_priv, rcu);
+ 
++#ifdef __FreeBSD__
++	if (xg_fastclose < 0) {
++		int v = 0;
++
++		TUNABLE_INT_FETCH("xegfx.fastclose", &v);
++		xg_fastclose = v == 1;
++		if (xg_fastclose)
++			drm_info(&i915->drm, "XeGfx: fastclose: client objects freed by mm.free_work (xegfx-fastclose=1)\n");
++	}
++	if (xg_fastclose == 1) {
++		/* make sure the worker runs even if this client added nothing since it last ran */
++		queue_work(i915->wq, &i915->mm.free_work);
++		return;
++	}
++#endif
+ 	/* Catch up with all the deferred frees from "this" client */
+-	i915_gem_flush_free_objects(to_i915(dev));
++	i915_gem_flush_free_objects(i915);
+ }
+ 
+ void i915_driver_shutdown(struct drm_i915_private *i915)

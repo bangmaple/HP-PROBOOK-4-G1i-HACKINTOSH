@@ -1,0 +1,51 @@
+diff -ruN -x out disp-071-pre/XeGfxDisplay/Info.plist disp-066/XeGfxDisplay/Info.plist
+--- a/Info.plist	2026-12-16 03:51:48
++++ b/Info.plist	2026-12-16 03:52:00
+@@ -15,9 +15,9 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>0.7.1</string>
++	<string>0.7.2</string>
+ 	<key>CFBundleVersion</key>
+-	<string>0.7.1</string>
++	<string>0.7.2</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>XeGfxExtFramebuffer</key>
+diff -ruN -x out disp-071-pre/XeGfxDisplay/src/XeGfxExtDisplay.cpp disp-066/XeGfxDisplay/src/XeGfxExtDisplay.cpp
+--- a/src/XeGfxExtDisplay.cpp	2026-12-16 03:51:48
++++ b/src/XeGfxExtDisplay.cpp	2026-12-16 03:52:00
+@@ -472,8 +472,31 @@
+ IOReturn
+ XeGfxExtFramebuffer::getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth)
+ {
++    IODisplayModeID cur = fCurId ? fCurId : (fCur >= 0 ? fModes[fCur].id : 0);
++    /*
++     * X7b (hardware 12-16 03:48): a rotation request selects IOFBTransform and raises a connect change; IOGraphicsLib
++     * then lists only the transformed modes, and WindowServer restores the display to our current mode first.  That was
++     * still the unrotated base mode ("IOFBSetDisplayModeAndDepth: Failed to obtain mode info") and System Settings lost
++     * the display.  Report the variant of the current base mode that matches the selected transform (rotated detailed
++     * timing, or the base mode again for 0) as soon as setDetailedTimings has handed us the transformed timings.
++     */
++    if (fCur >= 0) {
++        uint32_t want = 0;
++        if (OSNumber *t = OSDynamicCast(OSNumber, getProperty("IOFBTransform")))
++            want = t->unsigned32BitValue() & kIOScaleRotateFlags;
++        if (want != fRot) {
++            if (want == 0)
++                cur = fModes[fCur].id;
++            else
++                for (uint32_t k = 0; k < fNRotDT; k++)
++                    if (fRotBase[k] == (uint32_t)fCur && (fRotDT[k].scalerFlags & kIOScaleRotateFlags) == want) {
++                        cur = (IODisplayModeID)fRotDT[k].detailedTimingModeID;
++                        break;
++                    }
++        }
++    }
+     if (mode)
+-        *mode = fCurId ? fCurId : (fCur >= 0 ? fModes[fCur].id : 0);
++        *mode = cur;
+     if (depth)
+         *depth = 0;
+     return kIOReturnSuccess;

@@ -1,0 +1,78 @@
+--- kexts/NVRM/accel/nvrm-accel.cpp
++++ kexts/NVRM/accel/nvrm-accel.cpp
+@@ -6173,21 +6173,53 @@
+     if (s->getPixelFormat() != 0x42475241u) return;
+     const unsigned long long W = s->getWidth(), H = s->getHeight(), P = s->getBytesPerRow();
+     if (!W || !H || W > 16384 || H > 16384 || P < 4 * W || (P & 3)) return;
+-    struct NVRMVramRequest q;
+-    for (unsigned i = 0; i < sizeof q; i++) ((volatile unsigned char *)&q)[i] = 0;
+-    q.version = NVRM_VRAM_ABI_VERSION;
+-    if (a->askFramebufferForScanout(&q, fb) != kIOReturnSuccess || !q.kva || q.pitch < 4 || W != q.width || H != q.height) return;
++    // X3r: the external framebuffer describes its physical scanout and the rotation of its current mode
++    // (XeGfxScanoutInfo.reserved = kIOScaleRotateFlags: 0x30 = 90, 0x60 = 180, 0x50 = 270)
++    struct XeGfxScanoutInfo si; bzero(&si, sizeof si); si.version = NVXE_ABI_VERSION; si.size = sizeof si;
++    {
++        const OSSymbol *sym = OSSymbol::withCStringNoCopy("xgGetScanoutInfo");
++        const IOReturn sr = sym ? fb->callPlatformFunction(sym, false, &si, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
++        if (sym) sym->release();
++        if (sr != kIOReturnSuccess || !si.kva || si.pitch < 4ull * si.width || !si.width || !si.height) return;
++    }
++    const unsigned rot = si.reserved & 0xf0u, PW = si.width, PH = si.height, DP = si.pitch;
++    const bool swap = (rot & 0x10u) != 0;
++    if (rot != 0 && rot != 0x30u && rot != 0x60u && rot != 0x50u) return;
++    if ((swap ? (W != PH || H != PW) : (W != PW || H != PH))) return;   // the frame is the logical (rotated) desktop
+     IOMemoryDescriptor *md = s->getMemoryDescriptor();
+     if (!md) return;
+     const unsigned char *src = (const unsigned char *)pipe->iopMapSurface(id, md, H * P);
+     if (!src) return;
++    unsigned char *dst = (unsigned char *)(uintptr_t)si.kva;
+     const uint64_t c0 = mach_absolute_time();
+-    if (q.pitch == P) memcpy((void *)q.kva, src, (size_t)(H * P));
+-    else {
+-        const size_t row = (size_t)((P < q.pitch ? P : q.pitch) & ~3ull);
+-        for (unsigned y = 0; y < H; y++) memcpy((char *)q.kva + (size_t)y * q.pitch, src + (size_t)y * P, row);
++    if (rot == 0) {
++        if (DP == P) memcpy(dst, src, (size_t)(H * P));
++        else {
++            const size_t row = (size_t)((P < DP ? P : DP) & ~3ull);
++            for (unsigned y = 0; y < H; y++) memcpy(dst + (size_t)y * DP, src + (size_t)y * P, row);
++        }
++    } else if (rot == 0x60u) {   // 180: dst(px,py) = src(PW-1-px, PH-1-py)
++        for (unsigned py = 0; py < PH; py++) {
++            const uint32_t *sr = (const uint32_t *)(src + (size_t)(PH - 1 - py) * P);
++            uint32_t *dr = (uint32_t *)(dst + (size_t)py * DP);
++            for (unsigned px = 0; px < PW; px++) dr[px] = sr[PW - 1 - px];
++        }
++    } else {                     // 90: dst(px,py) = src(x=py, y=PW-1-px); 270: dst(px,py) = src(x=PH-1-py, y=px)
++        const bool r90 = rot == 0x30u;
++        enum { B = 64 };          // 64x64 blocks: the source column walk stays inside a few cache lines per row
++        for (unsigned by = 0; by < PH; by += B)
++            for (unsigned bx = 0; bx < PW; bx += B) {
++                const unsigned ey = by + B < PH ? by + B : PH, ex = bx + B < PW ? bx + B : PW;
++                for (unsigned py = by; py < ey; py++) {
++                    uint32_t *dr = (uint32_t *)(dst + (size_t)py * DP);
++                    if (r90) { const unsigned sx = py;
++                        for (unsigned px = bx; px < ex; px++) dr[px] = ((const uint32_t *)(src + (size_t)(PW - 1 - px) * P))[sx]; }
++                    else { const unsigned sx = PH - 1 - py;
++                        for (unsigned px = bx; px < ex; px++) dr[px] = ((const uint32_t *)(src + (size_t)px * P))[sx]; }
++                }
++            }
+     }
+-    if (!nvXeFlushOff()) nvXeFlushRange(q.kva, (size_t)H * (size_t)q.pitch);
++    if (!nvXeFlushOff()) nvXeFlushRange(dst, (size_t)PH * (size_t)DP);
+     if (gDispMmio) {   // X3h: the flip that makes pipe B (and its FBC) take the new pixels
+         static int noSurf = -1;
+         if (noSurf < 0) { int x = 0; noSurf = (PE_parse_boot_argn("xegfxx3nosurfwrite", &x, sizeof x) && x) ? 1 : 0; }
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.10</string>
+-	<key>CFBundleVersion</key><string>0.1.10</string>
++	<key>CFBundleShortVersionString</key><string>0.1.11</string>
++	<key>CFBundleVersion</key><string>0.1.11</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

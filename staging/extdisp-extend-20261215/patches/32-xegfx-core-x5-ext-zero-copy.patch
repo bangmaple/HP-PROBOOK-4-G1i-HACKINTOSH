@@ -1,0 +1,158 @@
+--- a/gpu/xkpi/src/i915/xg_display_hook.c
++++ b/gpu/xkpi/src/i915/xg_display_hook.c
+@@ -1450,6 +1450,8 @@
+ 	int				 hpmiss, hpretryat, hpslept;
+ 	struct intel_connector		*hpcand;	/* X4: the connector the last live sample saw */
+ 	int				 eldbytes;	/* bytes in this transcoder's hardware ELD, 0 = none */
++	unsigned int			 flipsurf;	/* X5: GGTT of the accel's zero-copy frame on this plane, 0 = none */
++	unsigned int			 flips;
+ };
+ static struct xg_x3_inst	 gXgX3Inst[XG_X3_MAX_INST] = {
+ 	{ .modecur = -1, .modepref = -1, .link = 1 },
+@@ -1783,11 +1785,13 @@
+ 			struct xg_x3_inst *x = &gXgX3Inst[i];
+ 			unsigned int cur;
+ 
+-			if (x->surf == 0 || x->crtc == NULL || !to_intel_crtc_state(x->crtc->base.state)->hw.active)
++			const unsigned int want = READ_ONCE(x->flipsurf) ? READ_ONCE(x->flipsurf) : x->surf;	/* X5 */
++
++			if (want == 0 || x->crtc == NULL || !to_intel_crtc_state(x->crtc->base.state)->hw.active)
+ 				continue;
+ 			cur = intel_de_read(gXgKmsDisplay, _MMIO(XG_PLANE_SURF_1(x->crtc->pipe))) & ~0xfffU;
+-			if (cur != x->surf) {
+-				intel_de_write(gXgKmsDisplay, _MMIO(XG_PLANE_SURF_1(x->crtc->pipe)), x->surf);
++			if (cur != want) {
++				intel_de_write(gXgKmsDisplay, _MMIO(XG_PLANE_SURF_1(x->crtc->pipe)), want);
+ 				x->reapplied++;
+ 			}
+ 		}
+@@ -3138,6 +3142,47 @@
+ }
+ 
+ /*
++ * X5 (extdisp-extend): the accelerator scans WindowServer's frame on an extended pipe directly (zero-copy, a GGTT flip
++ * slot) instead of copying it into the adapter's scanout.  It names that GGTT here first ("xgX3Flip", pipe, ggtt), so
++ * the adapter's keepalive and the post-commit reapply keep the flipped frame instead of putting the stale scanout back.
++ * ggtt 0 ends it (the accel copies again): the scanout goes back on the plane at once.  Any commit of that pipe ends
++ * it too (new size or stride); the accel flips again with its next frame if the geometry still fits.
++ */
++int xg_display_x3_flip(unsigned int pipe, unsigned int ggtt);
++int
++xg_display_x3_flip(unsigned int pipe, unsigned int ggtt)
++{
++	unsigned int i;
++
++	for (i = 0; i < gXgX3NInst; i++) {
++		struct xg_x3_inst *x = &gXgX3Inst[i];
++
++		if (x->crtc == NULL || (unsigned int)x->crtc->pipe != pipe || !READ_ONCE(gXgX3On))
++			continue;
++		if (!x->link)
++			return (-ENODEV);
++		WRITE_ONCE(x->flipsurf, ggtt & ~0xfffU);
++		if (ggtt == 0 && x->surf != 0 && gXgKmsDisplay != NULL &&
++		    to_intel_crtc_state(x->crtc->base.state)->hw.active)
++			intel_de_write(gXgKmsDisplay, _MMIO(XG_PLANE_SURF_1(pipe)), x->surf);
++		else if (ggtt != 0)
++			x->flips++;
++		return (0);
++	}
++	return (-ENOENT);
++}
++
++static void
++xg_x3_flip_end(struct intel_crtc *crtc)
++{
++	unsigned int i;
++
++	for (i = 0; i < XG_X3_MAX_INST; i++)
++		if (gXgX3Inst[i].crtc == crtc)
++			WRITE_ONCE(gXgX3Inst[i].flipsurf, 0);
++}
++
++/*
+  * X3p (extdisp-extend 2026-12-16): a pipe B commit re-commits pipe A's primary plane whenever it moves the DBUF/DDB or
+  * CDCLK (4K60 on pipe B: cdclk 172800 -> 307200 and back), and i915 then points PLANE_SURF_1_A at the placeholder fb
+  * it has in its plane state.  The accel writes PLANE_SURF_1_A only when its frame changes, so after a runtime
+@@ -3196,6 +3241,7 @@
+ 	const u32 surfa = xg_kms_surf_a_save();	/* X3p */
+ 	int ret;
+ 
++	xg_x3_flip_end(crtc);	/* X5: this pipe's new plane state replaces any zero-copy frame */
+ 	state = drm_atomic_state_alloc(display->drm);
+ 	if (state == NULL)
+ 		return (-ENOMEM);
+@@ -3296,6 +3342,7 @@
+ 	const u32 surfa = xg_kms_surf_a_save();	/* X3p */
+ 	int ret;
+ 
++	xg_x3_flip_end(crtc);	/* X5: this pipe's new plane state replaces any zero-copy frame */
+ 	state = drm_atomic_state_alloc(display->drm);
+ 	if (state == NULL)
+ 		return (-ENOMEM);
+@@ -3628,9 +3675,11 @@
+ {
+ 	if (!gXgX3On || gXgExtCrtc == NULL || !to_intel_crtc_state(gXgExtCrtc->base.state)->hw.active)
+ 		return (XG_KMS_ERR_NOT_READY);
++	gXgX3Surf = ggtt;
++	if (READ_ONCE(gXgX3C->flipsurf) != 0)	/* X5: the accel scans WindowServer's frame directly: keep it */
++		ggtt = READ_ONCE(gXgX3C->flipsurf);
+ 	if ((intel_de_read(gXgKmsDisplay, _MMIO(XG_PLANE_SURF_1(gXgExtCrtc->pipe))) & ~0xfffU) != ggtt)
+ 		intel_de_write(gXgKmsDisplay, _MMIO(XG_PLANE_SURF_1(gXgExtCrtc->pipe)), ggtt);
+-	gXgX3Surf = ggtt;
+ 	return (XG_KMS_OK);
+ }
+ 
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -44,6 +44,7 @@
+ const void *xg_display_kms_kapi(void);
+ const void *xg_display_ext_kapi(void);	/* X3 (extdisp-extend): the pipe B extended-display KAPI, NULL unless X3 is on */
+ const void *xg_display_ext_kapi_n(unsigned int n);	/* X4: instance n (1 = pipe C) */
++int xg_display_x3_flip(unsigned int pipe, unsigned int ggtt);	/* X5 */
+ unsigned int xg_display_kms_kapi_size(void);
+ unsigned int xg_display_kms_kapi_version(void);
+ void xg_display_set_measured_timing(const void *data, unsigned int len);
+@@ -288,6 +289,11 @@
+ 		int err = xg_flip_init((unsigned long long)(uintptr_t)p1, (unsigned int)(uintptr_t)p2,
+ 		    (unsigned long long *)p3, (unsigned int *)p4);
+ 		return (err == 0 ? kIOReturnSuccess : kIOReturnError);
++	}
++	/* X5: "xgX3Flip" (pipe, ggtt): the accel's zero-copy frame on an extended pipe, 0 = back to the scanout */
++	if (name && name->isEqualTo("xgX3Flip")) {
++		int err = xg_display_x3_flip((unsigned int)(uintptr_t)p1, (unsigned int)(uintptr_t)p2);
++		return (err == 0 ? kIOReturnSuccess : kIOReturnNotReady);
+ 	}
+ 	if (name && name->isEqualTo("xgFlipMap") && p2) {
+ 		int err = xg_flip_map((unsigned int)(uintptr_t)p1, (unsigned long long)(uintptr_t)p4,
+--- a/gpu/xkpi/src/i915/xg_i915_flip.c
++++ b/gpu/xkpi/src/i915/xg_i915_flip.c
+@@ -50,16 +50,24 @@
+ 	if ((ggtt = xg_flip_ggtt(&i915)) == NULL)
+ 		return (-ENODEV);
+ 	size = round_up(surface_bytes, I915_GTT_PAGE_SIZE);
+-	if (gXgFlipSlots != 0 && gXgFlipBytes >= size) {	/* already reserved, large enough */
++	if (slots > XG_FLIP_MAX_SLOTS)
++		slots = XG_FLIP_MAX_SLOTS;
++	if (gXgFlipSlots != 0 && gXgFlipBytes < size)
++		return (-ENOSPC);	/* X5: the slots are one size; never re-insert nodes that are already in the GGTT */
++	if (gXgFlipSlots != 0 && slots <= gXgFlipSlots) {	/* already reserved, large enough */
+ 		for (i = 0; i < gXgFlipSlots; i++)
+ 			ggtt_out[i] = gXgFlipNode[i].start;
+ 		*count_out = gXgFlipSlots;
+ 		return (0);
+ 	}
+-	if (slots > XG_FLIP_MAX_SLOTS)
+-		slots = XG_FLIP_MAX_SLOTS;
++	/* X5 (extdisp-extend): grow the set -- the external displays' zero-copy flips take slots after the panel's */
++	if (gXgFlipSlots != 0)
++		size = gXgFlipBytes;
++	done = gXgFlipSlots;
++	for (i = 0; i < done; i++)
++		ggtt_out[i] = gXgFlipNode[i].start;
+ 	mutex_lock(&ggtt->vm.mutex);
+-	for (i = 0; i < slots; i++) {
++	for (i = done; i < slots; i++) {
+ 		err = i915_gem_gtt_insert(&ggtt->vm, NULL, &gXgFlipNode[i], size, I915_GTT_PAGE_SIZE,
+ 		    I915_COLOR_UNEVICTABLE, 0x80000000ULL, 0x100000000ULL, PIN_NOEVICT);
+ 		if (err)

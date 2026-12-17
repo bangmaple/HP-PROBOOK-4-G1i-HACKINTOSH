@@ -1,0 +1,130 @@
+--- a/gpu/xegfx/shim/src/xnu/xg_pm.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_pm.cpp
+@@ -40,6 +40,7 @@
+ struct drm_i915_private;
+ struct drm_i915_private *xg_i915_dev(void);
+ int xg_pm_enter(int block);
++extern int xg_pm_audio_release;	/* xg_i915_pm.c, patch 45 */
+ void xg_pm_exit(void);
+ }
+ 
+@@ -274,8 +275,8 @@
+ 	gPmPci->joinPMtree(gPmDriver);
+ 	gPmDriver->registerPowerDriver(gPmDriver, gPmStates, 2);
+ 	gPmDriver->changePowerStateTo(1);
+-	xg_pm_publish(gPmPciPm ? "attached under the GPU IOPCIDevice, xegfxpcipm=1 (IOPCIFamily D3hot at sleep)"
+-	    : "attached under the GPU IOPCIDevice");
++	xg_pm_publish(gPmPciPm ? (xg_pm_audio_release ? "attached under the GPU IOPCIDevice, xegfxpcipm=3 (D3hot + audio PW_2 released at sleep)"
++	    : "attached under the GPU IOPCIDevice, xegfxpcipm=1 (IOPCIFamily D3hot at sleep)") : "attached under the GPU IOPCIDevice");
+ }
+ 
+ /* from XeGfxResident::start */
+@@ -290,6 +291,8 @@
+ 	}
+ 	if (!PE_parse_boot_argn("xegfxpcipm", &gPmPciPm, sizeof(gPmPciPm)))
+ 		gPmPciPm = 0;
++	xg_pm_audio_release = (gPmPciPm & 2) != 0;	/* patch 45: xegfxpcipm=3 = PCI PM + audio wakeref released for sleep */
++	gPmPciPm &= 1;
+ 	gPmStartAbs = mach_absolute_time();
+ 	gPmLock = IOLockAlloc();
+ 	gPmDriver = resident;
+--- a/gpu/xkpi/src/i915/xg_i915_pm.c
++++ b/gpu/xkpi/src/i915/xg_i915_pm.c
+@@ -51,6 +51,9 @@
+ };
+ 
+ static struct xg_i915_pm_trace xg_pm_tr;
++/* patch 45: set by xg_pm.cpp from xegfxpcipm bit 1 (xegfxpcipm=3): release the A1 audio wakeref for system sleep */
++int xg_pm_audio_release;
++static int xg_pm_audio_released;
+ static int xg_pm_suspended;
+ /*
+  * HP sleep-audit S2: set for the whole suspend sequence.  xg_pm_suspended only becomes 1 after suspend_late put the
+@@ -117,6 +120,11 @@
+ 	xg_pm_tr.sus_step = 0;
+ 	xg_dma_acpi_set_target_state(0);	/* ACPI_STATE_S0: s2idle, no D3cold opregion notify */
+ 	xg_flip_pm_save();
++	xg_pm_audio_released = 0;
++	if (xg_pm_audio_release) {
++		xg_display_audio_suspend();
++		xg_pm_audio_released = 1;
++	}
+ 
+ 	xg_pm_tr.sus_step = 1;
+ 	if (pm->prepare && (rc = pm->prepare(kdev)) != 0)
+@@ -144,6 +152,8 @@
+ 		(pm->complete)(kdev);
+ fail:
+ 	xg_flip_pm_restore();
++	if (xg_pm_audio_released)
++		xg_display_audio_resume();	/* still awake: take the audio wakeref back */
+ 	__atomic_store_n(&xg_pm_transition, 0, __ATOMIC_SEQ_CST);
+ 	xg_pm_tr.sus_rc = rc;
+ 	xg_pm_tr.sus_us = xg_us_since(t0);
+@@ -208,8 +218,8 @@
+ {
+ 	return (snprintf(out, max,
+ 	    "count %u suspended %d | suspend rc %d step %d %u us | resume rc %d step %d %u us wedged 0x%x"
+-	    " | late pmcsr 0x%04x dc 0x%08x pw2 0x%08x dmc %d",
++	    " | late pmcsr 0x%04x dc 0x%08x pw2 0x%08x dmc %d aud %d",
+ 	    xg_pm_tr.count, xg_pm_suspended, xg_pm_tr.sus_rc, xg_pm_tr.sus_step, xg_pm_tr.sus_us,
+ 	    xg_pm_tr.res_rc, xg_pm_tr.res_step, xg_pm_tr.res_us, xg_pm_tr.post_wedged,
+-	    xg_pm_tr.late_pmcsr, xg_pm_tr.late_dc, xg_pm_tr.late_pw2, xg_pm_tr.late_dmc));
++	    xg_pm_tr.late_pmcsr, xg_pm_tr.late_dc, xg_pm_tr.late_pw2, xg_pm_tr.late_dmc, xg_pm_audio_released));
+ }
+--- a/gpu/xkpi/src/i915/xg_display_hook.c
++++ b/gpu/xkpi/src/i915/xg_display_hook.c
+@@ -2916,6 +2916,7 @@
+ static int		gXgAudioLevel = -1;
+ static int		gXgAudioPowered;
+ static intel_wakeref_t	gXgAudioWakeref;
++static int		gXgAudioReleased;	/* patch 45: wakeref dropped for system sleep */
+ 
+ int
+ xg_display_audio_level(void)
+@@ -3128,6 +3129,10 @@
+ 
+ 	if (display == NULL || !gXgAudioPowered)
+ 		return;
++	if (gXgAudioReleased) {
++		gXgAudioWakeref = intel_display_power_get(to_i915(display->drm), POWER_DOMAIN_AUDIO_PLAYBACK);
++		gXgAudioReleased = 0;
++	}
+ 	mutex_lock(&display->audio.mutex);
+ 	xg_audio_codec_regs(display);
+ 	mutex_unlock(&display->audio.mutex);
+@@ -3140,6 +3145,23 @@
+ 				xg_audio_ext_eld(display, gXgX3Inst[i].crtc);
+ 	}
+ 	xg_audio_regs_line(display, "A1 resume");
++}
++
++/*
++ * HP S0ix (patch 45): on MTL/ARL POWER_DOMAIN_AUDIO_PLAYBACK lives in PW_2 (xelpdp_pwdoms_pw_2), so the A1 wakeref
++ * held for the boot left PW_2 requested through suspend_late (PWR_WELL_CTL2 0x0d, "raw-wakerefs=1 on cleanup"), and the
++ * display could not reach DC9 with every well off.  Linux drops the same reference through the audio component's
++ * put_power when HDA suspends.  Called before i915's prepare; xg_display_audio_resume takes it again.
++ */
++void
++xg_display_audio_suspend(void)
++{
++	struct intel_display *display = gXgKmsDisplay;
++
++	if (display == NULL || !gXgAudioPowered || gXgAudioReleased)
++		return;
++	intel_display_power_put(to_i915(display->drm), POWER_DOMAIN_AUDIO_PLAYBACK, gXgAudioWakeref);
++	gXgAudioReleased = 1;
+ }
+ 
+ /*
+--- a/gpu/xkpi/src/i915/xg_display_hook.h
++++ b/gpu/xkpi/src/i915/xg_display_hook.h
+@@ -57,6 +57,8 @@
+ int xg_display_audio_level(void);
+ /* A1: re-apply the codec power registers (and the X1 hardware ELD) after an S0ix resume; no-op when level 0 */
+ void xg_display_audio_resume(void);
++/* HP S0ix (patch 45): drop the boot-long AUDIO_PLAYBACK wakeref (it keeps PW_2 on) for system sleep; resume re-takes it */
++void xg_display_audio_suspend(void);
+ void xg_display_kms_dump(struct intel_display *display);
+ void xg_display_kms_check(struct intel_display *display);
+ /* J1: whether pipe A is joined with pipe B, pipe B's PLANE_SURF minus pipe A's, and a generation counter */

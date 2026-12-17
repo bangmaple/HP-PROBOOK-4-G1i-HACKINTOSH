@@ -1,0 +1,6 @@
+4fb5075bc003b2958fb55f336078ee83e447c0f430b8536472fa2075bfe7daf6  ./README.md
+11f3e8b31ed057e37b25b20835a406013239bb79d2b98407e2dc7ce670b4c051  ./bundle/XeMTLDriver.bundle/Contents/MacOS/XeMTLDriver
+2e12b774536a935dbc4b39f4ca06a446e48bbc5526e9bc5718b2a21a4abf88e7  ./install-didmodify.sh
+48f3771c92c7a709d5ec6a1919d1163ecb8da1156c8a35957d3683c04db89313  ./tools/castore.swift
+ddadecec9af82aaa41b1499c9e12fc7b9ed5bca68cb5d837f356666d9041a7b9  ./tools/patch_xemtl_didmodify.py
+cf6a32999577e795565403b6e200ac99b8c96a33592dc879622150cdd2b0ec3f  ./xemtl-flag.sh

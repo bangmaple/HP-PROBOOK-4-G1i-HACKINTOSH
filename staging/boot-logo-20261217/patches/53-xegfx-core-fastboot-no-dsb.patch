@@ -1,0 +1,51 @@
+--- a/gpu/xkpi/src/i915/xg_display_hook.c
++++ b/gpu/xkpi/src/i915/xg_display_hook.c
+@@ -4591,12 +4591,23 @@
+ 	struct drm_plane_state *ps;
+ 	struct intel_encoder *encoder;
+ 	u64 t0 = ktime_get_ns(), t1 = 0, t2 = 0;
+-	int ret, hw = -1, wst = -1, inl = 0;
++	int ret, hw = -1, wst = -1, inl = 0, dsb = -1;
++	struct drm_i915_private *i915 = to_i915(display->drm);
++	bool saved_dsb = i915->display.params.enable_dsb;
+ 
+ 	*what = "-";
++	/*
++	 * 53: no DSB for this commit.  A commit that only updates planes (no modeset, no fastset, no scaler) is
++	 * executed by the Display State Buffer (intel_atomic_dsb_finish: use_dsb) and its flip event is sent only from
++	 * the DSB interrupt (intel_update_crtc -> crtc->dsb_event -> intel_dsb_irq_handler).  No other commit in this
++	 * port takes that path (K2/K3 are modesets, the cursor is a legacy update); 04:55 showed the tail running past
++	 * 20 ms and never reaching flip_done.  Without DSB i915 uses vblank evasion + MMIO + intel_crtc_arm_vblank_event,
++	 * the path every other commit here uses.  Restored before returning.
++	 */
+ 	state = drm_atomic_state_alloc(display->drm);
+ 	if (state == NULL)
+ 		return (-ENOMEM);
++	i915->display.params.enable_dsb = false;
+ 	drm_modeset_acquire_init(&ctx, 0);
+ 	state->acquire_ctx = &ctx;
+ 	to_intel_atomic_state(state)->internal = true;
+@@ -4689,16 +4700,19 @@
+ 		}
+ 		drm_crtc_commit_put(commit);
+ 	}
+-	if (hold != NULL)
++	if (hold != NULL) {
++		dsb = cs->use_dsb ? 1 : 0;	/* cs is held by hold; the tail sets use_dsb in intel_atomic_dsb_finish */
+ 		drm_atomic_state_put(hold);
++	}
++	i915->display.params.enable_dsb = saved_dsb;
+ 	*us_out = (ktime_get_ns() - t0) / 1000;
+ 	if (t1 != 0) {
+ 		char line[200];
+ 
+ 		snprintf(line, sizeof(line), "kms: fastboot timing: check %llu us, prepare+queue %llu us, flip_done wait %llu us; "
+-		    "work state at 20 ms %d%s%s", (unsigned long long)((t1 - t0) / 1000), (unsigned long long)((t2 - t1) / 1000),
+-		    (unsigned long long)((ktime_get_ns() - t2) / 1000), wst, inl ? ", tail run inline" : "",
+-		    hw < 0 ? "" : hw ? "; hw_done yes" : "; hw_done no");
++		    "work state at 20 ms %d%s%s; use_dsb %d", (unsigned long long)((t1 - t0) / 1000),
++		    (unsigned long long)((t2 - t1) / 1000), (unsigned long long)((ktime_get_ns() - t2) / 1000), wst,
++		    inl ? ", tail run inline" : "", hw < 0 ? "" : hw ? "; hw_done yes" : "; hw_done no", dsb);
+ 		xg_disp_line(display, line);
+ 	}
+ 	return (ret);

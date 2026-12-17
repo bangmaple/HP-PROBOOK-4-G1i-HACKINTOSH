@@ -1,0 +1,125 @@
+--- /Users/change48/src/routeA/probe-isolated/xemtl-fix-20261207/xenative-stride.sh.orig	2026-12-04 12:11:43
++++ /Users/change48/src/routeA/probe-isolated/xemtl-fix-20261207/xenative-stride.sh	2026-12-07 18:06:55
+@@ -1,8 +1,10 @@
+ #!/bin/bash
+-# 只做一件事：把面板 PLANE_STRIDE 写成 196 (12544B) 并锁存。不动 SURF/GGTT。
++# 等 XeGfx 接管扫描输出（离开固件 GOP 0xfe600000）后，再把面板 PLANE_STRIDE 写成 196 (12544B) 并锁存。
++# 避免在 -v verbose 启动跑码期间（XNU 按 12480B 写 0xfe600000）提前改为 196 导致斜投影花屏。
+ # 幂等：若 PLANE_STRIDE 已是 196，不重复 regset/latch（避免运行中改写 SURF 造成闪一下）。
+ LOG=/var/db/xegfx/stride.log
+ CTL=/usr/local/bin/xenative-ctl
++MAX_WAIT_TICKS=1200   # 1200 * 0.1s = 120s
+ mkdir -p /var/db/xegfx
+ [ -f "$LOG" ] && [ "$(stat -f %z "$LOG" 2>/dev/null || echo 0)" -gt 200000 ] && mv -f "$LOG" "$LOG.1"
+ log(){ echo "[$(date '+%F %T')] $*" >> "$LOG"; }
+@@ -15,6 +17,7 @@
+   if "$CTL" status >/dev/null 2>&1; then break; fi
+   sleep 0.5
+ done
++
+ # PLANE_STRIDE_1_A stores the linear stride in 64-byte units in bits 10:0.
+ # A mode can leave high bits set in the raw readback, so compare only the stride field.
+ scanout_stride() {
+@@ -25,10 +28,33 @@
+   printf '%s\n' "$((10#$raw & 0x7ff))"
+ }
+ 
++field_lower() {
++  awk -v k="$1" '$1==k{print tolower($2);exit}'
++}
++
++is_nonzero_non_gop() {
++  local v="$1" gop="$2"
++  [ -n "$v" ] || return 1
++  case "$v" in
++    0x0|0x00000000|0xfe600000) return 1;;
++  esac
++  [ -n "$gop" ] && [ "$v" = "$gop" ] && return 1
++  return 0
++}
++
++sysctl_pos() {
++  local v
++  v=$(/usr/sbin/sysctl -n "$1" 2>/dev/null || true)
++  case "$v" in ''|*[!0-9]*) return 1;; esac
++  [ "$v" -ge 1 ]
++}
++
+ state=$("$CTL" status 2>/dev/null) || { log "XeNative status unavailable - skipped"; exit 1; }
+ raw=$(printf '%s\n' "$state" | awk '$1=="PLANE_STRIDE"{print $2;exit}')
+ before=$(printf '%s\n' "$state" | scanout_stride) || { log "invalid PLANE_STRIDE readback - skipped"; exit 1; }
+-log "PLANE_STRIDE before=$before (raw=$raw)"
++gop_surf=$(printf '%s\n' "$state" | field_lower SURF_before)
++surflive=$(printf '%s\n' "$state" | field_lower SURFLIVE)
++log "PLANE_STRIDE before=$before (raw=$raw SURFLIVE=$surflive SURF_before=$gop_surf)"
+ if [ "$before" = "196" ]; then
+   log "already 196 - nothing to do"
+   exit 0
+@@ -45,6 +71,67 @@
+   exit 0
+ fi
+ 
++# Wait until XeGfx hands off from UEFI GOP (0xfe600000) before switching stride to 196.
++waited=0
++takeover=""
++while [ "$waited" -lt "$MAX_WAIT_TICKS" ]; do
++  if is_nonzero_non_gop "$surflive" "$gop_surf"; then
++    takeover="surflive=$surflive"
++    break
++  fi
++  if sysctl_pos debug.xegfxaccel_present_ok; then
++    takeover="present_ok"
++    break
++  fi
++  if sysctl_pos debug.xegfxaccel_iop_xe_flips; then
++    takeover="iop_xe_flips"
++    break
++  fi
++  sleep 0.1
++  waited=$((waited + 1))
++  state=$("$CTL" status 2>/dev/null) || continue
++  before=$(printf '%s\n' "$state" | scanout_stride) || continue
++  if [ "$before" = "196" ]; then
++    log "became 196 while waiting (${waited} ticks) - nothing to do"
++    exit 0
++  fi
++  surflive=$(printf '%s\n' "$state" | field_lower SURFLIVE)
++done
++
++if [ -z "$takeover" ]; then
++  log "timeout after ${MAX_WAIT_TICKS} ticks waiting for XeGfx takeover (SURFLIVE=$surflive) - keeping 195 so verbose console stays readable"
++  exit 0
++fi
++
++# If triggered via sysctl before SURFLIVE reflected the latched frame, give one brief pause so latch reads the new SURF.
++if ! is_nonzero_non_gop "$surflive" "$gop_surf"; then
++  sleep 0.05
++  state=$("$CTL" status 2>/dev/null) || { log "XeNative status unavailable after takeover - skipped"; exit 1; }
++  surflive=$(printf '%s\n' "$state" | field_lower SURFLIVE)
++fi
++surf=$(printf '%s\n' "$state" | field_lower SURF)
++before=$(printf '%s\n' "$state" | scanout_stride) || { log "invalid PLANE_STRIDE readback after takeover - skipped"; exit 1; }
++size=$(printf '%s\n' "$state" | awk '$1=="PLANE_SIZE"{print $2;exit}')
++source=$(printf '%s\n' "$state" | awk '$1=="PIPESRC"{print $2;exit}')
++log "takeover=$takeover after ${waited} ticks (SURF=$surf SURFLIVE=$surflive stride=$before)"
++
++if [ "$before" = "196" ]; then
++  log "already 196 after takeover - nothing to do"
++  exit 0
++fi
++if [ "$before" != "195" ]; then
++  log "unexpected stride $before after takeover - skipped"
++  exit 0
++fi
++if [ "$size" != "0x081f0c2f" ] || [ "$source" != "0x0c2f081f" ]; then
++  log "unexpected panel geometry after takeover size=$size source=$source - skipped"
++  exit 0
++fi
++if ! is_nonzero_non_gop "$surf" "$gop_surf" && ! is_nonzero_non_gop "$surflive" "$gop_surf"; then
++  log "SURF/SURFLIVE still on GOP ($surf / $surflive) after takeover - keeping 195"
++  exit 0
++fi
++
+ "$CTL" regset 1 2 196 >>"$LOG" 2>&1 || { log "stride write failed"; exit 1; }
+ "$CTL" latch >>"$LOG" 2>&1 || { log "stride latch failed"; exit 1; }
+ after=$("$CTL" status 2>/dev/null | scanout_stride) || { log "stride readback unavailable"; exit 1; }

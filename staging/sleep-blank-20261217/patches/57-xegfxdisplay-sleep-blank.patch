@@ -1,0 +1,162 @@
+--- a/src/XeGfxDisplay.cpp
++++ b/src/XeGfxDisplay.cpp
+@@ -33,6 +33,7 @@
+ #include <libkern/c++/OSIterator.h>
+ #include <libkern/c++/OSSymbol.h>
+ #include <IOKit/graphics/IODisplay.h>   /* B1: IODisplayParameterHandler, brightness keys */
++#include <IOKit/pwr_mgt/RootDomain.h>    /* B3: registerPrioritySleepWakeInterest */
+ #include <kern/thread.h>                /* E3: kernel_thread_start            */
+ #include <mach/thread_act.h>            /* E3: thread_terminate               */
+ #include <IOKit/IOPlatformExpert.h>      /* fastboot: getConsoleInfo           */
+@@ -3242,6 +3243,17 @@
+  *   (log: "B1 backlight 100%" then the user level 80 ms later).  With the gate on, a "brightness" above 1 means "on at
+  *   the current brightness" and uses the user's level.
+  */
++/*
++ * B3 (sleep-blank-20261217; boot-arg xegfxslpblank=0 turns it off, default on): the panel goes dark at once when the
++ * display powers off or the system starts to sleep.  Before, "off" ("brightness" 0 from AppleBacklightDisplay) was
++ * clamped to B1's 5 % floor, and the backlight only went out when i915 suspended the display about 2-3 s after
++ * "PMRD: sleep reason Software Sleep".  Dark = the core's XG_KMS_BACKLIGHT_OFF (-3, core 5394b283+: PWM duty 0, the
++ * level and the enable bit kept; an older core treats -3 as a read).  Nothing is saved: B2's level and fUser stay.
++ * Dark ends at the next power-path "on" (brightness > 1) or at wake (i915's resume relights the panel itself).
++ * While dark, linear-brightness changes are remembered but not applied, so nothing relights the panel mid-sleep.
++ */
++static const SInt32 kXeGfxBacklightOff = -3;
++
+ #define XEGFX_NVRAM_BLSAVE  "xegfx-disp-blsave"
+ #define XEGFX_NVRAM_BLLEVEL "xegfx-disp-bllevel"
+ static const uint32_t kXeGfxBlSaveDelayMs = 2000;
+@@ -3256,8 +3268,14 @@
+     thread_call_t fSave = nullptr;      /* B2: non-null only with the gate on */
+     volatile SInt32 fUser = -1;         /* B2: the user's brightness (linear-brightness), 0..100 */
+     SInt32 fSaved = -1;                 /* B2: what NVRAM holds */
++    IONotifier *fSleepNotifier = nullptr;   /* B3: root domain sleep/wake (priority) interest */
++    bool fB3 = false;                   /* B3 gate */
++    volatile bool fDark = false;        /* B3: backlight forced dark */
+     static void applyFire(thread_call_param_t me, thread_call_param_t);
+     static void saveFire(thread_call_param_t me, thread_call_param_t);
++    static IOReturn sleepWake(void *target, void *refCon, UInt32 messageType, IOService *provider,
++                              void *messageArgument, vm_size_t argSize);
++    void goDark(const char *why);
+ public:
+     static XeGfxBacklightHandler *with(XeGfxKmsBacklightFn fn, void *ctx, uint32_t level, int32_t saved);
+     bool setDisplay(IODisplay *display) APPLE_KEXT_OVERRIDE;
+@@ -3278,6 +3296,12 @@
+     h->fApply = thread_call_allocate(applyFire, h);
+     h->fLevel = level <= 100 ? (SInt32)level : 100;
+     if (!h->fApply) { h->release(); return nullptr; }
++    h->fB3 = xgBootArgEnabled("xegfxslpblank", true);
++    if (h->fB3) {
++        h->fSleepNotifier = registerPrioritySleepWakeInterest(sleepWake, h, nullptr);
++        XLOG("B3: backlight dark at display-off and sleep entry (xegfxslpblank=0 turns it off)%s",
++             h->fSleepNotifier ? "" : " -- sleep/wake interest failed, display-off only");
++    }
+     if (saved >= 0) {   /* B2 gate on: saved = the NVRAM level, 0 when there is none yet */
+         h->fSaved = saved;
+         h->fUser = h->fLevel;
+@@ -3290,6 +3314,10 @@
+ void
+ XeGfxBacklightHandler::free()
+ {
++    if (fSleepNotifier) {
++        fSleepNotifier->remove();
++        fSleepNotifier = nullptr;
++    }
+     if (fApply) {
+         thread_call_cancel(fApply);
+         while (!thread_call_free(fApply)) { thread_call_cancel(fApply); IOSleep(1); }
+@@ -3328,6 +3356,28 @@
+ {
+     if (paramName != gIODisplayBrightnessKey && paramName != gIODisplayLinearBrightnessKey) return false;
+     SInt32 v = value > 100 ? 100 : (SInt32)value;
++    if (fB3) {
++        if (paramName == gIODisplayBrightnessKey)   /* power path: rare (display power, AC switch); logged to time sleeps */
++            XLOG("B3: power path brightness %u%s", (unsigned)value, fDark ? " (dark)" : "");
++        if (paramName == gIODisplayBrightnessKey && value == 0) {
++            goDark("display off");
++            return true;
++        }
++        if (fDark) {
++            if (paramName == gIODisplayLinearBrightnessKey) {
++                if (fSave) {
++                    uint64_t deadline;
++                    fUser = v;
++                    clock_interval_to_deadline(kXeGfxBlSaveDelayMs, kMillisecondScale, &deadline);
++                    thread_call_enter_delayed(fSave, deadline);
++                }
++                return true;                        /* remembered, not applied: the panel stays dark */
++            }
++            if (value <= 1) return true;            /* dim while dark: stay dark */
++            fDark = false;                          /* power path "on": light it again below */
++            XLOG("B3: display on -> backlight back");
++        }
++    }
+     if (fSave) {
+         if (paramName == gIODisplayLinearBrightnessKey) {
+             uint64_t deadline;
+@@ -3362,12 +3412,51 @@
+     XeGfxBacklightHandler *me = (XeGfxBacklightHandler *)p;
+     SInt32 v;
+     do { v = me->fPending; } while (!OSCompareAndSwap((UInt32)v, (UInt32)-1, (volatile UInt32 *)&me->fPending));
++    if (v == kXeGfxBacklightOff) {   /* B3 */
++        uint32_t now = 0;
++        uint32_t rc = me->fFn(me->fCtx, kXeGfxBacklightOff, &now);
++        if (rc != XEGFX_OK) XLOG("B3: backlight dark failed (0x%x)", rc);
++        return;
++    }
+     if (v < 0) return;
+     int32_t percent = v < kXeGfxMinBacklight ? kXeGfxMinBacklight : v;
+     uint32_t now = 0;
+     uint32_t rc = me->fFn(me->fCtx, percent, &now);
+     if (rc == XEGFX_OK) me->fLevel = v;
+     else XLOG("B1: setting %d%% failed (0x%x)", (int)percent, rc);
++}
++
++/* B3: dark now (on the applier thread; fLevel, fUser and B2's NVRAM level are untouched) */
++void
++XeGfxBacklightHandler::goDark(const char *why)
++{
++    if (fDark) return;
++    fDark = true;
++    XLOG("B3: %s -> backlight dark", why);
++    fPending = kXeGfxBacklightOff;
++    thread_call_enter(fApply);
++}
++
++IOReturn
++XeGfxBacklightHandler::sleepWake(void *target, void *, UInt32 messageType, IOService *, void *, vm_size_t)
++{
++    XeGfxBacklightHandler *me = (XeGfxBacklightHandler *)target;
++    if (!me || !me->fB3) return kIOReturnSuccess;
++    switch (messageType) {
++    case kIOMessageSystemWillSleep:
++        me->goDark("system will sleep");
++        break;
++    case kIOMessageSystemWillPowerOn:
++    case kIOMessageSystemHasPoweredOn:
++        if (me->fDark) {    /* i915's resume relit the panel at its level; let macOS's next value through */
++            me->fDark = false;
++            XLOG("B3: wake -> dark cleared");
++        }
++        break;
++    default:
++        break;
++    }
++    return kIOReturnSuccess;
+ }
+ 
+ /* B1: before IOFramebuffer::start(), because IOFramebuffer::open looks for "backlight" (gIOFBHaveBacklight) */
+--- a/Info.plist
++++ b/Info.plist
+@@ -15,9 +15,9 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>0.7.4</string>
++	<string>0.7.5</string>
+ 	<key>CFBundleVersion</key>
+-	<string>0.7.4</string>
++	<string>0.7.5</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>XeGfxExtFramebuffer</key>

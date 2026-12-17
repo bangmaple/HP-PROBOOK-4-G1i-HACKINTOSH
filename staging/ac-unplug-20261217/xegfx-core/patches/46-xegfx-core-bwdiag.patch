@@ -1,0 +1,114 @@
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -1824,7 +1824,7 @@
+ xegfx_disp_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
+ 	/* K2a.3 filled 4 KB; the K2 commit lines come last, so the text gets a heap buffer of the dump's own size */
+-	const int max = 16384;
++	const int max = 16384 + 4096;	/* patch 46: room for the live "bw:" lines after the 16 KB dump */
+ 	char *buf = (char *)IOMalloc(max);
+ 	int n, err;
+ 
+--- a/gpu/xkpi/src/i915/xg_display_hook.c
++++ b/gpu/xkpi/src/i915/xg_display_hook.c
+@@ -172,6 +172,8 @@
+ 	return (gXgChildCount);
+ }
+ 
++static int xg_display_bw_text(char *out, int max);
++
+ int
+ xg_display_dump_text(char *out, int max)
+ {
+@@ -182,6 +184,8 @@
+ 	n = gXgDispDumpLen < max - 1 ? gXgDispDumpLen : max - 1;
+ 	memcpy(out, gXgDispDump, n);
+ 	out[n] = '\0';
++	/* patch 46: live SAGV/QGV/pmdemand/underrun lines after the (saturated, 16 KB) boot dump */
++	n += xg_display_bw_text(out + n, max - n);
+ 	return (n);
+ }
+ 
+@@ -4634,4 +4638,82 @@
+ 		drm_framebuffer_put(fb);	/* a committed plane state holds its own reference */
+ 	if (xg_display_kms_level() >= 3)
+ 		xg_display_kms_dump(display);	/* the crtc as i915 now knows it, after the commit */
++}
++
++/*
++ * Patch 46 (AC-unplug audit, 2026-12-17): live memory-bandwidth state for debug.xegfx_disp, built on every read.
++ * What i915 derived at init (SAGV status and block time, QGV points from MTL_MEM_SS_INFO_*), whether CPU FIFO
++ * underrun reporting is armed per pipe (i915 logs only the first underrun and then disarms until the next
++ * modeset), and the live registers: MTL_MEM_SS_INFO_GLOBAL (enabled QGV points -- compare AC vs battery),
++ * the last PM-demand request (qclk_gv_bw 0xffff = display asked PCODE to block SAGV), MTL_LATENCY_SAGV and
++ * pipe A's DE IMR (bit 31 set = underrun interrupt masked).  Read-only: registers are read only while pipe A's
++ * power domain is already on (no power-up, no write); nothing is cached.  Thread context (sysctl) only.
++ */
++#include "i915_reg.h"
++#include "skl_watermark_regs.h"
++
++#define XG_BW_P(...) do {						\
++	if (n < max - 1)						\
++		n += snprintf(out + n, (size_t)(max - n), __VA_ARGS__);	\
++	if (n > max - 1)						\
++		n = max - 1;						\
++} while (0)
++
++static int
++xg_display_bw_text(char *out, int max)
++{
++	struct intel_display *display = gXgKmsDisplay;
++	struct drm_i915_private *i915;
++	const struct intel_bw_info *bi;
++	struct intel_crtc *crtc;
++	intel_wakeref_t wf;
++	u32 g, r0, r1, lat, imr;
++	int n = 0, i, np;
++
++	if (max <= 1)
++		return (0);
++	out[0] = '\0';
++	if (display == NULL) {
++		XG_BW_P("bw: no K3 display\n");
++		return (n);
++	}
++	i915 = to_i915(display->drm);
++	bi = &display->bw.max[0];
++	XG_BW_P("bw: sagv status %d (1 disabled 2 enabled 3 not controlled) block_time %u us enable_sagv %d dram type %d "
++	    "channels %u qgv_points %u\n", (int)display->sagv.status, display->sagv.block_time_us,
++	    (int)display->params.enable_sagv, (int)i915->dram_info.type, (unsigned int)i915->dram_info.num_channels,
++	    (unsigned int)bi->num_qgv_points);
++	for (i = 0; i < bi->num_qgv_points && i < I915_NUM_QGV_POINTS; i++)
++		XG_BW_P("bw: qgv %d deratedbw %u peakbw %u MB/s\n", i, bi->deratedbw[i], bi->peakbw[i]);
++	for_each_intel_crtc(display->drm, crtc)
++		XG_BW_P("bw: pipe %c underrun reporting %s\n", 'A' + (int)crtc->pipe,
++		    crtc->cpu_fifo_underrun_disabled ? "off" : "armed");
++	if (DISPLAY_VER(i915) < 14)
++		return (n);
++	wf = intel_display_power_get_if_enabled(i915, POWER_DOMAIN_PIPE(PIPE_A));
++	if (!wf) {
++		XG_BW_P("bw: pipe A power domain off: registers not read\n");
++		return (n);
++	}
++	g = intel_de_read(display, MTL_MEM_SS_INFO_GLOBAL);
++	r0 = intel_de_read(display, XELPDP_INITIATE_PMDEMAND_REQUEST(0));
++	r1 = intel_de_read(display, XELPDP_INITIATE_PMDEMAND_REQUEST(1));
++	lat = intel_de_read(display, MTL_LATENCY_SAGV);
++	imr = intel_de_read(display, GEN8_DE_PIPE_IMR(PIPE_A));
++	np = (int)REG_FIELD_GET(MTL_N_OF_ENABLED_QGV_POINTS_MASK, g);
++	XG_BW_P("bw: hw MEM_SS_INFO_GLOBAL 0x%08x (ddr %u ch %u enabled qgv %d) PMDEMAND_REQ 0x%08x 0x%08x "
++	    "(qclk_gv_bw %u x100MB/s, qclk_gv_index %u, busy %u) LATENCY_SAGV 0x%08x DE_PIPE_IMR_A 0x%08x (underrun %s)\n",
++	    g, (unsigned int)REG_FIELD_GET(MTL_DDR_TYPE_MASK, g), (unsigned int)REG_FIELD_GET(MTL_N_OF_POPULATED_CH_MASK, g),
++	    np, r0, r1, (unsigned int)REG_FIELD_GET(XELPDP_PMDEMAND_QCLK_GV_BW_MASK, r0),
++	    (unsigned int)REG_FIELD_GET(XELPDP_PMDEMAND_QCLK_GV_INDEX_MASK, r0), (r1 & XELPDP_PMDEMAND_REQ_ENABLE) ? 1U : 0U,
++	    lat, imr, (imr & GEN8_PIPE_FIFO_UNDERRUN) ? "masked" : "unmasked");
++	for (i = 0; i < np && i < I915_NUM_QGV_POINTS; i++) {
++		const u32 lo = intel_de_read(display, MTL_MEM_SS_INFO_QGV_POINT_LOW(i));
++
++		XG_BW_P("bw: hw qgv %d dclk %u MHz (lo 0x%08x)\n", i,
++		    (unsigned int)DIV_ROUND_CLOSEST(16667 * REG_FIELD_GET(MTL_DCLK_MASK, lo), 1000), lo);
++	}
++	intel_display_power_put(i915, POWER_DOMAIN_PIPE(PIPE_A), wf);
++	return (n);
+ }
++#undef XG_BW_P

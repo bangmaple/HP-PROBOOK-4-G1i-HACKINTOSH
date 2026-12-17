@@ -1,0 +1,414 @@
+diff -ru -x build -x .git -x MacKernelSDK -x FwBinary.cpp ForbiddenItlwm-awdl49/ForbiddenItlwm/AirportItlwmV2.cpp itlwm-audit-20261216/ForbiddenItlwm/AirportItlwmV2.cpp
+--- ForbiddenItlwm-awdl49/ForbiddenItlwm/AirportItlwmV2.cpp	2026-12-15 14:38:23
++++ itlwm-audit-20261216/ForbiddenItlwm/AirportItlwmV2.cpp	2026-12-16 18:10:27
+@@ -2537,12 +2537,24 @@
+     }
+ }
+ 
++// itlwm-audit-20261216 (ItlIwx.cpp): itlaudit bits and the system-sleep marker.
++extern bool itlSystemSleeping;
++bool itlAuditSleepGuardOn();
++void itlAuditNoteGuardIdle();
++
+ // see itlAwStartState.
+ static void itlAwStartFire(OSObject *owner, IOTimerEventSource *sender)
+ {
+     auto self = OSDynamicCast(AirportItlwm, owner);
+     if (!self || !sender)
+         return;
++    // itlwm-audit sleep guard: no AW-start/end events to IO80211 while the card is powered off; idle at 1 Hz and resume
++    // after setPowerStateOn (the timer lives on fWatchdogWorkLoop, outside the command gate, and was never cancelled).
++    if (self->pmPowerState != kPowerStateOn && itlAuditSleepGuardOn()) {
++        itlAuditNoteGuardIdle();
++        sender->setTimeoutMS(1000);
++        return;
++    }
+     uint8_t ev[36];
+     uint64_t next = 100000;
+     if ((itlAwStartPosted + itlAwStartIdle) % 4 == 0) {
+@@ -4418,6 +4430,7 @@
+ {
+     XYLog("%s\n", __FUNCTION__);
+     pmPowerState = kPowerStateOff;
++    itlSystemSleeping = true;   // itlwm-audit: the stop that follows is a system-sleep stop
+ #ifdef AIRPORT_WCL
+     if (lidWakeEnabled) {
+         sleepRadioGeneration = __atomic_load_n(&radioOffGeneration, __ATOMIC_ACQUIRE);
+@@ -4512,6 +4525,7 @@
+ {
+     XYLog("%s\n", __FUNCTION__);
+     pmPowerState = kPowerStateOn;
++    itlSystemSleeping = false;   // itlwm-audit
+ #ifdef AIRPORT_WCL
+     if (lidWakeEnabled)
+         restoreLidRadio();
+diff -ru -x build -x .git -x MacKernelSDK -x FwBinary.cpp ForbiddenItlwm-awdl49/itlwm/hal_iwx/ItlIwx.cpp itlwm-audit-20261216/itlwm/hal_iwx/ItlIwx.cpp
+--- ForbiddenItlwm-awdl49/itlwm/hal_iwx/ItlIwx.cpp	2026-12-16 02:31:01
++++ itlwm-audit-20261216/itlwm/hal_iwx/ItlIwx.cpp	2026-12-16 18:10:27
+@@ -777,6 +777,70 @@
+ static uint8_t awdlAirtimeSlot;   // the peer slot being measured (slot 0, or a further slot when slot 0 is empty)
+ static uint32_t awdlAirtimeOutOfGate;
+ static bool itlFwCrashRec;
++// itlwm-audit-20261216: itlaudit=<bitmask> (read once at attach). itlaudit=0 = awdl49 behaviour exactly.
++//   0x01 sleep guard: while the HAL is disabled (system sleep, Wi-Fi off) the AWDL/coex/RF-kill/AW-start timers idle at
++//        1 Hz, touch no MMIO and send no host command (default on)
++//   0x02 iwx_poll_bit: a 0xffffffff read (device not answering, e.g. right after resume) never counts as success
++//        (laobamac/itlwm bd3aadf + 71f2900; default on)
++//   0x04 RX: copy only the bytes the firmware wrote from the VT-d bounce buffer (laobamac/itlwm 71f2900; default on)
++//   0x08 firmware power save while associated: MAC POWER_MANAGEMENT_ENA, 100 ms rx/tx data timeouts, no DTIM skip,
++//        only after the port is authorized and never while the AWDL listener exists (amane1234 7a1d72b / Linux default;
++//        opt-in)
++//   0x10 with 0x08: power save also while the AWDL listener exists (opt-in, experimental)
++//   0x20 leave the PCIe L1 enable as the platform set it (amane1234 7a1d72b -itlwmaspm; opt-in)
++//   0x40 sleep power-gate experiment: on a system-sleep stop only, set HPM_HIPM_GEN_CFG PG_EN|SLP_EN (Linux
++//        iwl_pcie_gen2_force_power_gating) before the final reset (opt-in, experimental)
++enum : uint32_t {
++    kItlAuditSleepGuard = 0x01, kItlAuditPollFix = 0x02, kItlAuditRxTrim = 0x04, kItlAuditPsm = 0x08,
++    kItlAuditPsmAwdl = 0x10, kItlAuditAspm = 0x20, kItlAuditSleepPg = 0x40,
++    kItlAuditDefault = kItlAuditSleepGuard | kItlAuditPollFix | kItlAuditRxTrim,
++};
++static uint32_t itlAudit = kItlAuditDefault;
++// Set by ItlIwx::disable before the interface is quiesced, cleared by ItlIwx::enable. iwx_stop clears
++// IWX_FLAG_SHUTDOWN when it returns, so without this nothing marks the NIC as stopped (and maybe in D3).
++static volatile bool itlHalDown;
++// Set at the end of iwx_stop_device, cleared by iwx_start_hw: the firmware is not running and cannot answer.
++static volatile bool itlDevStopped;
++// Set by AirportItlwm::setPowerStateOff before it disables the adapter, cleared by setPowerStateOn.
++bool itlSystemSleeping;
++static uint32_t itlAuditGuardIdles, itlAuditGuardCmdRefused, itlAuditPollDead, itlAuditPsmSends, itlAuditSleepPgRuns,
++    itlAuditSleepPgFails;
++static int itlAuditPsmLast = -1;   // what the last MAC power command said (-1 = not sent this association)
++static bool itlAuditParsed;
++// Parsed on first use (iwx_apm_config can run from iwx_preinit before iwx_attach's flag block).
++static inline uint32_t itlAuditBits()
++{
++    if (!itlAuditParsed) {
++        uint32_t v = 0;
++        itlAudit = PE_parse_boot_argn("itlaudit", &v, sizeof(v)) ? v : uint32_t(kItlAuditDefault);
++        itlAuditParsed = true;
++    }
++    return itlAudit;
++}
++static inline bool itlGuard() { return (itlAuditBits() & kItlAuditSleepGuard) && itlHalDown; }
++// For AirportItlwmV2.cpp (the AW-start timer lives there).
++bool itlAuditSleepGuardOn() { return itlAuditBits() & kItlAuditSleepGuard; }
++void itlAuditNoteGuardIdle() { ++itlAuditGuardIdles; }
++// ITLAudit (registry root, live): what itlaudit selected and what each part did. Read-only.
++static bool itlAuditSerialize(void *, void *, OSSerialize *serializer)
++{
++    char text[400];
++    snprintf(text, sizeof(text),
++             "itlaudit 0x%x (sleepguard %d pollfix %d rxtrim %d psm %d psmawdl %d aspm %d sleeppg %d); hal down %d, "
++             "system sleeping %d; guard idles %u, cmds refused %u; poll all-ones timeouts %u; psm sends %u last %d; "
++             "sleep-pg runs %u fails %u",
++             itlAudit, !!(itlAudit & kItlAuditSleepGuard), !!(itlAudit & kItlAuditPollFix), !!(itlAudit & kItlAuditRxTrim),
++             !!(itlAudit & kItlAuditPsm), !!(itlAudit & kItlAuditPsmAwdl), !!(itlAudit & kItlAuditAspm),
++             !!(itlAudit & kItlAuditSleepPg), int(itlHalDown), int(itlSystemSleeping), itlAuditGuardIdles,
++             itlAuditGuardCmdRefused, itlAuditPollDead, itlAuditPsmSends, itlAuditPsmLast, itlAuditSleepPgRuns,
++             itlAuditSleepPgFails);
++    OSString *str = OSString::withCString(text);
++    if (!str)
++        return false;
++    const bool ok = str->serialize(serializer);
++    str->release();
++    return ok;
++}
+ struct ItlFwCrashRecord {
+     uint64_t upUS;
+     int gen;
+@@ -1743,6 +1807,7 @@
+ IOReturn ItlIwx::enable(IONetworkInterface *netif)
+ {
+     XYLog("%s\n", __PRETTY_FUNCTION__);
++    itlHalDown = false;   // itlwm-audit sleep guard
+     struct _ifnet *ifp = &com.sc_ic.ic_ac.ac_if;
+     if (ifp->if_flags & IFF_UP) {
+         XYLog("%s already in activating state\n", __FUNCTION__);
+@@ -1758,6 +1823,8 @@
+ IOReturn ItlIwx::disable(IONetworkInterface *netif)
+ {
+     XYLog("%s\n", __FUNCTION__);
++    // itlwm-audit sleep guard: set before QUIESCE, so periodic work during iwx_leave_bss's gate release stays idle.
++    itlHalDown = true;
+     if (itlFwCrashRec) {
+         ++itlFwDisables;
+         itlFwLastDisableUS = awdlUptimeUS();
+@@ -4096,11 +4163,20 @@
+ iwx_poll_bit(struct iwx_softc *sc, int reg, uint32_t bits, uint32_t mask,
+              int timo)
+ {
++    // itlaudit 0x02 (laobamac/itlwm bd3aadf): a device that is not answering reads 0xffffffff, which made a poll for
++    // set bits succeed falsely. All-ones never counts as success; polling goes on until the caller's timeout, so a
++    // brief all-ones window while the link comes back after resume is still tolerated.
++    const bool pollFix = itlAuditBits() & kItlAuditPollFix;
+     for (;;) {
+-        if ((IWX_READ(sc, reg) & mask) == (bits & mask)) {
++        const uint32_t val = IWX_READ(sc, reg);
++        if ((val & mask) == (bits & mask) && !(pollFix && val == 0xffffffff)) {
+             return 1;
+         }
+         if (timo < 10) {
++            if (pollFix && val == 0xffffffff) {
++                ++itlAuditPollDead;
++                XYLog("%s: device not responding (reg 0x%x reads 0xffffffff)\n", DEVNAME(sc), reg);
++            }
+             return 0;
+         }
+         timo -= 10;
+@@ -4936,7 +5012,10 @@
+     /*
+      * Disable L0s and L1s in PCIE register because we don't support ASPM now.
+      */
+-    lctl &= ~(PCI_PCIE_LCSR_ASPM_L0S | PCI_PCIE_LCSR_ASPM_L1);
++    // itlaudit 0x20 (amane1234 7a1d72b -itlwmaspm): L1 stays as the platform set it; L0s stays off.
++    lctl &= ~PCI_PCIE_LCSR_ASPM_L0S;
++    if (!(itlAuditBits() & kItlAuditAspm))
++        lctl &= ~PCI_PCIE_LCSR_ASPM_L1;
+     pci_conf_write(sc->sc_pct, sc->sc_pcitag, sc->sc_cap_off + PCI_PCIE_LCSR, lctl);
+     lctl = pci_conf_read(sc->sc_pct, sc->sc_pcitag, sc->sc_cap_off + PCI_PCIE_LCSR);
+     
+@@ -5204,6 +5283,7 @@
+ #endif
+     XYLog("%s\n", __FUNCTION__);
+     int err;
++    itlDevStopped = false;   // itlwm-audit
+     
+     err = iwx_prepare_card_hw(sc);
+     if (err)
+@@ -5313,6 +5393,24 @@
+         IWX_SETBITS(sc, IWX_CSR_RESET, IWX_CSR_RESET_REG_FLAG_SW_RESET);
+         DELAY(5000);
+     }
++    // itlaudit 0x40 (experiment): on a system-sleep stop only, let the MAC power-gate itself the way Linux forces it
++    // for integrated 22000 parts (iwl_pcie_gen2_force_power_gating): INIT_DONE + clock ready, FORCE_ACTIVE, PG_EN |
++    // SLP_EN, FORCE_ACTIVE off, then the same SW reset and INIT_DONE clear as above. iwx_start_hw resets again at wake.
++    if ((itlAuditBits() & kItlAuditSleepPg) && itlSystemSleeping && sc->sc_integrated &&
++        sc->sc_device_family < IWX_DEVICE_FAMILY_BZ) {
++        ++itlAuditSleepPgRuns;
++        IWX_SETBITS(sc, IWX_CSR_GP_CNTRL, IWX_CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
++        DELAY(20);
++        if (iwx_poll_bit(sc, IWX_CSR_GP_CNTRL, IWX_CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY,
++                         IWX_CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, 25000)) {
++            iwx_force_power_gating(sc);
++        } else {
++            ++itlAuditSleepPgFails;
++        }
++        IWX_SETBITS(sc, IWX_CSR_RESET, IWX_CSR_RESET_REG_FLAG_SW_RESET);
++        DELAY(5000);
++        IWX_CLRBITS(sc, IWX_CSR_GP_CNTRL, IWX_CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
++    }
+ #ifdef AIRPORT_VTD
+     sc->sc_pcitag->setBusMasterEnable(false);
+     iwx_reset_rx_ring(sc, &sc->rxq);
+@@ -5353,6 +5451,7 @@
+ #ifdef AIRPORT_VTD
+     sc->sc_dmat->reclaim();
+ #endif
++    itlDevStopped = true;   // itlwm-audit
+ }
+ 
+ void ItlIwx::
+@@ -10205,6 +10304,13 @@
+     ItlIwx *that = container_of(sc, ItlIwx, com);
+     if (awdlStopping || (sc->sc_flags & IWX_FLAG_SHUTDOWN) || !(sc->sc_flags & IWX_FLAG_RFKILL))
+         return;
++    if (itlGuard() && itlSystemSleeping) {
++        // itlwm-audit: no MMIO while powered off for sleep (D3 reads all-ones = "released"); check again at 1 Hz.
++        // With Wi-Fi merely off (not asleep) the switch must still be watched, as before.
++        ++itlAuditGuardIdles;
++        rfkillPollArm(sc);
++        return;
++    }
+     if (that->iwx_check_rfkill(sc) == 0) {
+         XYLog("%s RF_KILL released (polled); restarting the card\n", __FUNCTION__);
+         task_add(systq, &sc->init_task);
+@@ -10763,6 +10869,11 @@
+     }
+     if (awdlStopping)
+         return;
++    if (itlGuard()) {   // itlwm-audit: HAL disabled; keep the cycle alive without touching the listener
++        ++itlAuditGuardIdles;
++        timeout_add_sec(&awdlCoexTimer, MAX(awdlCoexCycleSecs, 1));
++        return;
++    }
+     struct ieee80211com *ic = &sc->sc_ic;
+     if ((IC2IFP(ic)->if_flags & IFF_RUNNING) && ic->ic_state == IEEE80211_S_RUN &&
+         !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL))) {
+@@ -11637,6 +11748,15 @@
+     }
+     if (awdlStopping)
+         return;
++    if (itlGuard()) {
++        // itlwm-audit sleep guard: NIC disabled / powered off for sleep. Touch nothing, forget the awdl36 level-2 run (a
++        // sleep is not "router dead"), and idle at 1 Hz instead of 1-113 ms; the first tick after enable resumes as before.
++        awdlRebuild36Level2Dead = 0;
++        ++itlAuditGuardIdles;
++        timeout_add_msec(&awdlCoexTxTimer, 1000);
++        return;
++    }
++    that->itlAuditPsmReconcile(sc);
+     struct ieee80211com *ic = &sc->sc_ic;
+     const bool running = (IC2IFP(ic)->if_flags & IFF_RUNNING) && ic->ic_state == IEEE80211_S_RUN &&
+         ic->ic_opmode == IEEE80211_M_STA && !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL));
+@@ -14440,6 +14560,11 @@
+     }
+     if (awdlStopping)
+         return;
++    if (itlGuard()) {   // itlwm-audit: HAL disabled (sleep / Wi-Fi off): no commands, idle at 1 Hz
++        ++itlAuditGuardIdles;
++        timeout_add_sec(&awdlRxTimer, 1);
++        return;
++    }
+     struct ieee80211com *ic = &sc->sc_ic;
+     const bool running = ic->ic_opmode == IEEE80211_M_MONITOR && ic->ic_state == IEEE80211_S_RUN &&
+         (sc->sc_flags & IWX_FLAG_MAC_ACTIVE) && sc->sc_phyctxt[0].channel;
+@@ -18005,6 +18130,11 @@
+     if ((sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR)) ||
+         ring->ring_count == 0)
+         return ENXIO;
++    // itlwm-audit backstop: no host command to a stopped (possibly D3) device; it could only time out.
++    if (itlGuard() && itlDevStopped) {
++        ++itlAuditGuardCmdRefused;
++        return ENXIO;
++    }
+ 
+     code = hcmd->id;
+     if (itlFwCrashRec) {   // command history for crash records
+@@ -19813,10 +19943,68 @@
+     
+     if (ic->ic_opmode != IEEE80211_M_MONITOR && !itlPs42Off())   // awdl42: CAM when power save is off
+         cmd->flags = htole16(IWX_POWER_FLAGS_POWER_SAVE_ENA_MSK);
++    // itlaudit 0x08: legacy power management as Linux's default (iwlmvm/iwlmld balanced): the radio sleeps 100 ms after
++    // the last frame sent or received and wakes for every DTIM (no DTIM skip, no uAPSD).
++    if (cmd->flags && itlAuditPsmWanted(sc)) {
++        cmd->flags |= htole16(IWX_POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK);
++        cmd->rx_data_timeout = htole32(100 * 1000);
++        cmd->tx_data_timeout = htole32(100 * 1000);
++    }
++    if (itlAuditBits() & kItlAuditPsm) {
++        itlAuditPsmLast = (cmd->flags & htole16(IWX_POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK)) ? 1 : 0;
++        ++itlAuditPsmSends;
++    }
+     ++itlPs42MacSends;
+     itlPs42MacLastFlags = le16toh(cmd->flags);
+ }
+ 
++// itlaudit 0x08: whether the firmware may doze between frames now. As mac80211 (ieee80211_powersave_allowed): only
++// once the port is authorized (dozing during the 4-way handshake can lose EAPOL frames). Never while the AWDL listener
++// exists unless 0x10 is set (iwlmvm/iwlmld turn power save off while a P2P/monitor interface is up).
++bool ItlIwx::
++itlAuditPsmWanted(struct iwx_softc *sc)
++{
++    struct ieee80211com *ic = &sc->sc_ic;
++    const uint32_t bits = itlAuditBits();
++    if (!(bits & kItlAuditPsm) || itlPs42Off() || ic->ic_opmode != IEEE80211_M_STA ||
++        ic->ic_state != IEEE80211_S_RUN || !ic->ic_bss)
++        return false;
++    if ((ic->ic_flags & IEEE80211_F_RSNON) && !ic->ic_bss->ni_port_valid)
++        return false;
++    if (awdlCoexAdded && !(bits & kItlAuditPsmAwdl))
++        return false;
++    return true;
++}
++
++// Sends the MAC power command again when itlAuditPsmWanted() changed (port authorized, listener added/removed).
++// Called from the coex tick, in the gate.
++void ItlIwx::
++itlAuditPsmReconcile(struct iwx_softc *sc)
++{
++    struct ieee80211com *ic = &sc->sc_ic;
++    if (!(itlAuditBits() & kItlAuditPsm))
++        return;
++    if (ic->ic_state != IEEE80211_S_RUN || !ic->ic_bss || ic->ic_opmode != IEEE80211_M_STA ||
++        !(sc->sc_flags & IWX_FLAG_STA_ACTIVE) ||
++        (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_RFKILL))) {
++        itlAuditPsmLast = -1;
++        return;
++    }
++    const int want = itlAuditPsmWanted(sc) ? 1 : 0;
++    if (want == itlAuditPsmLast)
++        return;
++    static uint64_t retryUS;
++    const uint64_t now = awdlUptimeUS();
++    if (retryUS && now < retryUS)
++        return;
++    retryUS = 0;
++    const int gen = sc->sc_generation;
++    if (iwx_power_mac_update_mode(sc, (struct iwx_node *)ic->ic_bss) && gen == sc->sc_generation) {
++        ++itlPs42Errors;
++        retryUS = now + 5000000ULL;   // failed: try again in 5 s, not on every tick
++    }
++}
++
+ int ItlIwx::
+ iwx_power_mac_update_mode(struct iwx_softc *sc, struct iwx_node *in)
+ {
+@@ -31944,7 +32132,29 @@
+     //    bus_dmamap_sync(sc->sc_dmat, data->map, 0, IWX_RBUF_SIZE,
+     //        BUS_DMASYNC_POSTREAD);
+     
+-    if (!bus_dmamap_read(data->map, data->m, IWX_RBUF_SIZE)) {
++    // itlaudit 0x04 (laobamac/itlwm 71f2900): copy only the packets the firmware wrote from the VT-d bounce buffer and
++    // zero the rest (stale bytes in a recycled mbuf can't be parsed as packets); the walk stops where the loop below
++    // stops. Without VT-d (or with the bit off) the whole buffer is copied as before.
++    const uint8_t *rxbuf = (itlAuditBits() & kItlAuditRxTrim) ?
++        (const uint8_t *)bus_dmamap_rx_data(data->map, IWX_RBUF_SIZE) : NULL;
++    if (rxbuf) {
++        uint32_t used = 0;
++        while (used + minsz < IWX_RBUF_SIZE) {
++            struct iwx_rx_packet *p = (struct iwx_rx_packet *)(rxbuf + used);
++            if (!iwx_rx_pkt_valid(p))
++                break;
++            const uint32_t plen = sizeof(p->len_n_flags) + iwx_rx_packet_len(p);
++            if (plen < minsz || plen > (IWX_RBUF_SIZE - used))
++                break;
++            used += roundup(plen, IWX_FH_RSCSR_FRAME_ALIGN);
++            if (sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210)
++                break;
++        }
++        if (!bus_dmamap_read_used(data->map, data->m, MIN(used, uint32_t(IWX_RBUF_SIZE)), IWX_RBUF_SIZE)) {
++            ifp->netStat->inputErrors++;
++            return;
++        }
++    } else if (!bus_dmamap_read(data->map, data->m, IWX_RBUF_SIZE)) {
+         ifp->netStat->inputErrors++;
+         return;
+     }
+@@ -35213,6 +35423,13 @@
+         }
+         awdlSchedStatusPublish();   // ITLAWDLSchedStatus from the start, "off (...)" included
+         itlFwCrashRec = itlResFlag("-itlfwcrashrec", kItlResDiag);
++        {   // itlwm-audit-20261216
++            (void)itlAuditBits();
++            if (OSSerializer *live = OSSerializer::forTarget(nullptr, itlAuditSerialize)) {
++                IORegistryEntry::getRegistryRoot()->setProperty("ITLAudit", live);
++                live->release();
++            }
++        }
+         itlRxDiag = itlResFlag("-itlrxdiag", 0);
+         awdlAirtime = itlResFlag("-itlawdlairtime", kItlResDiag);
+         awdlAmsduRx = PE_parse_boot_argn("-itlawdlamsdurx", &dummy, sizeof(dummy));
+diff -ru -x build -x .git -x MacKernelSDK -x FwBinary.cpp ForbiddenItlwm-awdl49/itlwm/hal_iwx/ItlIwx.hpp itlwm-audit-20261216/itlwm/hal_iwx/ItlIwx.hpp
+--- ForbiddenItlwm-awdl49/itlwm/hal_iwx/ItlIwx.hpp	2026-12-16 02:30:12
++++ itlwm-audit-20261216/itlwm/hal_iwx/ItlIwx.hpp	2026-12-16 18:10:04
+@@ -433,6 +433,8 @@
+     void    iwx_power_build_cmd(struct iwx_softc *, struct iwx_node *,
+             struct iwx_mac_power_cmd *);
+     int    iwx_power_mac_update_mode(struct iwx_softc *, struct iwx_node *);
++    bool   itlAuditPsmWanted(struct iwx_softc *);      // itlwm-audit-20261216
++    void   itlAuditPsmReconcile(struct iwx_softc *);
+     int    iwx_power_update_device(struct iwx_softc *);
+     int    iwx_enable_beacon_filter(struct iwx_softc *, struct iwx_node *);
+     int    iwx_disable_beacon_filter(struct iwx_softc *);
+diff -ru -x build -x .git -x MacKernelSDK -x FwBinary.cpp ForbiddenItlwm-awdl49/tools/build.py itlwm-audit-20261216/tools/build.py
+--- ForbiddenItlwm-awdl49/tools/build.py	2026-12-14 14:51:10
++++ itlwm-audit-20261216/tools/build.py	2026-12-16 18:10:44
+@@ -13,7 +13,7 @@
+ NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.0'
+ # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
+ TARGETS={
+-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4',skip=('macOS15','macOS14','macOS13')),
++    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-itlaudit1',skip=('macOS15','macOS14','macOS13')),
+     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.7.0-beta.4-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
+     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.7.0-beta.4-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),

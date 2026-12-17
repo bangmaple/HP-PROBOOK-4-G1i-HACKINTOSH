@@ -1,0 +1,1288 @@
+diff -ruN -x build -x MacKernelSDK -x .DS_Store sleep-audit-s0ix/arl/Makefile s0ix-plan/tree/Makefile
+--- sleep-audit-s0ix/arl/Makefile	2026-12-15 22:57:51
++++ s0ix-plan/tree/Makefile	2026-12-16 13:37:37
+@@ -42,14 +42,14 @@
+               $(SDK)/Library/x86_64/libkmod.a $(KMODCXX) $(CCKEXT)
+ 
+ OBJ        := $(BUILD)/$(CONFIG)/obj
+-SRCS_CPP   := $(KEXT)/$(KEXT).cpp $(KEXT)/S0ixGPU.cpp $(KEXT)/S0ixPci.cpp $(KEXT)/S0ixEcFilter.cpp $(KEXT)/S0ixLpss.cpp $(KEXT)/S0ixTpm.cpp $(KEXT)/S0ixSata.cpp
++SRCS_CPP   := $(KEXT)/$(KEXT).cpp $(KEXT)/S0ixGPU.cpp $(KEXT)/S0ixPci.cpp $(KEXT)/S0ixEcFilter.cpp $(KEXT)/S0ixLpss.cpp $(KEXT)/S0ixTpm.cpp $(KEXT)/S0ixSata.cpp $(KEXT)/S0ixArl.cpp
+ SRCS_C     := $(KEXT)/kmod_info.c
+ OBJS       := $(SRCS_CPP:$(KEXT)/%.cpp=$(OBJ)/%.o) $(SRCS_C:$(KEXT)/%.c=$(OBJ)/%.o)
+ 
+ .PHONY: all clean dist
+ all: $(OUT)
+ 
+-$(OBJ)/%.o: $(KEXT)/%.cpp $(KEXT)/$(KEXT).hpp | $(OBJ)
++$(OBJ)/%.o: $(KEXT)/%.cpp $(KEXT)/$(KEXT).hpp $(KEXT)/S0ixArlTables.h | $(OBJ)
+ 	$(CXX) $(CXXFLAGS) -c $< -o $@
+ $(OBJ)/%.o: $(KEXT)/%.c | $(OBJ)
+ 	$(CC) $(CFLAGS) -c $< -o $@
+diff -ruN -x build -x MacKernelSDK -x .DS_Store sleep-audit-s0ix/arl/S0ixStandby/Info.plist s0ix-plan/tree/S0ixStandby/Info.plist
+--- sleep-audit-s0ix/arl/S0ixStandby/Info.plist	2026-12-15 22:57:51
++++ s0ix-plan/tree/S0ixStandby/Info.plist	2026-12-16 13:37:47
+@@ -526,6 +526,97 @@
+ 						<string>TBTLSX</string>
+ 					</array>
+ 				</dict>
++				<key>cpu-c5</key>
++				<dict>
++					<key>Name</key>
++					<string>Arrow Lake-H SoC-M PMC PPFEAR (Meteor Lake SoC-M map, Linux mtl_socm_pfear_map; HP sleep plan)</string>
++					<key>Gating offset from SLP_S0 counter</key>
++					<integer>1108</integer>
++					<key>Gating bytes</key>
++					<integer>8</integer>
++					<key>IP names</key>
++					<array>
++						<string>PMC</string>
++						<string>OPI</string>
++						<string>SPI</string>
++						<string>XHCI</string>
++						<string>SPA</string>
++						<string>SPB</string>
++						<string>SPC</string>
++						<string>GBE</string>
++						<string>SATA</string>
++						<string>DSP0</string>
++						<string>DSP1</string>
++						<string>DSP2</string>
++						<string>DSP3</string>
++						<string>SPD</string>
++						<string>LPSS</string>
++						<string>LPC</string>
++						<string>SMB</string>
++						<string>ISH</string>
++						<string>P2SB</string>
++						<string>NPK_VNN</string>
++						<string>SDX</string>
++						<string>SPE</string>
++						<string>FUSE</string>
++						<string>SBR8</string>
++						<string>RSVD24</string>
++						<string>OTG</string>
++						<string>EXI</string>
++						<string>CSE</string>
++						<string>CSME_KVM</string>
++						<string>CSME_PMT</string>
++						<string>CSME_CLINK</string>
++						<string>CSME_PTIO</string>
++						<string>CSME_USBR</string>
++						<string>CSME_SUSRAM</string>
++						<string>CSME_SMT1</string>
++						<string>RSVD35</string>
++						<string>CSME_SMS2</string>
++						<string>CSME_SMS</string>
++						<string>CSME_RTC</string>
++						<string>CSME_PSF</string>
++						<string>SBR0</string>
++						<string>SBR1</string>
++						<string>SBR2</string>
++						<string>SBR3</string>
++						<string>SBR4</string>
++						<string>SBR5</string>
++						<string>RSVD46</string>
++						<string>PSF1</string>
++						<string>PSF2</string>
++						<string>PSF3</string>
++						<string>PSF4</string>
++						<string>CNVI</string>
++						<string>UFSX2</string>
++						<string>EMMC</string>
++						<string>SPF</string>
++						<string>SBR6</string>
++						<string>SBR7</string>
++						<string>NPK_AON</string>
++						<string>HDA4</string>
++						<string>HDA5</string>
++						<string>HDA6</string>
++						<string>PSF6</string>
++						<string>RSVD62</string>
++						<string>RSVD63</string>
++					</array>
++					<key>Non-blocking IPs</key>
++					<array>
++						<string>RSVD24</string>
++						<string>RSVD35</string>
++						<string>RSVD46</string>
++						<string>RSVD62</string>
++						<string>RSVD63</string>
++						<string>FUSE</string>
++						<string>P2SB</string>
++						<string>SPI</string>
++						<string>LPC</string>
++						<string>SMB</string>
++						<string>NPK_VNN</string>
++						<string>EXI</string>
++					</array>
++				</dict>
+ 			</dict>
+ 		</dict>
+ 	</dict>
+diff -ruN -x build -x MacKernelSDK -x .DS_Store sleep-audit-s0ix/arl/S0ixStandby/S0ixArl.cpp s0ix-plan/tree/S0ixStandby/S0ixArl.cpp
+--- sleep-audit-s0ix/arl/S0ixStandby/S0ixArl.cpp	1970-01-01 08:00:00
++++ s0ix-plan/tree/S0ixStandby/S0ixArl.cpp	2026-12-16 13:37:00
+@@ -0,0 +1,459 @@
++//
++//  S0ixArl.cpp
++//  S0ixStandby (HP ProBook 4 G1i sleep plan, not upstream): Arrow Lake-H / Meteor Lake PMC blocker report.
++//
++//  Arrow Lake-H (CPU model 0xC5) has two PMCs, as Meteor Lake-P (Linux intel_pmc_core arl.c: arl_h_pmc_dev uses
++//  mtl_socm_reg_map for the SoC PMC and mtl_ioep_reg_map for the IOE PMC):
++//    * SoC-M PMC: PWRM base from the PMC SSRAM device (00:14.2, 8086:777f) BAR0 + 0x14, and also LPIT's SLP_S0
++//      counter address - 0x193C. XHCI, CNVi, LPSS, HDA/ACE, ISH, CSE, GNA, ...
++//    * IOE-P PMC (devid 0x7ecf): SSRAM base at SoC SSRAM + 0x68 (a hidden device), PWRM at that SSRAM + 0x14.
++//      TCSS (Type-C), display VNN request, TBT/TMU PLLs, ...
++//  Per PMC (offsets from PWRM, all in the 4 KB page PWRM + 0x1000):
++//    0x16F8 LPM_STS_LATCH_EN, 0x1700 LPM status latched (14 dwords), 0x175C LPM live status (14 dwords),
++//    0x1798 LPM_EN, 0x179C LPM_PRI, 0x17A0 + 4*mode substate residency (30.5 us units), 0x1818 PM_CFG (bit 22 =
++//    read disable), 0x1D90 PPFEAR (8 / 10 bytes, bit set = IP power gated / off).
++//  Requirement masks (which status bits each enabled substate needs) come from PMT telemetry in the SSRAM, found
++//  through its DVSEC (GUID 0x2625030 SoC, 0x5077612 IOE), read once, as Linux pmc_core_pmt_get_lpm_req does.
++//  A status bit of 1 means "met" (Linux substate_requirements "Yes"); a required bit at 0 is a blocker.
++//
++//  Read-only: plain 32-bit MMIO reads, nothing is written. The awake report is refreshed every 10 s; the sleep report
++//  samples the live status in IOPlatformQuiesceAction (the last point before the Deep Idle halt, interrupts off) and
++//  the latched status in IOPlatformActiveAction (right after the halt), and the substate residency counters at the
++//  sleep and wake actions.
++//
++//  SPDX-License-Identifier: BSD-3-Clause
++//
++
++#include "S0ixStandby.hpp"
++#include <IOKit/IOLib.h>
++#include <libkern/libkern.h>
++
++#define LOG(fmt, ...)  s0ixLog(fmt, ##__VA_ARGS__)
++
++struct ArlBit { uint8_t bit; const char *name; };
++static const uint32_t kArlMaps = S0ixStandby::kArlMaps;
++#include "S0ixArlTables.h"
++
++static inline void snAdd(size_t &n, size_t cap, int r)
++{
++	if (r > 0) n = (n + (size_t)r < cap) ? n + (size_t)r : cap - 1;
++}
++
++// Register offsets from PWRM (Linux core.h, MTL_* / CNP_*).
++static const uint32_t kLatchEn = 0x16F8, kLpmSts = 0x1700, kLpmLive = 0x175C, kLpmEnOff = 0x1798, kLpmPriOff = 0x179C,
++                      kLpmRes = 0x17A0, kPmCfg = 0x1818, kPpfear = 0x1D90, kSlpS0 = 0x193C;
++static const uint32_t kReadDisable = 1u << 22;
++static const uint16_t kDevSsramSoc = 0x777f, kDevIoe = 0x7ecf;
++static const uint32_t kGuidReq[S0ixStandby::kArlPmcs] = { 0x2625030, 0x5077612 };
++static const uint8_t kRegIndex[kArlMaps] = { 0, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20 };   // MTL_LPM_REG_INDEX
++static const char *const kModeName[8] = { "S0i2.0", "S0i2.1", "S0i2.2", "S0i3.0", "S0i3.1", "S0i3.2", "S0i3.3", "S0i3.4" };
++static const char *const kPmcName[S0ixStandby::kArlPmcs] = { "SoC", "IOE" };
++static const uint32_t kPpfearBytes[S0ixStandby::kArlPmcs] = { 8, 10 };
++
++// Status bits worth naming even without requirement masks (pmc, map, bit, label).
++struct ArlKey { uint8_t pmc, map, bit; const char *label; };
++static const ArlKey kKeys[] = {
++	{ 0, 12,  0, "SoC CPU_C10" },      { 1, 12,  0, "IOE CPU_C10" },
++	{ 0, 12, 11, "SoC PLT_GREATER(LTR)" }, { 0, 12,  3, "SoC PCIE_DEEP_PM" }, { 0, 12, 12, "SoC PCIE_CLKREQ" },
++	{ 0,  1,  3, "XHCI_PG" },          { 0,  4,  5, "XHCI_D3" },
++	{ 0,  2, 19, "CNVI_PG" },          { 0,  5, 27, "CNVI_D3" },          { 0, 12, 31, "CNVI_V1P05" },
++	{ 0,  1, 14, "LPSS_PG" },          { 0,  4,  3, "LPSS_D3" },          { 0,  8,  3, "LPSS_VNN" },
++	{ 0,  3, 11, "ACE_PG0" },          { 0,  7, 23, "ACE_D3" },
++	{ 0,  1, 17, "ISH_PG" },           { 0,  6,  7, "ISH_D3" },
++	{ 0,  1, 27, "CSE_PG" },           { 0,  6,  4, "CSE_D3" },           { 0, 10,  4, "CSE_VNN" },
++	{ 0,  3, 10, "GNA_PG" },           { 0,  6,  0, "GNA_D3" },
++	{ 0,  1,  4, "SPA_PG" },           { 0,  1,  5, "SPB_PG" },           { 0,  1,  6, "SPC_PG" }, { 0,  1, 13, "SPD_PG" },
++	{ 0,  0, 18, "USB2_PLL_OFF" },     { 0,  0,  8, "USB3_PLL_OFF" },
++	{ 1,  1,  2, "TCSS_PG" },          { 1, 11, 19, "DISP_VNN" },         { 1, 12,  8, "IOE USB_DEVICE_ATTACHED" },
++	{ 1,  0,  5, "TBT_PLL_OFF" },      { 1,  0,  6, "TMU_PLL_OFF" },      { 1, 12, 11, "IOE PLT_GREATER(LTR)" },
++};
++
++IOMemoryMap *S0ixStandby::arlMapPhys(uint64_t phys, uint32_t len)
++{
++	if (!phys || !len) return nullptr;
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(phys, len, kIODirectionIn);
++	if (!md) return nullptr;
++	IOMemoryMap *m = md->map(kIOMapInhibitCache);
++	md->release();
++	return m;
++}
++
++static inline uint32_t rd32(IOMemoryMap *m, uint32_t off)
++{
++	if (!m || off + 4 > m->getLength()) return 0xFFFFFFFFu;
++	return *reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress() + off);
++}
++
++static inline uint64_t rd64(IOMemoryMap *m, uint32_t off)
++{
++	uint64_t lo = rd32(m, off), hi = rd32(m, off + 4);
++	return (hi << 32) | lo;
++}
++
++// Linux pmc_core_pmc_get_low_power_modes: enabled modes, lowest to highest priority.
++void S0ixStandby::arlModes(ArlPmc &p)
++{
++	uint8_t priOrder[8] = { 7, 6, 2, 5, 4, 1, 3, 0 };   // LPM_DEFAULT_PRI
++	uint8_t order[8];
++	bool ok = p.lpmPri != 0;
++	uint32_t v = p.lpmPri;
++	for (uint32_t i = 0; ok && i < 8; i++) { order[i] = v & 0xF; if (order[i] >= 8) ok = false; v >>= 4; }
++	for (uint32_t i = 0; ok && i < 7; i++)
++		for (uint32_t j = i + 1; j < 8; j++) if (order[i] == order[j]) ok = false;
++	if (ok) for (uint8_t mode = 0; mode < 8; mode++) priOrder[order[mode]] = mode;
++	p.nModes = 0;
++	for (int pr = 7; pr >= 0; pr--) {
++		uint8_t mode = priOrder[pr];
++		if (p.lpmEn & (1u << mode)) p.modes[p.nModes++] = mode;
++	}
++}
++
++// PMT telemetry: SSRAM DVSEC -> discovery table -> region with the requirement GUID (Linux ssram_telemetry.c,
++// intel_vsec.c, pmt/class.c, pmt/telemetry.c). Everything is bounded; any surprise leaves reqValid false.
++void S0ixStandby::arlReadReq(ArlPmc &p, IOMemoryMap *ssramHdr, uint64_t ssramPhys, uint32_t guid, char *why, size_t whyLen)
++{
++	why[0] = 0;
++	uint32_t dvsecOff = rd32(ssramHdr, 0x1C);
++	if (dvsecOff == 0 || dvsecOff == 0xFFFFFFFFu || dvsecOff > 0x10000 || (dvsecOff & 3)) {
++		snprintf(why, whyLen, "DVSEC offset 0x%x", dvsecOff); return;
++	}
++	IOMemoryMap *dv = arlMapPhys(ssramPhys + dvsecOff, 0x10);
++	if (!dv) { snprintf(why, whyLen, "DVSEC not mappable"); return; }
++	// PCI_DVSEC_HEADER2 (0x8): ID 15:0, INTEL_DVSEC_ENTRIES (0xA), INTEL_DVSEC_SIZE (0xB); INTEL_DVSEC_TABLE (0xC).
++	uint32_t ew = rd32(dv, 0x8), tbl = rd32(dv, 0xC);
++	uint16_t id = (uint16_t)(ew & 0xFFFF);
++	uint8_t nEnt = (uint8_t)((ew >> 16) & 0xFF), entSize = (uint8_t)((ew >> 24) & 0xFF);
++	dv->release();
++	uint32_t tOff = tbl & ~7u;
++	if (id != 2 || nEnt == 0 || nEnt > 16 || entSize < 3 || entSize > 8 || tOff > 0x10000) {
++		snprintf(why, whyLen, "DVSEC id %u entries %u size %u table 0x%x", id, nEnt, entSize, tbl); return;
++	}
++	for (uint32_t i = 0; i < nEnt; i++) {
++		uint64_t entPhys = ssramPhys + tOff + (uint64_t)i * entSize * 4;
++		IOMemoryMap *e = arlMapPhys(entPhys, 12);
++		if (!e) continue;
++		uint32_t d0 = rd32(e, 0), g = rd32(e, 4), bo = rd32(e, 8);
++		e->release();
++		if (g != guid) continue;
++		uint32_t access = d0 & 0xF, size = (d0 & 0x0FFFF000u) >> 10;
++		uint64_t base;
++		if (access == 2) base = ssramPhys + (bo & ~7u);                               // ACCESS_BARID
++		else if (access == 3) base = entPhys + (uint64_t)entSize * 4 + bo;            // ACCESS_LOCAL
++		else { snprintf(why, whyLen, "GUID 0x%x access type %u", guid, access); return; }
++		if (!p.nModes) { snprintf(why, whyLen, "GUID 0x%x found, no LPM modes enabled", guid); return; }
++		uint32_t need = (2u + (uint32_t)(p.nModes - 1) * 29u + 20u + 1u) * 4u;   // last sample read + 4
++		if (size < 8 || size > 0x4000 || need > size) {
++			snprintf(why, whyLen, "GUID 0x%x size %u (need %u)", guid, size, need); return;
++		}
++		IOMemoryMap *t = arlMapPhys(base, size);
++		if (!t) { snprintf(why, whyLen, "telemetry 0x%llx not mappable", (unsigned long long)base); return; }
++		for (uint32_t k = 0; k < p.nModes; k++)
++			for (uint32_t m = 0; m < kArlMaps; m++)
++				p.req[k][m] = rd32(t, (kRegIndex[m] + 2u + k * 29u) * 4u);
++		t->release();
++		p.reqValid = true;
++		snprintf(why, whyLen, "ok (GUID 0x%x, %u modes)", guid, p.nModes);
++		return;
++	}
++	snprintf(why, whyLen, "GUID 0x%x not in %u DVSEC entries", guid, nEnt);
++}
++
++void S0ixStandby::arlSetup()
++{
++	if (arlTried) return;
++	arlTried = true;
++	char st[512]; size_t n = 0; st[0] = 0;
++
++	// SoC PMC page: LPIT's counter page (PWRM + 0x1000), already mapped by setupMeter.
++	if (!counterPage || (counterAddr & 0xFFFu) != (kSlpS0 & 0xFFFu)) {
++		setProperty("ARL PMC", "unavailable: no LPIT SLP_S0 counter at PWRM + 0x193C");
++		return;
++	}
++	ArlPmc &soc = arl[0];
++	soc.pwrm = counterAddr - kSlpS0;
++	soc.page = counterPage;
++
++	// PMC SSRAM (00:14.2): cross-check PWRM, find the IOE PMC and the telemetry.
++	IOPCIDevice *ss = nullptr;
++	if (OSDictionary *match = serviceMatching("IOPCIDevice")) {
++		if (OSIterator *it = getMatchingServices(match)) {
++			while (OSObject *o = it->getNextObject()) {
++				IOPCIDevice *d = OSDynamicCast(IOPCIDevice, o);
++				if (!d || d->getBusNumber() != 0 || d->getDeviceNumber() != 0x14 || d->getFunctionNumber() != 2) continue;
++				if (d->configRead32(kIOPCIConfigVendorID) == (0x8086u | ((uint32_t)kDevSsramSoc << 16))) { ss = d; ss->retain(); }
++				break;
++			}
++			it->release();
++		}
++		match->release();
++	}
++	IOMemoryMap *ssMap = nullptr;
++	uint64_t ssPhys = 0;
++	if (ss) {
++		uint16_t cmd = ss->configRead16(kIOPCIConfigCommand);
++		uint8_t pm = 0;
++		ss->findPCICapability(kIOPCIPowerManagementCapability, &pm);
++		uint16_t pmcsr = pm ? ss->configRead16(pm + 4) : 0;
++		uint32_t b0 = ss->configRead32(kIOPCIConfigBaseAddress0), b1 = ss->configRead32(kIOPCIConfigBaseAddress1);
++		ssPhys = (uint64_t)(b0 & ~0xFu) | (((b0 & 6u) == 4u) ? ((uint64_t)b1 << 32) : 0);
++		if (!(cmd & kIOPCICommandMemorySpace) || (pmcsr & 3) || !ssPhys) {
++			snAdd(n, sizeof(st), snprintf(st + n, sizeof(st) - n, "SSRAM 00:14.2 skipped (cmd 0x%x pmcsr 0x%x); ", cmd, pmcsr));
++			ssPhys = 0;
++		} else {
++			ssMap = arlMapPhys(ssPhys, 0x100);
++		}
++	} else {
++		snAdd(n, sizeof(st), snprintf(st + n, sizeof(st) - n, "SSRAM 00:14.2 8086:777f not found; "));
++	}
++	bool ssOk = false;
++	if (ssMap) {
++		uint64_t pw = rd64(ssMap, 0x14) & ~7ULL;
++		uint16_t dev = (uint16_t)(rd32(ssMap, 0x70) & 0xFFFF);
++		soc.devid = dev;
++		if (pw == soc.pwrm) ssOk = true;
++		else snAdd(n, sizeof(st), snprintf(st + n, sizeof(st) - n, "SSRAM PWRM 0x%llx != LPIT 0x%llx, SSRAM ignored; ",
++		                                   (unsigned long long)pw, (unsigned long long)soc.pwrm));
++	}
++	soc.present = true;
++	soc.pmCfg = soc.page[(kPmCfg - 0x1000) / 4];
++	soc.lpmEn = soc.page[(kLpmEnOff - 0x1000) / 4];
++	soc.lpmPri = soc.page[(kLpmPriOff - 0x1000) / 4];
++	soc.latchEn = soc.page[(kLatchEn - 0x1000) / 4];
++	arlModes(soc);
++
++	char why0[96] = "no SSRAM", why1[96] = "no IOE PMC";
++	if (ssOk) arlReadReq(soc, ssMap, ssPhys, kGuidReq[0], why0, sizeof(why0));
++
++	// IOE PMC.
++	if (ssOk) {
++		uint64_t ioeSs = rd64(ssMap, 0x68) & ~7ULL;
++		IOMemoryMap *ih = (ioeSs && ioeSs != (~0ULL & ~7ULL)) ? arlMapPhys(ioeSs, 0x100) : nullptr;
++		if (ih) {
++			ArlPmc &ioe = arl[1];
++			uint64_t pw = rd64(ih, 0x14) & ~7ULL;
++			ioe.devid = (uint16_t)(rd32(ih, 0x70) & 0xFFFF);
++			if (ioe.devid == kDevIoe && pw && (pw & 0xFFF) == 0) {
++				ioe.pwrm = pw;
++				ioe.map = arlMapPhys(pw + 0x1000, 0x1000);
++				if (ioe.map) {
++					ioe.page = reinterpret_cast<volatile uint32_t *>(ioe.map->getVirtualAddress());
++					ioe.present = true;
++					ioe.pmCfg = ioe.page[(kPmCfg - 0x1000) / 4];
++					ioe.lpmEn = ioe.page[(kLpmEnOff - 0x1000) / 4];
++					ioe.lpmPri = ioe.page[(kLpmPriOff - 0x1000) / 4];
++					ioe.latchEn = ioe.page[(kLatchEn - 0x1000) / 4];
++					arlModes(ioe);
++					arlReadReq(ioe, ih, ioeSs, kGuidReq[1], why1, sizeof(why1));
++				} else snprintf(why1, sizeof(why1), "IOE PWRM 0x%llx not mappable", (unsigned long long)pw);
++			} else snprintf(why1, sizeof(why1), "IOE devid 0x%04x PWRM 0x%llx (expected 0x%04x)", ioe.devid,
++			                (unsigned long long)pw, kDevIoe);
++			ih->release();
++		} else snprintf(why1, sizeof(why1), "IOE SSRAM 0x%llx absent", (unsigned long long)ioeSs);
++	}
++	OSSafeReleaseNULL(ssMap);
++	OSSafeReleaseNULL(ss);
++
++	for (uint32_t i = 0; i < kArlPmcs; i++) {
++		ArlPmc &p = arl[i];
++		if (!p.present) continue;
++		char modes[64]; size_t mn = 0; modes[0] = 0;
++		for (uint32_t k = 0; k < p.nModes; k++) snAdd(mn, sizeof(modes), snprintf(modes + mn, sizeof(modes) - mn, "%s%s", k ? " " : "", kModeName[p.modes[k]]));
++		snAdd(n, sizeof(st), snprintf(st + n, sizeof(st) - n,
++		      "%s PMC 0x%llx devid 0x%04x: LPM_EN 0x%x (%s), LPM_PRI 0x%x, latch 0x%x (%s), reads %s, requirements %s; ",
++		      kPmcName[i], (unsigned long long)p.pwrm, p.devid, p.lpmEn, mn ? modes : "none", p.lpmPri, p.latchEn,
++		      (p.latchEn & (1u << 31)) ? "mode latch" : "C10 latch", (p.pmCfg & kReadDisable) ? "LOCKED (PM_CFG bit 22)" : "open",
++		      i == 0 ? why0 : why1));
++	}
++	if (!arl[1].present) snAdd(n, sizeof(st), snprintf(st + n, sizeof(st) - n, "IOE PMC: %s", why1));
++	setProperty("ARL PMC", st);
++	LOG("ARL PMC: %s", st);
++
++	// Requirement masks as raw data for offline decoding (per PMC: nModes x 14 dwords, Linux order).
++	for (uint32_t i = 0; i < kArlPmcs; i++) {
++		if (!arl[i].reqValid) continue;
++		if (OSData *d = OSData::withBytes(arl[i].req, sizeof(uint32_t) * kArlMaps * arl[i].nModes)) {
++			setProperty(i == 0 ? "ARL SoC LPM requirements" : "ARL IOE LPM requirements", d);
++			d->release();
++		}
++	}
++	arlOn = true;
++}
++
++// Interrupts may be off: MMIO reads only.
++void S0ixStandby::arlCapture(ArlRegs *out, bool latched)
++{
++	for (uint32_t i = 0; i < kArlPmcs; i++) {
++		ArlRegs &r = out[i];
++		r.valid = false;
++		const ArlPmc &p = arl[i];
++		if (!p.present || !p.page) continue;
++		uint32_t base = (latched ? kLpmSts : kLpmLive) - 0x1000;
++		for (uint32_t m = 0; m < kArlMaps; m++) r.sts[m] = p.page[base / 4 + m];
++		for (uint32_t b = 0; b < 3; b++) r.ppfear[b] = p.page[(kPpfear - 0x1000) / 4 + b];
++		r.valid = true;
++	}
++}
++
++void S0ixStandby::arlReadRes(uint32_t res[kArlPmcs][8])
++{
++	for (uint32_t i = 0; i < kArlPmcs; i++)
++		for (uint32_t mode = 0; mode < 8; mode++)
++			res[i][mode] = (arl[i].present && arl[i].page) ? arl[i].page[(kLpmRes - 0x1000) / 4 + mode] : 0;
++}
++
++static const ArlBit *arlMap(uint32_t pmc, uint32_t m) { return pmc == 0 ? kArlSocMaps[m] : kArlIoeMaps[m]; }
++
++// One line per enabled mode: required status bits not met. Without requirement masks: every named bit not met,
++// except the signal (wake configuration) and clock source maps.
++void S0ixStandby::arlBlockers(uint32_t pmc, const ArlRegs &r, OSArray *out)
++{
++	const ArlPmc &p = arl[pmc];
++	char line[640];
++	uint32_t passes = p.reqValid ? p.nModes : 1;
++	for (uint32_t k = 0; k < passes; k++) {
++		size_t n = 0; line[0] = 0;
++		uint32_t cnt = 0;
++		snAdd(n, sizeof(line), snprintf(line + n, sizeof(line) - n, "%s %s:", kPmcName[pmc],
++		      p.reqValid ? kModeName[p.modes[k]] : "(no requirement masks; named bits at 0)"));
++		for (uint32_t m = 0; m < kArlMaps; m++) {
++			uint32_t mask = p.reqValid ? p.req[k][m] : (m == 0 || m == 13 ? 0 : 0xFFFFFFFFu);
++			for (const ArlBit *b = arlMap(pmc, m); b->name; b++) {
++				uint32_t bit = 1u << b->bit;
++				if (!(mask & bit) || (r.sts[m] & bit)) continue;
++				cnt++;
++				snAdd(n, sizeof(line), snprintf(line + n, sizeof(line) - n, " %s", b->name));
++			}
++		}
++		if (!cnt) snAdd(n, sizeof(line), snprintf(line + n, sizeof(line) - n, " none"));
++		if (OSString *s = OSString::withCString(line)) { out->setObject(s); s->release(); }
++	}
++}
++
++void S0ixStandby::arlKeys(const ArlRegs *r, char *out, size_t cap)
++{
++	size_t n = 0; out[0] = 0;
++	for (const ArlKey &k : kKeys) {
++		if (!r[k.pmc].valid) continue;
++		bool met = (r[k.pmc].sts[k.map] >> k.bit) & 1;
++		snAdd(n, cap, snprintf(out + n, cap - n, "%s%s %s", n ? ", " : "", k.label, met ? "ok" : "NO"));
++	}
++}
++
++void S0ixStandby::arlPpfearOn(const ArlRegs *r, char *out, size_t cap)
++{
++	size_t n = 0; out[0] = 0;
++	if (!r[1].valid) return;
++	const uint8_t *b = reinterpret_cast<const uint8_t *>(r[1].ppfear);
++	for (uint32_t i = 0; i < sizeof(kArlIoePfear) / sizeof(kArlIoePfear[0]) && i < kPpfearBytes[1] * 8; i++) {
++		const char *nm = kArlIoePfear[i];
++		if ((b[i / 8] >> (i % 8)) & 1) continue;                     // off / gated
++		if (!strncmp(nm, "RSVD", 4) || !strncmp(nm, "PMC", 3) || !strncmp(nm, "SBR", 3) || !strncmp(nm, "PSF", 3) ||
++		    !strncmp(nm, "RSF", 3) || !strncmp(nm, "IOE_D2D", 7) || !strcmp(nm, "OPI") || !strcmp(nm, "FUSE") || !strcmp(nm, "P2S"))
++			continue;                                                   // fabric, normally on
++		snAdd(n, cap, snprintf(out + n, cap - n, "%s%s", n ? " " : "", nm));
++	}
++	if (!n) snprintf(out, cap, "none");
++}
++
++void S0ixStandby::arlRaw(const ArlRegs &r, uint32_t pmc, char *out, size_t cap)
++{
++	size_t n = 0; out[0] = 0;
++	for (uint32_t m = 0; m < kArlMaps; m++) snAdd(n, cap, snprintf(out + n, cap - n, "%s%08x", m ? " " : "", r.sts[m]));
++	snAdd(n, cap, snprintf(out + n, cap - n, " | PPFEAR"));
++	const uint8_t *b = reinterpret_cast<const uint8_t *>(r.ppfear);
++	for (uint32_t i = 0; i < kPpfearBytes[pmc]; i++) snAdd(n, cap, snprintf(out + n, cap - n, " %02x", b[i]));
++}
++
++void S0ixStandby::arlPublishLive()
++{
++	if (!arlOn) return;
++	ArlRegs now[kArlPmcs];
++	arlCapture(now, false);
++	OSArray *a = OSArray::withCapacity(8);
++	if (!a) return;
++	for (uint32_t i = 0; i < kArlPmcs; i++) if (now[i].valid) arlBlockers(i, now[i], a);
++	setProperty("ARL blockers now (awake)", a);
++	a->release();
++	char k[1024];
++	arlKeys(now, k, sizeof(k));
++	setProperty("ARL key status now", k);
++	char raw[200];
++	for (uint32_t i = 0; i < kArlPmcs; i++) {
++		if (!now[i].valid) continue;
++		arlRaw(now[i], i, raw, sizeof(raw));
++		setProperty(i == 0 ? "ARL SoC live raw" : "ARL IOE live raw", raw);
++	}
++	char on[256];
++	arlPpfearOn(now, on, sizeof(on));
++	if (now[1].valid) setProperty("ARL IOE IPs powered now", on);
++}
++
++void S0ixStandby::arlPublishSleep()
++{
++	if (!arlOn || !arlSnap.valid) return;
++	arlSnap.valid = false;
++	OSDictionary *d = OSDictionary::withCapacity(12);
++	if (!d) return;
++	char buf[1024];
++	auto put = [&](const char *key, const char *val) {
++		if (OSString *s = OSString::withCString(val)) { d->setObject(key, s); s->release(); }
++	};
++	snprintf(buf, sizeof(buf), "%u", arlSnap.sleepCount);
++	put("Sleep #", buf);
++	if (arlSnap.haltValid) {
++		OSArray *a = OSArray::withCapacity(8);
++		if (a) {
++			for (uint32_t i = 0; i < kArlPmcs; i++) if (arlSnap.halt[i].valid) arlBlockers(i, arlSnap.halt[i], a);
++			d->setObject("Blockers at halt (live status at the quiesce action)", a);
++			a->release();
++		}
++		arlKeys(arlSnap.halt, buf, sizeof(buf));
++		put("Key status at halt", buf);
++		for (uint32_t i = 0; i < kArlPmcs; i++) {
++			if (!arlSnap.halt[i].valid) continue;
++			arlRaw(arlSnap.halt[i], i, buf, sizeof(buf));
++			put(i == 0 ? "SoC raw at halt" : "IOE raw at halt", buf);
++		}
++		arlPpfearOn(arlSnap.halt, buf, sizeof(buf));
++		if (arlSnap.halt[1].valid) put("IOE IPs powered at halt", buf);
++	} else {
++		put("Blockers at halt", "not captured (no quiesce action this sleep)");
++	}
++	if (arlSnap.latchValid) {
++		OSArray *a = OSArray::withCapacity(8);
++		if (a) {
++			for (uint32_t i = 0; i < kArlPmcs; i++) if (arlSnap.latched[i].valid) arlBlockers(i, arlSnap.latched[i], a);
++			d->setObject("Blockers latched (last C10 entry; stale if C10 never reached)", a);
++			a->release();
++		}
++	}
++	// Substate residency deltas (30.5 us per tick).
++	size_t n = 0; buf[0] = 0;
++	for (uint32_t i = 0; i < kArlPmcs; i++) {
++		const ArlPmc &p = arl[i];
++		if (!p.present) continue;
++		snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n, "%s%s:", n ? "; " : "", kPmcName[i]));
++		for (uint32_t k = 0; k < p.nModes; k++) {
++			uint8_t mode = p.modes[k];
++			uint64_t ticks = (uint32_t)(arlSnap.resWake[i][mode] - arlSnap.resSleep[i][mode]);
++			snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n, " %s %llu ms", kModeName[mode], ticks * 61ULL / 2000ULL));
++		}
++		if (!p.nModes) snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n, " no modes enabled"));
++	}
++	put("Substate residency this sleep", buf);
++	setProperty("ARL last sleep", d);
++	d->release();
++	if (arlSnap.haltValid) {
++		arlKeys(arlSnap.halt, buf, sizeof(buf));
++		LOG("ARL sleep #%u key status at halt: %.90s", arlSnap.sleepCount, buf);
++	}
++}
++
++void S0ixStandby::arlFree()
++{
++	arlOn = false;
++	for (uint32_t i = 0; i < kArlPmcs; i++) {
++		arl[i].page = nullptr;
++		OSSafeReleaseNULL(arl[i].map);
++	}
++}
+diff -ruN -x build -x MacKernelSDK -x .DS_Store sleep-audit-s0ix/arl/S0ixStandby/S0ixArlTables.h s0ix-plan/tree/S0ixStandby/S0ixArlTables.h
+--- sleep-audit-s0ix/arl/S0ixStandby/S0ixArlTables.h	1970-01-01 08:00:00
++++ s0ix-plan/tree/S0ixStandby/S0ixArlTables.h	2026-12-16 13:34:48
+@@ -0,0 +1,519 @@
++// Generated by tools/gen_arl_tables.py from Linux drivers/platform/x86/intel/pmc/mtl.c (GPL-2.0 source used
++// only as a register-name reference: names and bit positions, no code). Do not edit by hand.
++#pragma once
++
++static const ArlBit kArlSocMap0[] = { // mtl_socm_clocksource_status_map
++	{  0, "AON2_OFF_STS" },
++	{  1, "AON3_OFF_STS" },
++	{  2, "AON4_OFF_STS" },
++	{  3, "AON5_OFF_STS" },
++	{  4, "AON1_OFF_STS" },
++	{  5, "XTAL_LVM_OFF_STS" },
++	{  6, "MPFPW1_0_PLL_OFF_STS" },
++	{  7, "MPFPW1_1_PLL_OFF_STS" },
++	{  8, "USB3_PLL_OFF_STS" },
++	{  9, "AON3_SPL_OFF_STS" },
++	{ 12, "MPFPW2_0_PLL_OFF_STS" },
++	{ 13, "MPFPW3_0_PLL_OFF_STS" },
++	{ 17, "XTAL_AGGR_OFF_STS" },
++	{ 18, "USB2_PLL_OFF_STS" },
++	{ 22, "FILTER_PLL_OFF_STS" },
++	{ 24, "ACE_PLL_OFF_STS" },
++	{ 25, "FABRIC_PLL_OFF_STS" },
++	{ 26, "SOC_PLL_OFF_STS" },
++	{ 27, "PCIFAB_PLL_OFF_STS" },
++	{ 28, "REF_PLL_OFF_STS" },
++	{ 29, "IMG_PLL_OFF_STS" },
++	{ 31, "RTC_PLL_OFF_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlSocMap1[] = { // mtl_socm_power_gating_status_0_map
++	{  0, "PMC_PGD0_PG_STS" },
++	{  1, "DMI_PGD0_PG_STS" },
++	{  2, "ESPISPI_PGD0_PG_STS" },
++	{  3, "XHCI_PGD0_PG_STS" },
++	{  4, "SPA_PGD0_PG_STS" },
++	{  5, "SPB_PGD0_PG_STS" },
++	{  6, "SPC_PGD0_PG_STS" },
++	{  7, "GBE_PGD0_PG_STS" },
++	{  8, "SATA_PGD0_PG_STS" },
++	{  9, "PSF13_PGD0_PG_STS" },
++	{ 10, "SOC_D2D_PGD3_PG_STS" },
++	{ 11, "MPFPW3_PGD0_PG_STS" },
++	{ 12, "ESE_PGD0_PG_STS" },
++	{ 13, "SPD_PGD0_PG_STS" },
++	{ 14, "LPSS_PGD0_PG_STS" },
++	{ 15, "LPC_PGD0_PG_STS" },
++	{ 16, "SMB_PGD0_PG_STS" },
++	{ 17, "ISH_PGD0_PG_STS" },
++	{ 18, "P2S_PGD0_PG_STS" },
++	{ 19, "NPK_PGD0_PG_STS" },
++	{ 20, "DBG_SBR_PGD0_PG_STS" },
++	{ 21, "SBRG_PGD0_PG_STS" },
++	{ 22, "FUSE_PGD0_PG_STS" },
++	{ 23, "SBR8_PGD0_PG_STS" },
++	{ 24, "SOC_D2D_PGD2_PG_STS" },
++	{ 25, "XDCI_PGD0_PG_STS" },
++	{ 26, "EXI_PGD0_PG_STS" },
++	{ 27, "CSE_PGD0_PG_STS" },
++	{ 28, "KVMCC_PGD0_PG_STS" },
++	{ 29, "PMT_PGD0_PG_STS" },
++	{ 30, "CLINK_PGD0_PG_STS" },
++	{ 31, "PTIO_PGD0_PG_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlSocMap2[] = { // mtl_socm_power_gating_status_1_map
++	{  0, "USBR0_PGD0_PG_STS" },
++	{  1, "SUSRAM_PGD0_PG_STS" },
++	{  2, "SMT1_PGD0_PG_STS" },
++	{  3, "FIACPCB_U_PGD0_PG_STS" },
++	{  4, "SMS2_PGD0_PG_STS" },
++	{  5, "SMS1_PGD0_PG_STS" },
++	{  6, "CSMERTC_PGD0_PG_STS" },
++	{  7, "CSMEPSF_PGD0_PG_STS" },
++	{  8, "SBR0_PGD0_PG_STS" },
++	{  9, "SBR1_PGD0_PG_STS" },
++	{ 10, "SBR2_PGD0_PG_STS" },
++	{ 11, "SBR3_PGD0_PG_STS" },
++	{ 12, "U3FPW1_PGD0_PG_STS" },
++	{ 13, "SBR5_PGD0_PG_STS" },
++	{ 14, "MPFPW1_PGD0_PG_STS" },
++	{ 15, "UFSPW1_PGD0_PG_STS" },
++	{ 16, "FIA_X_PGD0_PG_STS" },
++	{ 17, "SOC_D2D_PGD0_PG_STS" },
++	{ 18, "MPFPW2_PGD0_PG_STS" },
++	{ 19, "CNVI_PGD0_PG_STS" },
++	{ 20, "UFSX2_PGD0_PG_STS" },
++	{ 21, "ENDBG_PGD0_PG_STS" },
++	{ 22, "DBG_PSF_PGD0_PG_STS" },
++	{ 23, "SBR6_PGD0_PG_STS" },
++	{ 24, "SBR7_PGD0_PG_STS" },
++	{ 25, "NPK_PGD1_PG_STS" },
++	{ 26, "FIACPCB_X_PGD0_PG_STS" },
++	{ 27, "DBC_PGD0_PG_STS" },
++	{ 28, "FUSEGPSB_PGD0_PG_STS" },
++	{ 29, "PSF6_PGD0_PG_STS" },
++	{ 30, "PSF7_PGD0_PG_STS" },
++	{ 31, "GBETSN1_PGD0_PG_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlSocMap3[] = { // mtl_socm_power_gating_status_2_map
++	{  0, "PSF8_PGD0_PG_STS" },
++	{  1, "FIA_PGD0_PG_STS" },
++	{  2, "SOC_D2D_PGD1_PG_STS" },
++	{  3, "FIA_U_PGD0_PG_STS" },
++	{  4, "TAM_PGD0_PG_STS" },
++	{  5, "GBETSN_PGD0_PG_STS" },
++	{  6, "TBTLSX_PGD0_PG_STS" },
++	{  7, "THC0_PGD0_PG_STS" },
++	{  8, "THC1_PGD0_PG_STS" },
++	{  9, "PMC_PGD1_PG_STS" },
++	{ 10, "GNA_PGD0_PG_STS" },
++	{ 11, "ACE_PGD0_PG_STS" },
++	{ 12, "ACE_PGD1_PG_STS" },
++	{ 13, "ACE_PGD2_PG_STS" },
++	{ 14, "ACE_PGD3_PG_STS" },
++	{ 15, "ACE_PGD4_PG_STS" },
++	{ 16, "ACE_PGD5_PG_STS" },
++	{ 17, "ACE_PGD6_PG_STS" },
++	{ 18, "ACE_PGD7_PG_STS" },
++	{ 19, "ACE_PGD8_PG_STS" },
++	{ 20, "FIA_PGS_PGD0_PG_STS" },
++	{ 21, "FIACPCB_PGS_PGD0_PG_STS" },
++	{ 22, "FUSEPMSB_PGD0_PG_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlSocMap4[] = { // mtl_socm_d3_status_0_map
++	{  3, "LPSS_D3_STS" },
++	{  4, "XDCI_D3_STS" },
++	{  5, "XHCI_D3_STS" },
++	{ 12, "SPA_D3_STS" },
++	{ 13, "SPB_D3_STS" },
++	{ 14, "SPC_D3_STS" },
++	{ 15, "SPD_D3_STS" },
++	{ 18, "ESPISPI_D3_STS" },
++	{ 20, "SATA_D3_STS" },
++	{ 21, "PSTH_D3_STS" },
++	{ 22, "DMI_D3_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlSocMap5[] = { // mtl_socm_d3_status_1_map
++	{ 14, "GBETSN1_D3_STS" },
++	{ 19, "GBE_D3_STS" },
++	{ 23, "ITSS_D3_STS" },
++	{ 24, "P2S_D3_STS" },
++	{ 27, "CNVI_D3_STS" },
++	{ 28, "UFSX2_D3_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlSocMap6[] = { // mtl_socm_d3_status_2_map
++	{  0, "GNA_D3_STS" },
++	{  1, "CSMERTC_D3_STS" },
++	{  2, "SUSRAM_D3_STS" },
++	{  4, "CSE_D3_STS" },
++	{  5, "KVMCC_D3_STS" },
++	{  6, "USBR0_D3_STS" },
++	{  7, "ISH_D3_STS" },
++	{  8, "SMT1_D3_STS" },
++	{  9, "SMT2_D3_STS" },
++	{ 10, "SMT3_D3_STS" },
++	{ 14, "CLINK_D3_STS" },
++	{ 16, "PTIO_D3_STS" },
++	{ 17, "PMT_D3_STS" },
++	{ 18, "SMS1_D3_STS" },
++	{ 19, "SMS2_D3_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlSocMap7[] = { // mtl_socm_d3_status_3_map
++	{  2, "ESE_D3_STS" },
++	{ 13, "GBETSN_D3_STS" },
++	{ 14, "THC0_D3_STS" },
++	{ 15, "THC1_D3_STS" },
++	{ 23, "ACE_D3_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlSocMap8[] = { // mtl_socm_vnn_req_status_0_map
++	{  3, "LPSS_VNN_REQ_STS" },
++	{ 17, "FIA_VNN_REQ_STS" },
++	{ 18, "ESPISPI_VNN_REQ_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlSocMap9[] = { // mtl_socm_vnn_req_status_1_map
++	{  4, "NPK_VNN_REQ_STS" },
++	{  8, "DFXAGG_VNN_REQ_STS" },
++	{  9, "EXI_VNN_REQ_STS" },
++	{ 18, "P2D_VNN_REQ_STS" },
++	{ 19, "GBE_VNN_REQ_STS" },
++	{ 25, "SMB_VNN_REQ_STS" },
++	{ 26, "LPC_VNN_REQ_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlSocMap10[] = { // mtl_socm_vnn_req_status_2_map
++	{  1, "CSMERTC_VNN_REQ_STS" },
++	{  4, "CSE_VNN_REQ_STS" },
++	{  7, "ISH_VNN_REQ_STS" },
++	{  8, "SMT1_VNN_REQ_STS" },
++	{ 14, "CLINK_VNN_REQ_STS" },
++	{ 18, "SMS1_VNN_REQ_STS" },
++	{ 19, "SMS2_VNN_REQ_STS" },
++	{ 20, "GPIOCOM4_VNN_REQ_STS" },
++	{ 21, "GPIOCOM3_VNN_REQ_STS" },
++	{ 22, "GPIOCOM2_VNN_REQ_STS" },
++	{ 23, "GPIOCOM1_VNN_REQ_STS" },
++	{ 24, "GPIOCOM0_VNN_REQ_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlSocMap11[] = { // mtl_socm_vnn_req_status_3_map
++	{  2, "ESE_VNN_REQ_STS" },
++	{  7, "DTS0_VNN_REQ_STS" },
++	{ 11, "GPIOCOM5_VNN_REQ_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlSocMap12[] = { // mtl_socm_vnn_misc_status_map
++	{  0, "CPU_C10_REQ_STS" },
++	{  1, "TS_OFF_REQ_STS" },
++	{  2, "PNDE_MET_REQ_STS" },
++	{  3, "PCIE_DEEP_PM_REQ_STS" },
++	{  4, "PMC_CLK_THROTTLE_EN_REQ_STS" },
++	{  5, "NPK_VNNAON_REQ_STS" },
++	{  6, "VNN_SOC_REQ_STS" },
++	{  7, "ISH_VNNAON_REQ_STS" },
++	{  8, "IOE_COND_MET_S02I2_0_REQ_STS" },
++	{  9, "IOE_COND_MET_S02I2_1_REQ_STS" },
++	{ 10, "IOE_COND_MET_S02I2_2_REQ_STS" },
++	{ 11, "PLT_GREATER_REQ_STS" },
++	{ 12, "PCIE_CLKREQ_REQ_STS" },
++	{ 13, "PMC_IDLE_FB_OCP_REQ_STS" },
++	{ 14, "PM_SYNC_STATES_REQ_STS" },
++	{ 15, "EA_REQ_STS" },
++	{ 16, "MPHY_CORE_OFF_REQ_STS" },
++	{ 17, "BRK_EV_EN_REQ_STS" },
++	{ 18, "AUTO_DEMO_EN_REQ_STS" },
++	{ 19, "ITSS_CLK_SRC_REQ_STS" },
++	{ 20, "LPC_CLK_SRC_REQ_STS" },
++	{ 21, "ARC_IDLE_REQ_STS" },
++	{ 22, "MPHY_SUS_REQ_STS" },
++	{ 23, "FIA_DEEP_PM_REQ_STS" },
++	{ 24, "UXD_CONNECTED_REQ_STS" },
++	{ 25, "ARC_INTERRUPT_WAKE_REQ_STS" },
++	{ 26, "USB2_VNNAON_ACT_REQ_STS" },
++	{ 27, "PRE_WAKE0_REQ_STS" },
++	{ 28, "PRE_WAKE1_REQ_STS" },
++	{ 29, "PRE_WAKE2_EN_REQ_STS" },
++	{ 30, "WOV_REQ_STS" },
++	{ 31, "CNVI_V1P05_REQ_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlSocMap13[] = { // mtl_socm_signal_status_map
++	{  0, "LSX_Wake0_En_STS" },
++	{  1, "LSX_Wake0_Pol_STS" },
++	{  2, "LSX_Wake1_En_STS" },
++	{  3, "LSX_Wake1_Pol_STS" },
++	{  4, "LSX_Wake2_En_STS" },
++	{  5, "LSX_Wake2_Pol_STS" },
++	{  6, "LSX_Wake3_En_STS" },
++	{  7, "LSX_Wake3_Pol_STS" },
++	{  8, "LSX_Wake4_En_STS" },
++	{  9, "LSX_Wake4_Pol_STS" },
++	{ 10, "LSX_Wake5_En_STS" },
++	{ 11, "LSX_Wake5_Pol_STS" },
++	{ 12, "LSX_Wake6_En_STS" },
++	{ 13, "LSX_Wake6_Pol_STS" },
++	{ 14, "LSX_Wake7_En_STS" },
++	{ 15, "LSX_Wake7_Pol_STS" },
++	{ 16, "LPSS_Wake0_En_STS" },
++	{ 17, "LPSS_Wake0_Pol_STS" },
++	{ 18, "LPSS_Wake1_En_STS" },
++	{ 19, "LPSS_Wake1_Pol_STS" },
++	{ 20, "Int_Timer_SS_Wake0_En_STS" },
++	{ 21, "Int_Timer_SS_Wake0_Pol_STS" },
++	{ 22, "Int_Timer_SS_Wake1_En_STS" },
++	{ 23, "Int_Timer_SS_Wake1_Pol_STS" },
++	{ 24, "Int_Timer_SS_Wake2_En_STS" },
++	{ 25, "Int_Timer_SS_Wake2_Pol_STS" },
++	{ 26, "Int_Timer_SS_Wake3_En_STS" },
++	{ 27, "Int_Timer_SS_Wake3_Pol_STS" },
++	{ 28, "Int_Timer_SS_Wake4_En_STS" },
++	{ 29, "Int_Timer_SS_Wake4_Pol_STS" },
++	{ 30, "Int_Timer_SS_Wake5_En_STS" },
++	{ 31, "Int_Timer_SS_Wake5_Pol_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit *const kArlSocMaps[kArlMaps] = { kArlSocMap0, kArlSocMap1, kArlSocMap2, kArlSocMap3, kArlSocMap4, kArlSocMap5, kArlSocMap6, kArlSocMap7, kArlSocMap8, kArlSocMap9, kArlSocMap10, kArlSocMap11, kArlSocMap12, kArlSocMap13 };
++static const char *const kArlSocMapTitle[kArlMaps] = { "clocksource_status", "power_gating_status_0", "power_gating_status_1", "power_gating_status_2", "d3_status_0", "d3_status_1", "d3_status_2", "d3_status_3", "vnn_req_status_0", "vnn_req_status_1", "vnn_req_status_2", "vnn_req_status_3", "vnn_misc_status", "signal_status" };
++
++static const ArlBit kArlIoeMap0[] = { // mtl_ioep_clocksource_status_map
++	{  0, "AON2_OFF_STS" },
++	{  1, "AON3_OFF_STS" },
++	{  2, "AON4_OFF_STS" },
++	{  3, "AON5_OFF_STS" },
++	{  4, "AON1_OFF_STS" },
++	{  5, "TBT_PLL_OFF_STS" },
++	{  6, "TMU_PLL_OFF_STS" },
++	{  7, "BCLK_PLL_OFF_STS" },
++	{  8, "D2D_PLL_OFF_STS" },
++	{  9, "AON3_SPL_OFF_STS" },
++	{ 12, "MPFPW4_0_PLL_OFF_STS" },
++	{ 13, "MPFPW5_0_PLL_OFF_STS" },
++	{ 14, "G5FPW_0_PLL_OFF_STS" },
++	{ 15, "G5FPW_1_PLL_OFF_STS" },
++	{ 17, "XTAL_AGGR_OFF_STS" },
++	{ 25, "FABRIC_PLL_OFF_STS" },
++	{ 26, "SOC_PLL_OFF_STS" },
++	{ 28, "REF_PLL_OFF_STS" },
++	{ 31, "RTC_PLL_OFF_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlIoeMap1[] = { // mtl_ioep_power_gating_status_0_map
++	{  0, "PMC_PGD0_PG_STS" },
++	{  1, "DMI_PGD0_PG_STS" },
++	{  2, "TCSS_PGD0_PG_STS" },
++	{  4, "SPA_PGD0_PG_STS" },
++	{  5, "SPB_PGD0_PG_STS" },
++	{  6, "SPC_PGD0_PG_STS" },
++	{  7, "IOE_D2D_PGD3_PG_STS" },
++	{ 10, "SPE_PGD0_PG_STS" },
++	{ 13, "SPD_PGD0_PG_STS" },
++	{ 14, "ACE_PGD7_PG_STS" },
++	{ 16, "ACE_PGD0_PG_STS" },
++	{ 17, "FIACPCB_P_PGD0_PG_STS" },
++	{ 18, "P2S_PGD0_PG_STS" },
++	{ 20, "ACE_PGD8_PG_STS" },
++	{ 21, "IOE_D2D_PGD0_PG_STS" },
++	{ 22, "FUSE_PGD0_PG_STS" },
++	{ 24, "FIACPCB_P5_PGD0_PG_STS" },
++	{ 25, "ACE_PGD3_PG_STS" },
++	{ 26, "PSF5_PGD0_PG_STS" },
++	{ 27, "ACE_PGD2_PG_STS" },
++	{ 28, "ACE_PGD4_PG_STS" },
++	{ 30, "PSF10_PGD0_PG_STS" },
++	{ 31, "MPFPW5_PGD0_PG_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlIoeMap2[] = { // mtl_ioep_power_gating_status_1_map
++	{  0, "PSF9_PGD0_PG_STS" },
++	{  1, "MPFPW4_PGD0_PG_STS" },
++	{  8, "SBR0_PGD0_PG_STS" },
++	{  9, "SBR1_PGD0_PG_STS" },
++	{ 10, "SBR2_PGD0_PG_STS" },
++	{ 11, "SBR3_PGD0_PG_STS" },
++	{ 12, "SBR4_PGD0_PG_STS" },
++	{ 13, "SBR5_PGD0_PG_STS" },
++	{ 17, "FIA_P5_PGD0_PG_STS" },
++	{ 23, "ACE_PGD1_PGD0_PG_STS" },
++	{ 25, "ACE_PGD5_PGD1_PG_STS" },
++	{ 27, "G5FPW1_PGD0_PG_STS" },
++	{ 29, "ACE_PGD6_PG_STS" },
++	{ 31, "GBETSN1_PGD0_PG_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlIoeMap3[] = { // mtl_ioep_power_gating_status_2_map
++	{  1, "FIA_PGD0_PG_STS" },
++	{  3, "FIA_P_PGD0_PG_STS" },
++	{  4, "TAM_PGD0_PG_STS" },
++	{  5, "GBETSN_PGD0_PG_STS" },
++	{  6, "IOE_D2D_PGD2_PG_STS" },
++	{  7, "IOE_D2D_PGD1_PG_STS" },
++	{  8, "SPF_PGD0_PG_STS" },
++	{  9, "PMC_PGD1_PG_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlIoeMap4[] = { // mtl_ioep_d3_status_0_map
++	{  0, "SPF_D3_STS" },
++	{ 12, "SPA_D3_STS" },
++	{ 13, "SPB_D3_STS" },
++	{ 14, "SPC_D3_STS" },
++	{ 15, "SPD_D3_STS" },
++	{ 16, "SPE_D3_STS" },
++	{ 22, "DMI_D3_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlIoeMap5[] = { // mtl_ioep_d3_status_1_map
++	{ 14, "GBETSN1_D3_STS" },
++	{ 24, "P2S_D3_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlIoeMap6[] = { // mtl_ioep_d3_status_2_map
++	{ 0xFF, nullptr } };
++static const ArlBit kArlIoeMap7[] = { // mtl_ioep_d3_status_3_map
++	{ 13, "GBETSN_D3_STS" },
++	{ 23, "ACE_D3_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlIoeMap8[] = { // mtl_ioep_vnn_req_status_0_map
++	{ 17, "FIA_VNN_REQ_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlIoeMap9[] = { // mtl_ioep_vnn_req_status_1_map
++	{  8, "DFXAGG_VNN_REQ_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlIoeMap10[] = { // mtl_ioep_vnn_req_status_2_map
++	{ 0xFF, nullptr } };
++static const ArlBit kArlIoeMap11[] = { // mtl_ioep_vnn_req_status_3_map
++	{  7, "DTS0_VNN_REQ_STS" },
++	{ 19, "DISP_VNN_REQ_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlIoeMap12[] = { // mtl_ioep_vnn_misc_status_map
++	{  0, "CPU_C10_REQ_STS" },
++	{  1, "TS_OFF_REQ_STS" },
++	{  2, "PNDE_MET_REQ_STS" },
++	{  3, "PCIE_DEEP_PM_REQ_STS" },
++	{  4, "PMC_CLK_THROTTLE_EN_REQ_STS" },
++	{  5, "NPK_VNNAON_REQ_STS" },
++	{  6, "VNN_SOC_REQ_STS" },
++	{  8, "USB_DEVICE_ATTACHED_REQ_STS" },
++	{  9, "FIA_EXIT_REQ_STS" },
++	{ 10, "USB2_SUS_PG_REQ_STS" },
++	{ 11, "PLT_GREATER_REQ_STS" },
++	{ 12, "PCIE_CLKREQ_REQ_STS" },
++	{ 13, "PMC_IDLE_FB_OCP_REQ_STS" },
++	{ 14, "PM_SYNC_STATES_REQ_STS" },
++	{ 15, "EA_REQ_STS" },
++	{ 16, "MPHY_CORE_OFF_REQ_STS" },
++	{ 17, "BRK_EV_EN_REQ_STS" },
++	{ 18, "AUTO_DEMO_EN_REQ_STS" },
++	{ 19, "ITSS_CLK_SRC_REQ_STS" },
++	{ 20, "LPC_CLK_SRC_REQ_STS" },
++	{ 21, "ARC_IDLE_REQ_STS" },
++	{ 22, "MPHY_SUS_REQ_STS" },
++	{ 23, "FIA_DEEP_PM_REQ_STS" },
++	{ 24, "UXD_CONNECTED_REQ_STS" },
++	{ 25, "ARC_INTERRUPT_WAKE_REQ_STS" },
++	{ 26, "USB2_VNNAON_ACT_REQ_STS" },
++	{ 27, "PRE_WAKE0_REQ_STS" },
++	{ 28, "PRE_WAKE1_REQ_STS" },
++	{ 29, "PRE_WAKE2_EN_REQ_STS" },
++	{ 30, "WOV_REQ_STS" },
++	{ 31, "CNVI_V1P05_REQ_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit kArlIoeMap13[] = { // mtl_socm_signal_status_map
++	{  0, "LSX_Wake0_En_STS" },
++	{  1, "LSX_Wake0_Pol_STS" },
++	{  2, "LSX_Wake1_En_STS" },
++	{  3, "LSX_Wake1_Pol_STS" },
++	{  4, "LSX_Wake2_En_STS" },
++	{  5, "LSX_Wake2_Pol_STS" },
++	{  6, "LSX_Wake3_En_STS" },
++	{  7, "LSX_Wake3_Pol_STS" },
++	{  8, "LSX_Wake4_En_STS" },
++	{  9, "LSX_Wake4_Pol_STS" },
++	{ 10, "LSX_Wake5_En_STS" },
++	{ 11, "LSX_Wake5_Pol_STS" },
++	{ 12, "LSX_Wake6_En_STS" },
++	{ 13, "LSX_Wake6_Pol_STS" },
++	{ 14, "LSX_Wake7_En_STS" },
++	{ 15, "LSX_Wake7_Pol_STS" },
++	{ 16, "LPSS_Wake0_En_STS" },
++	{ 17, "LPSS_Wake0_Pol_STS" },
++	{ 18, "LPSS_Wake1_En_STS" },
++	{ 19, "LPSS_Wake1_Pol_STS" },
++	{ 20, "Int_Timer_SS_Wake0_En_STS" },
++	{ 21, "Int_Timer_SS_Wake0_Pol_STS" },
++	{ 22, "Int_Timer_SS_Wake1_En_STS" },
++	{ 23, "Int_Timer_SS_Wake1_Pol_STS" },
++	{ 24, "Int_Timer_SS_Wake2_En_STS" },
++	{ 25, "Int_Timer_SS_Wake2_Pol_STS" },
++	{ 26, "Int_Timer_SS_Wake3_En_STS" },
++	{ 27, "Int_Timer_SS_Wake3_Pol_STS" },
++	{ 28, "Int_Timer_SS_Wake4_En_STS" },
++	{ 29, "Int_Timer_SS_Wake4_Pol_STS" },
++	{ 30, "Int_Timer_SS_Wake5_En_STS" },
++	{ 31, "Int_Timer_SS_Wake5_Pol_STS" },
++	{ 0xFF, nullptr } };
++static const ArlBit *const kArlIoeMaps[kArlMaps] = { kArlIoeMap0, kArlIoeMap1, kArlIoeMap2, kArlIoeMap3, kArlIoeMap4, kArlIoeMap5, kArlIoeMap6, kArlIoeMap7, kArlIoeMap8, kArlIoeMap9, kArlIoeMap10, kArlIoeMap11, kArlIoeMap12, kArlIoeMap13 };
++static const char *const kArlIoeMapTitle[kArlMaps] = { "clocksource_status", "power_gating_status_0", "power_gating_status_1", "power_gating_status_2", "d3_status_0", "d3_status_1", "d3_status_2", "d3_status_3", "vnn_req_status_0", "vnn_req_status_1", "vnn_req_status_2", "vnn_req_status_3", "vnn_misc_status", "signal_status" };
++
++static const char *const kArlIoePfear[] = {
++	"PMC_0",
++	"OPI",
++	"TCSS",
++	"RSVD3",
++	"SPA",
++	"SPB",
++	"SPC",
++	"IOE_D2D_3",
++	"RSVD8",
++	"RSVD9",
++	"SPE",
++	"RSVD11",
++	"RSVD12",
++	"SPD",
++	"ACE_7",
++	"RSVD15",
++	"ACE_0",
++	"FIACPCB_P",
++	"P2S",
++	"RSVD19",
++	"ACE_8",
++	"IOE_D2D_0",
++	"FUSE",
++	"RSVD23",
++	"FIACPCB_P5",
++	"ACE_3",
++	"RSF5",
++	"ACE_2",
++	"ACE_4",
++	"RSVD29",
++	"RSF10",
++	"MPFPW5",
++	"PSF9",
++	"MPFPW4",
++	"RSVD34",
++	"RSVD35",
++	"RSVD36",
++	"RSVD37",
++	"RSVD38",
++	"RSVD39",
++	"SBR0",
++	"SBR1",
++	"SBR2",
++	"SBR3",
++	"SBR4",
++	"SBR5",
++	"RSVD46",
++	"RSVD47",
++	"RSVD48",
++	"FIA_P5",
++	"RSVD50",
++	"RSVD51",
++	"RSVD52",
++	"RSVD53",
++	"RSVD54",
++	"ACE_1",
++	"RSVD56",
++	"ACE_5",
++	"RSVD58",
++	"G5FPW1",
++	"RSVD60",
++	"ACE_6",
++	"RSVD62",
++	"GBETSN1",
++	"RSVD64",
++	"FIA",
++	"RSVD66",
++	"FIA_P",
++	"TAM",
++	"GBETSN",
++	"IOE_D2D_2",
++	"IOE_D2D_1",
++	"SPF",
++	"PMC_1",
++};
+diff -ruN -x build -x MacKernelSDK -x .DS_Store sleep-audit-s0ix/arl/S0ixStandby/S0ixPci.cpp s0ix-plan/tree/S0ixStandby/S0ixPci.cpp
+--- sleep-audit-s0ix/arl/S0ixStandby/S0ixPci.cpp	2026-12-15 22:57:51
++++ s0ix-plan/tree/S0ixStandby/S0ixPci.cpp	2026-12-16 13:42:29
+@@ -207,6 +207,16 @@
+ 	{"UFSX2", 0x1BF8}, {"EMMC", 0x1BF4}, {"WIGIG", 0x1BFC}, {"THC0", 0x1C04}, {"THC1", 0x1C08},
+ 	{"SOUTHPORT_G", 0x1B74},
+ };
++// HP sleep plan: Meteor Lake / Arrow Lake-H SoC-M PMC (Linux mtl.c mtl_socm_ltr_show_map; same registers as ADL
++// plus ESE and the IOE PMC). Index = LTR_IGNORE bit.
++static const LtrName kLtrMtl[] = {
++	{"SOUTHPORT_A", 0x1B60}, {"SOUTHPORT_B", 0x1B64}, {"SATA", 0x1B68}, {"GIGABIT_ETHERNET", 0x1B6C},
++	{"XHCI", 0x1B70}, {"SOUTHPORT_F", 0x1C00}, {"ME", 0x1B78}, {"SATA1", 0x1B7C}, {"SOUTHPORT_C", 0x1B80},
++	{"HD_AUDIO", 0x1B84}, {"CNV", 0x1BF0}, {"LPSS", 0x1B8C}, {"SOUTHPORT_D", 0x1B94},
++	{"SOUTHPORT_E", 0x1B98}, {"SATA2", 0x1B90}, {"ESPI", 0x1B9C}, {"SCC", 0x1BA0}, {"ISH", 0x1BA4},
++	{"UFSX2", 0x1BF8}, {"EMMC", 0x1BF4}, {"WIGIG", 0x1BFC}, {"THC0", 0x1C04}, {"THC1", 0x1C08},
++	{"SOUTHPORT_G", 0x1B74}, {"ESE", 0x1BAC}, {"IOE_PMC", 0x1C0C},
++};
+ static const uint32_t kLtrIgnoreOff = 0x1B0C, kLtrCurPlt = 0x1B50, kLtrAggr = 0x1B54;
+ static const uint32_t kLtrFirst = 0x1B00, kLtrWords = (0x1C10 - 0x1B00) / 4;
+ 
+@@ -214,6 +224,7 @@
+ {
+ 	if (model == 0x8C || model == 0x8D) { count = sizeof(kLtrTgl) / sizeof(kLtrTgl[0]); return kLtrTgl; }
+ 	if (model == 0x9A || model == 0xBA) { count = sizeof(kLtrAdl) / sizeof(kLtrAdl[0]); return kLtrAdl; }
++	if (model == 0xAA || model == 0xAC || model == 0xC5) { count = sizeof(kLtrMtl) / sizeof(kLtrMtl[0]); return kLtrMtl; }
+ 	count = 0;
+ 	return nullptr;
+ }
+diff -ruN -x build -x MacKernelSDK -x .DS_Store sleep-audit-s0ix/arl/S0ixStandby/S0ixStandby.cpp s0ix-plan/tree/S0ixStandby/S0ixStandby.cpp
+--- sleep-audit-s0ix/arl/S0ixStandby/S0ixStandby.cpp	2026-12-15 22:59:01
++++ s0ix-plan/tree/S0ixStandby/S0ixStandby.cpp	2026-12-16 13:39:32
+@@ -481,6 +481,8 @@
+ 	                model == 0xBEu || model == 0xB7u || model == 0xBAu || model == 0xBFu);
+ 	setProperty("CPU model", (unsigned long long)model, 32);
+ 	setupBlockerReport(model);
++	if (isArrowLake(model))
++		setProperty("HP patches", "01 ARL C-state meter, 02 ARL two-PMC blocker report (S0ixArl.cpp, set up 30 s after start; -s0ixnoarl = off)");
+ 	setProperty("C-state meter", cstateMask != 0);
+ 	if (cstateMask && isArrowLake(model)) {
+ 		// HP sleep-audit: read every MSR the sleep path will read once now, at boot, so a CPU that lacks one
+@@ -574,13 +576,13 @@
+ 	setupLtrIgnore();
+ 	setupTpm();
+ 	if (cstateMask || (pmcDump && counterPage) || gatingPtr || pm1EnPort || gpe0StsPort || traceByte ||
+-	    (pciDump && ltrPageOk())) {
++	    (pciDump && ltrPageOk()) || isArrowLake(cpuModel)) {
+ 		// Boot-CPU snapshot right around the Deep Idle halt (MSR/MMIO reads only).
+ 		setProperty("IOPlatformQuiesceAction", (unsigned long long)kActionPriority, 32);
+ 		setProperty("IOPlatformActiveAction", (unsigned long long)kActionPriority, 32);
+ 	}
+ 
+-	if (workLoop && gatingPtr) {
++	if (workLoop && (gatingPtr || isArrowLake(cpuModel))) {
+ 		liveTimer = IOTimerEventSource::timerEventSource(this, &S0ixStandby::liveTimerFired);
+ 		if (liveTimer && workLoop->addEventSource(liveTimer) != kIOReturnSuccess)
+ 			OSSafeReleaseNULL(liveTimer);
+@@ -664,6 +666,7 @@
+ 	if (d3Lock) { IOLockFree(d3Lock); d3Lock = nullptr; }
+ 	counter = nullptr;
+ 	counterPage = nullptr;
++	arlFree();
+ 	OSSafeReleaseNULL(counterMap);
+ 	hpetReg = nullptr;
+ 	OSSafeReleaseNULL(hpetMap);
+@@ -975,6 +978,14 @@
+ void S0ixStandby::liveTimerFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	if (S0ixStandby *self = OSDynamicCast(S0ixStandby, owner)) {
++		if (isArrowLake(self->cpuModel)) {
++			// Once, on the work loop, 30 s after start (PCI nubs published); -s0ixnoarl turns it off.
++			if (!self->arlTried && ++self->arlTicks >= 3) {
++				if (bootArg("-s0ixnoarl")) { self->arlTried = true; self->setProperty("ARL PMC", "off (-s0ixnoarl)"); }
++				else self->arlSetup();
++			}
++			self->arlPublishLive();
++		}
+ 		self->publishLiveBlockers();
+ 		sender->setTimeoutMS(10000);
+ 	}
+@@ -1951,6 +1962,7 @@
+ 				gatingValid = true;
+ 			}
+ 			ltrCaptureHalt();
++			if (arlOn) { arlCapture(arlHalt, false); arlHaltValid = true; }
+ 			if (pciDump) sataHalt();
+ 			return kIOReturnSuccess;
+ 		}
+@@ -1976,6 +1988,7 @@
+ 				}
+ 				wakeInfoValid = true;
+ 			}
++			if (arlOn && arlHaltValid) { arlCapture(arlLatched, true); arlLatchValid = true; }
+ 			if (pmcDump && counterPage && pmcHaltValid) {
+ 				for (uint32_t i = 0; i < 1024; i++) pmcAtActive[i] = counterPage[i];
+ 				pmcActiveValid = true;
+@@ -2601,6 +2614,8 @@
+ 	readCounter(counterAtSleep);
+ 	timeAtSleep = mach_absolute_time();
+ 	if (cstateMask) { readCStates(csAtSleep); tscAtSleep = rdtsc(); e2AtSleep = rdmsr(kMsrPkgCstConfig); }
++	arlHaltValid = arlLatchValid = false;
++	if (arlOn) arlReadRes(arlResSleep);
+ 
+ 	if (lastSleepType == kSleepTypeDeepIdle)
+ 		d3Enter();
+@@ -2709,6 +2724,19 @@
+ 	timeAtWake = mach_absolute_time();
+ 	if (cstateMask) { readCStates(csAtWake); tscAtWake = rdtsc(); }
+ 	sleepCount++;
++	if (arlOn) {
++		arlReadRes(arlResWake);
++		arlSnap.sleepCount = sleepCount;
++		arlSnap.haltValid = arlHaltValid;
++		arlSnap.latchValid = arlLatchValid;
++		for (uint32_t i = 0; i < kArlPmcs; i++) {
++			arlSnap.halt[i] = arlHalt[i];
++			arlSnap.latched[i] = arlLatched[i];
++			for (uint32_t m = 0; m < 8; m++) { arlSnap.resSleep[i][m] = arlResSleep[i][m]; arlSnap.resWake[i][m] = arlResWake[i][m]; }
++		}
++		arlSnap.valid = true;
++		arlHaltValid = arlLatchValid = false;
++	}
+ 
+ 	// Snapshot this cycle for publish() (plain copies, no registry access).
+ 	snap.sleepCount = sleepCount;
+@@ -2945,4 +2973,5 @@
+ 
+ 	LOG("wake #%u: sleep type %u, SLP_S0 residency %llu us (%llu ticks)",
+ 	    snap.sleepCount, snap.sleepType, residencyUs, ticks);
++	arlPublishSleep();
+ }
+diff -ruN -x build -x MacKernelSDK -x .DS_Store sleep-audit-s0ix/arl/S0ixStandby/S0ixStandby.hpp s0ix-plan/tree/S0ixStandby/S0ixStandby.hpp
+--- sleep-audit-s0ix/arl/S0ixStandby/S0ixStandby.hpp	2026-12-15 22:57:51
++++ s0ix-plan/tree/S0ixStandby/S0ixStandby.hpp	2026-12-16 13:38:07
+@@ -505,6 +505,47 @@
+ 	void battCheck();
+ 	static void battTimerFired(OSObject *owner, IOTimerEventSource *sender);
+ 
++	// HP sleep plan (not upstream): Arrow Lake-H / Meteor Lake two-PMC blocker report (S0ixArl.cpp).
++public:
++	enum { kArlMaps = 14, kArlPmcs = 2 };
++private:
++	struct ArlPmc {
++		bool present {false}, reqValid {false};
++		uint64_t pwrm {0};
++		uint16_t devid {0};
++		IOMemoryMap *map {nullptr};             // owned (IOE); the SoC page is counterPage
++		volatile uint32_t *page {nullptr};      // PWRM + 0x1000
++		uint32_t pmCfg {0}, lpmEn {0}, lpmPri {0}, latchEn {0};
++		uint8_t modes[8] {}, nModes {0};        // enabled LPM modes, Linux order
++		uint32_t req[8][kArlMaps] {};           // requirement masks per enabled mode
++	};
++	struct ArlRegs { bool valid; uint32_t sts[kArlMaps]; uint32_t ppfear[3]; };
++	ArlPmc arl[kArlPmcs] {};
++	bool arlOn {false}, arlTried {false};
++	uint8_t arlTicks {0};
++	ArlRegs arlHalt[kArlPmcs] {}, arlLatched[kArlPmcs] {};
++	bool arlHaltValid {false}, arlLatchValid {false};
++	uint32_t arlResSleep[kArlPmcs][8] {}, arlResWake[kArlPmcs][8] {};
++	struct {
++		bool valid, haltValid, latchValid;
++		uint32_t sleepCount;
++		ArlRegs halt[kArlPmcs], latched[kArlPmcs];
++		uint32_t resSleep[kArlPmcs][8], resWake[kArlPmcs][8];
++	} arlSnap {};
++	static IOMemoryMap *arlMapPhys(uint64_t phys, uint32_t len);
++	void arlModes(ArlPmc &p);
++	void arlReadReq(ArlPmc &p, IOMemoryMap *ssramHdr, uint64_t ssramPhys, uint32_t guid, char *why, size_t whyLen);
++	void arlSetup();
++	void arlCapture(ArlRegs *out, bool latched);
++	void arlReadRes(uint32_t res[kArlPmcs][8]);
++	void arlBlockers(uint32_t pmc, const ArlRegs &r, OSArray *out);
++	void arlKeys(const ArlRegs *r, char *out, size_t cap);
++	void arlPpfearOn(const ArlRegs *r, char *out, size_t cap);
++	void arlRaw(const ArlRegs &r, uint32_t pmc, char *out, size_t cap);
++	void arlPublishLive();
++	void arlPublishSleep();
++	void arlFree();
++
+ 	void onSleep();
+ 	void onWake();
+ 	void publish();

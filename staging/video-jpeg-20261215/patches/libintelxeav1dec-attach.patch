@@ -1,0 +1,38 @@
+--- a/src/xe_vtoop_hook.c
++++ b/src/xe_vtoop_hook.c
+@@ -219,11 +219,35 @@
+ 	CFRelease(items);
+ 	os_log(g_log, "vtoop: %d/4 AVD registry items now served by IntelXe in pid %d (%{public}s)", done, getpid(), getprogname());
+ 	return done;
++}
++
++/*
++ * libxejpegdec.dylib (MFX JPEG + MPEG-2 decoders, ~/hackintosh/usb/video-jpeg-20261215): loaded in every process that
++ * loads this library (Metal clients and VTDecoderXPCService), but only when it is installed root-owned and one of its
++ * flag files exists. Never from inside dlopen: the load and its XeMedia_Attach() run on a queue (see the deadlock note
++ * below); XeMedia_Attach does in-process registrations, or in VTDecoderXPCService its registry takeover.
++ */
++#define XE_MEDIA_LIB "/Library/GPUBundles/xemtl/libxejpegdec.dylib"
++static bool root_file(const char *p)
++{
++	struct stat sb;
++	return stat(p, &sb) == 0 && sb.st_uid == 0 && !(sb.st_mode & (S_IWGRP | S_IWOTH));
+ }
++static void xe_media_chain(void)
++{
++	if (getenv("XEJPEG_OFF") || !root_file(XE_MEDIA_LIB)) return;
++	if (!root_file("/Library/GPUBundles/xemtl/enable-vt-jpeg") && !root_file("/Library/GPUBundles/xemtl/enable-vt-mpeg2")) return;
++	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++		void *h = dlopen(XE_MEDIA_LIB, RTLD_NOW | RTLD_LOCAL);
++		int (*attach)(void) = h ? (int (*)(void))dlsym(h, "XeMedia_Attach") : NULL;
++		if (attach) attach();
++	});
++}
+ 
+ __attribute__((constructor)) static void xe_vtoop_init(void)
+ {
+ 	const char *me = getprogname();
++	xe_media_chain();
+ 	if (!me || (strcmp(me, "VTDecoderXPCService") && strcmp(me, "VTDecoderXPCServiceZonto"))) return;
+ 	g_log = os_log_create("com.hp.xegfx", "vtoop");
+ 	if (getenv("XE_VTOOP_OFF")) { os_log(g_log, "vtoop: XE_VTOOP_OFF set"); return; }

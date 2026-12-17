@@ -1,0 +1,148 @@
+--- a/gpu/xkpi/src/i915/xg_display_hook.c
++++ b/gpu/xkpi/src/i915/xg_display_hook.c
+@@ -4456,8 +4456,84 @@
+ 			xg_disp_line(display, "kms: X3k hotplug poll armed (1 s, live status, NVRAM xegfx-disp-hotplug=1)");
+ 		}
+ 	}
++}
++
++/*
++ * Fastboot (boot-arg xegfxfastboot, default 0 = the K2 boot commit exactly as before).  Without it the panel goes
++ * black at the takeover: the K2 commit is a full modeset (pipe, port and panel power off and on, ~1.1 s) onto a
++ * placeholder whose pages are zero, and it stays black until XeGfxDisplay's first present.
++ *   bit 0: copy the boot console image (boot.efi's logo and the kernel's progress bar, still on the GOP framebuffer)
++ *          into the placeholder before the commit, so the plane keeps showing the logo.
++ *   bit 1: when the firmware pipe already runs the panel's preferred mode, commit the read-out state with the
++ *          placeholder on the plane, as intel_initial_commit() does (i915 fastboot: a plane update or fastset, no
++ *          power cycle).  Refused or failed: the full 60 Hz modeset follows, as before.
++ * Only the preferred-mode boot path; a K4 boot (saved desktop differs) is unchanged.
++ */
++static int
++xg_kms_fastboot_level(void)
++{
++	int v = 0;
++
++	getenv_int("xegfxfastboot", &v);
++	return (v & 3);
+ }
++
++extern int xg_boot_console(unsigned long long *phys, unsigned int *w, unsigned int *h, unsigned int *rowbytes,
++    unsigned int *depth);
+ 
++static void
++xg_kms_fastboot_copy(struct intel_display *display, struct drm_i915_gem_object *obj, const struct drm_framebuffer *fb)
++{
++	unsigned long long phys;
++	unsigned int w, h, rb, depth, y, pitch = fb->pitches[0];
++	u64 t0 = ktime_get_ns();
++	u8 *src, *dst;
++	char line[200];
++
++	if (obj == NULL || xg_boot_console(&phys, &w, &h, &rb, &depth) != 0) {
++		xg_disp_line(display, "kms: fastboot copy skipped: the boot console is not the firmware's any more");
++		return;
++	}
++	if (w != fb->width || h != fb->height || depth != 32 || rb < w * 4U || (u64)pitch * h > obj->base.size) {
++		snprintf(line, sizeof(line), "kms: fastboot copy skipped: console %ux%u depth %u rowbytes %u, plane %ux%u",
++		    w, h, depth, rb, fb->width, fb->height);
++		xg_disp_line(display, line);
++		return;
++	}
++	/* the console's own memory type (WC); the kernel keeps drawing the progress bar there until IOGraphics takes it */
++	src = ioremap_wc(phys, (unsigned long)rb * h);
++	if (src == NULL) {
++		xg_disp_line(display, "kms: fastboot copy skipped: console map failed");
++		return;
++	}
++	dst = i915_gem_object_pin_map_unlocked(obj, I915_MAP_WB);
++	if (IS_ERR(dst)) {
++		iounmap(src);
++		xg_disp_line(display, "kms: fastboot copy skipped: placeholder map failed");
++		return;
++	}
++	for (y = 0; y < h; y++)
++		memcpy(dst + (size_t)y * pitch, src + (size_t)y * rb, (size_t)w * 4U);
++	__i915_gem_object_flush_map(obj, 0, (unsigned long)pitch * h);	/* display reads uncached */
++	i915_gem_object_unpin_map(obj);
++	iounmap(src);
++	snprintf(line, sizeof(line), "kms: fastboot copy: console %ux%u rowbytes %u -> placeholder pitch %u in %llu us",
++	    w, h, rb, pitch, (unsigned long long)((ktime_get_ns() - t0) / 1000));
++	xg_disp_line(display, line);
++}
++
++/* fastboot bit 1: the firmware pipe drives the eDP in the preferred mode m */
++static bool
++xg_kms_fastboot_match(struct intel_crtc *active, struct intel_connector *edp, const struct drm_display_mode *m)
++{
++	const struct intel_crtc_state *s = to_intel_crtc_state(active->base.state);
++	const struct drm_display_mode *a = &s->hw.adjusted_mode;
++
++	return (edp->base.state != NULL && edp->base.state->crtc == &active->base && s->hw.active &&
++	    a->crtc_hdisplay == m->hdisplay && a->crtc_vdisplay == m->vdisplay && a->crtc_htotal == m->htotal &&
++	    a->crtc_vtotal == m->vtotal && abs(a->crtc_clock - m->clock) <= m->clock / 100 && !s->joiner_pipes);
++}
++
+ void
+ xg_display_kms_check(struct intel_display *display)
+ {
+@@ -4605,6 +4681,19 @@
+ 					}
+ 				}
+ 			}
++			if (booted == NULL && (xg_kms_fastboot_level() & 1))
++				xg_kms_fastboot_copy(display, gXgKmsObj, fb);
++			if (booted == NULL && (xg_kms_fastboot_level() & 2)) {
++				if (xg_kms_fastboot_match(active, edp, m)) {
++					gXgKmsLastCommitRet = -EINVAL;
++					xg_kms_check_one(display, active, edp, fb, NULL, false, 0, true, "fastboot readout");
++					if (gXgKmsLastCommitRet == 0)
++						booted = m;
++					else
++						xg_disp_line(display, "kms: fastboot commit refused; the full modeset instead");
++				} else
++					xg_disp_line(display, "kms: fastboot skipped: the firmware pipe is not the eDP's preferred mode");
++			}
+ 			if (booted == NULL) {
+ 				snprintf(tag, sizeof(tag), "%dx%d@%d/8bpc", m->hdisplay, m->vdisplay, drm_mode_vrefresh(m));
+ 				xg_kms_check_one(display, active, edp, fb, m, false, 8, true, tag);
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -15,6 +15,7 @@
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOService.h>
+ #include <IOKit/IONVRAM.h>
++#include <IOKit/IOPlatformExpert.h>	/* fastboot: getConsoleInfo */
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <IOKit/pci/IOPCIDevice.h>
+ #include <architecture/i386/pio.h>
+@@ -153,6 +154,30 @@
+ extern unsigned int xg_spin_long;
+ /* the firmware's console image, when pipe A scans it out at probe; i915's stolen allocator starts after it */
+ unsigned long long xg_boot_fb_phys, xg_boot_fb_size;
++
++/*
++ * fastboot (xegfxfastboot): the boot console as the kernel draws it (boot.efi's GOP framebuffer) -- physical base,
++ * geometry.  0 only while it is still the firmware's console: once an IOFramebuffer took it over, v_baseAddr is a
++ * kernel virtual address and the caller has nothing to copy.
++ */
++int
++xg_boot_console(unsigned long long *phys, unsigned int *w, unsigned int *h, unsigned int *rowbytes, unsigned int *depth)
++{
++	IOPlatformExpert *pe = IOService::getPlatform();
++	PE_Video v;
++
++	bzero(&v, sizeof(v));
++	if (pe == nullptr || pe->getConsoleInfo(&v) != kIOReturnSuccess || v.v_baseAddr == 0 || v.v_display != 1)
++		return (-1);
++	if ((unsigned long long)v.v_baseAddr >= (1ull << 46))	/* a virtual address: not the firmware console any more */
++		return (-1);
++	*phys = (unsigned long long)v.v_baseAddr;
++	*w = (unsigned int)v.v_width;
++	*h = (unsigned int)v.v_height;
++	*rowbytes = (unsigned int)v.v_rowBytes;
++	*depth = (unsigned int)v.v_depth;
++	return (0);
++}
+ }
+ 
+ class XeGfxResident : public IOService {

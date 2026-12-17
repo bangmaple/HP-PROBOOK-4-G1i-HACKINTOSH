@@ -1,0 +1,13 @@
+e30d85a7cacb79d45a459d17e9d790ae0aa0e14421424a871e9ff4ca494fe3e1  ./CoreMonitor.app/Contents/Info.plist
+a6d0b3c27509ed912422129d70e0a9d33a73453e6cf89b71c8c8a968a27f8d3b  ./CoreMonitor.app/Contents/Library/LaunchServices/local.hp.coremonitor.helper
+b000a6d78549bbe75952c2b249e817bda122d15d83698f0305b3dfb1b8f2ef87  ./CoreMonitor.app/Contents/MacOS/CoreMonitor
+82502191c9484b04d685374f9879a0066069c49b8acae7a04b01d38d07e8eca0  ./CoreMonitor.app/Contents/PkgInfo
+d098c95b192f528ec06ccc2c8948b690adbc172b7e4565a3f284231785452e87  ./CoreMonitor.app/Contents/Resources/local.hp.coremonitor.helper.plist
+6a779e3e093ff9e49c7af35ed0e4a21229ec3e857a94b89b13c440d17d1fb247  ./CoreMonitor.app/Contents/_CodeSignature/CodeResources
+a72e7ce4897e3b883514bd5a8289fed61f195f176880c957bffae49be5ae0160  ./README.md
+86d35ed47c9bb47cdcc721b88cf6a43f86348c25e92d49e88dc61a6257b8b31a  ./install.sh
+f98b273fe93fa465fbe090b6d4d0afde4c22167757f4a6ba68b56859b13f0667  ./rollback.sh
+28f2a14e92ee69a255be0135d800a6ba36fe6a31a5dbdc391e9014e0b451a9f2  ./src/cmhelper-1.1.0-to-1.1.1.diff
+f64de537246c6b51f7897c8fd4030f860ec09b55acfa0ad77f43db10d3da7867  ./src/cmhelper.c
+0ab3cfafcb8ffab857d3c46edfa114b9755866090b0da5a2be479dc02c9bc15e  ./src/cmhelper.c.orig
+32aa9ffac3564b1cd9fd84ae5a466db2737d1f28e962ed47f63ee1ab30038fbd  ./src/test_hold.c

@@ -1,0 +1,153 @@
+--- kexts/NVRM/accel/nvrm-accel.cpp
++++ kexts/NVRM/accel/nvrm-accel.cpp
+@@ -3924,10 +3924,11 @@
+ static bool nvX3AsyncOn(void);
+ static bool nvX3AsyncBusy(void);
+ static bool nvX3AsyncBusyH(unsigned head);
+-static bool nvX3AsyncQueue(NVDisplayPipe *pipe, IOSurface *s, unsigned head);
++static bool nvX3AsyncQueue(NVDisplayPipe *pipe, IOSurface *s, unsigned head, void *txn);
+ static bool nvX3InLatchH(unsigned head);
++static bool nvX8TxnIsDone(unsigned head, const void *txn);
+ #endif
+-bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
++bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *txnAsked)
+ {
+     NVPIPE_CNT(gCntPipeComplete);
+ #ifdef NMX_XEGFX
+@@ -3935,8 +3936,13 @@
+     if (nvX3AsyncOn()) {
+         unsigned h = 0;
+         NVAccel *a = NVAccel::gAccel;
+-        if (a && a->pipeFramebuffer(this, &h) && nvIsExtHead(h))   // X7: a frame only waiting for its latch is complete
+-            return gNvIop != 0 && (!nvX3AsyncBusyH(h) || nvX3InLatchH(h));
++        if (a && a->pipeFramebuffer(this, &h) && nvIsExtHead(h)) {
++            // X8b: answer for THE transaction asked about.  A frame we already completed (signalled) is done even while
++            // the worker is busy with a newer one; otherwise the family kept it -- and its surface "in use" -- until a
++            // later signal, and WindowServer's surface pool allocated a new display surface for the next frame.
++            if (nvX8TxnIsDone(h, txnAsked)) return gNvIop != 0;
++            return gNvIop != 0 && (!nvX3AsyncBusyH(h) || nvX3InLatchH(h));   // X7: a frame only waiting for its latch is complete
++        }
+     }
+ #endif
+     return gNvIop != 0 && !nvAccelIopAsyncBusy(this) && !nvAccelXeFlipBusy();
+@@ -4092,7 +4098,7 @@
+ #ifdef NMX_XEGFX
+     // X3i: head 5's GPU wait, page-off and 8 MB copy run on a worker; WindowServer's display thread returns at once and
+     // the transaction completes (signalTransactionInterrupt) when the frame is on the external scanout.
+-    if (nvIsExtHead(head) && s && nvX3AsyncOn() && nvX3AsyncQueue(this, s, head)) {
++    if (nvIsExtHead(head) && s && nvX3AsyncOn() && nvX3AsyncQueue(this, s, head, txn)) {
+         nvIopStat(&gIopTxnLastUs, &gIopTxnMaxUs, &gIopTxnSumUs, nvIopUsBetween(txnStart, mach_absolute_time()));
+         gIopLastTxnEnd = mach_absolute_time();
+         return kIOReturnSuccess;
+@@ -6292,7 +6298,42 @@
+ // completion also waited for head 4's flip worker.  Now the transaction only queues the surface (newest wins; a
+ // replaced one is completed at once, like K9's overflow) and a thread call does the rest, then signals the pipe.
+ // Boot-arg xegfxx3sync=1 restores the synchronous path.
+-struct NVX3Pend { NVDisplayPipe *pipe; IOSurface *s; };
++struct NVX3Pend { NVDisplayPipe *pipe; IOSurface *s; void *txn; };
++// X8b: the transactions each external head has completed (signalled), newest 16; a resubmitted transaction is removed
++static const void *gX8Done[2][16];
++static unsigned gX8DonePos[2];
++static IOLock *gX8TxnLock;
++static bool nvX8TxnOn(void)
++{
++    static int v = -1;
++    if (v < 0) { int x = 1; v = (PE_parse_boot_argn("xegfxx8txn", &x, sizeof x) && !x) ? 0 : 1; }
++    return v == 1;
++}
++static void nvX8TxnLockInit(void)
++{
++    if (!gX8TxnLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gX8TxnLock)) IOLockFree(l); }
++}
++static void nvX8TxnMark(unsigned w, const void *txn, bool done)
++{
++    if (!txn || w > 1 || !nvX8TxnOn()) return;
++    nvX8TxnLockInit();
++    if (!gX8TxnLock) return;
++    IOLockLock(gX8TxnLock);
++    for (unsigned i = 0; i < 16; i++) if (gX8Done[w][i] == txn) gX8Done[w][i] = nullptr;
++    if (done) gX8Done[w][gX8DonePos[w]++ & 15] = txn;
++    IOLockUnlock(gX8TxnLock);
++}
++static bool nvX8TxnIsDone(unsigned head, const void *txn)
++{
++    if (!txn || !gX8TxnLock || !nvX8TxnOn()) return false;
++    const unsigned w = head == kNvExtHead2 ? 1u : 0u;
++    bool d = false;
++    IOLockLock(gX8TxnLock);
++    for (unsigned i = 0; i < 16 && !d; i++) d = gX8Done[w][i] == txn;
++    IOLockUnlock(gX8TxnLock);
++    return d;
++}
++static void *gX3CurTxn[2];   // the transaction the worker is on (worker thread only)
+ static IOLock *gX3Lock;
+ static struct thread_call *gX3Call[2];   // X4: one worker per external head (5, 6)
+ static NVX3Pend gX3Next[2];
+@@ -6463,6 +6504,7 @@
+     gDispMmio[(0x7019cu + base) / 4] = ggtt;
+     if (dpipe && nvX3PipeliningOn()) {
+         __atomic_store_n(&gX3InLatch[w], 1, __ATOMIC_RELEASE);
++        nvX8TxnMark(w, gX3CurTxn[w], true);   // X8b
+         _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(dpipe, nullptr);
+         gX3Signalled[w] = true;
+     }
+@@ -6601,24 +6643,26 @@
+     for (;;) {
+         IOLockLock(gX3Lock);
+         NVX3Pend p = gX3Next[w];
+-        gX3Next[w].pipe = nullptr; gX3Next[w].s = nullptr;
++        gX3Next[w].pipe = nullptr; gX3Next[w].s = nullptr; gX3Next[w].txn = nullptr;
+         if (!p.s) { __atomic_store_n(&gX3Running[w], 0, __ATOMIC_RELEASE); IOLockUnlock(gX3Lock); return; }
+         IOLockUnlock(gX3Lock);
+         const uint64_t t0 = mach_absolute_time();
+         gX3Signalled[w] = false;
++        gX3CurTxn[w] = p.txn;
+         nvX3CopyOne(p.pipe, p.s);
+         gX3WorkLastUs = (SInt64)nvIopUsBetween(t0, mach_absolute_time());
+         if (gX3WorkLastUs > gX3WorkMaxUs) gX3WorkMaxUs = gX3WorkLastUs;
+         OSAddAtomic64(1, &gCntX3Done);
+         { unsigned eh = 0; NVAccel *xa = NVAccel::gAccel; if (xa && xa->pipeFramebuffer(p.pipe, &eh)) nvX8Note(eh, p.s, 1); }   // X8
+         ((OSObject *)p.s)->release();
+-        if (!gX3Signalled[w]) _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(p.pipe, nullptr);   // X7: else done at arming
++        if (!gX3Signalled[w]) { nvX8TxnMark(w, p.txn, true); _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(p.pipe, nullptr); }   // X7: else done at arming
+         ((OSObject *)p.pipe)->release();
+     }
+ }
+-static bool nvX3AsyncQueue(NVDisplayPipe *pipe, IOSurface *s, unsigned head)
++static bool nvX3AsyncQueue(NVDisplayPipe *pipe, IOSurface *s, unsigned head, void *txn)
+ {
+     const unsigned w = head == kNvExtHead2 ? 1u : 0u;
++    nvX8TxnMark(w, txn, false);   // X8b: a (re)submitted transaction is not done
+     if (!gX3Lock) {
+         IOLock *l = IOLockAlloc();
+         if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gX3Lock)) IOLockFree(l);
+@@ -6633,7 +6677,7 @@
+     ((OSObject *)pipe)->retain();
+     IOLockLock(gX3Lock);
+     NVX3Pend old = gX3Next[w];
+-    gX3Next[w].pipe = pipe; gX3Next[w].s = s;
++    gX3Next[w].pipe = pipe; gX3Next[w].s = s; gX3Next[w].txn = txn;
+     const bool start = __atomic_load_n(&gX3Running[w], __ATOMIC_ACQUIRE) == 0;
+     if (start) __atomic_store_n(&gX3Running[w], 1, __ATOMIC_RELEASE);
+     IOLockUnlock(gX3Lock);
+@@ -6641,6 +6685,7 @@
+     if (old.s) {   // a newer frame replaced it before the worker took it: complete it now, unshown
+         OSAddAtomic64(1, &gCntX3Dropped);
+         ((OSObject *)old.s)->release();
++        nvX8TxnMark(w, old.txn, true);   // X8b
+         _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(old.pipe, nullptr);
+         ((OSObject *)old.pipe)->release();
+     }
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.19</string>
+-	<key>CFBundleVersion</key><string>0.1.19</string>
++	<key>CFBundleShortVersionString</key><string>0.1.20</string>
++	<key>CFBundleVersion</key><string>0.1.20</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

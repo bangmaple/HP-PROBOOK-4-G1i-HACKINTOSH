@@ -1,0 +1,882 @@
+8c8
+<  * Disassembly of pristine.aml
+---
+>  * Disassembly of ocpatched.aml
+14c14
+<  *     Checksum         0x3C
+---
+>  *     Checksum         0x9B
+22a23,49
+>     /*
+>      * iASL Warning: There were 549 external control methods found during
+>      * disassembly, but only 546 were resolved (3 unresolved). Additional
+>      * ACPI tables may be required to properly disassemble the code. This
+>      * resulting disassembler output file may not compile because the
+>      * disassembler did not know how many arguments to assign to the
+>      * unresolved methods. Note: SSDTs can be dynamically loaded at
+>      * runtime and may or may not be available via the host OS.
+>      *
+>      * To specify the tables needed to resolve external control method
+>      * references, the -e option can be used to specify the filenames.
+>      * Example iASL invocations:
+>      *     iasl -e ssdt1.aml ssdt2.aml ssdt3.aml -d dsdt.aml
+>      *     iasl -e dsdt.aml ssdt2.aml -d ssdt1.aml
+>      *     iasl -e ssdt*.aml -d dsdt.aml
+>      *
+>      * In addition, the -fe option can be used to specify a file containing
+>      * control method external declarations with the associated method
+>      * argument counts. Each line of the file must be of the form:
+>      *     External (<method pathname>, MethodObj, <argument count>)
+>      * Invocation:
+>      *     iasl -fe refs.txt -d dsdt.aml
+>      *
+>      * The following methods were unresolved and many not compile properly
+>      * because the disassembler had to guess at the number of arguments
+>      * required for each:
+>      */
+1177a1205,1207
+>     External (XOSI, MethodObj)    // Warning: Unknown method, guessing 1 arguments
+>     External (XPRI, MethodObj)    // Warning: Unknown method, guessing 0 arguments
+>     External (XTLB, MethodObj)    // Warning: Unknown method, guessing 2 arguments
+3465c3495
+<             If (CondRefOf (\_OSI))
+---
+>             If (CondRefOf (\XOSI))
+3467c3497
+<                 If (_OSI ("Linux"))
+---
+>                 If (XOSI ("Linux"))
+3472c3502
+<                 If (_OSI ("Windows 2001"))
+---
+>                 If (XOSI ("Windows 2001"))
+3477c3507
+<                 If (_OSI ("Windows 2001 SP1"))
+---
+>                 If (XOSI ("Windows 2001 SP1"))
+3482c3512
+<                 If (_OSI ("Windows 2001 SP2"))
+---
+>                 If (XOSI ("Windows 2001 SP2"))
+3487c3517
+<                 If (_OSI ("Windows 2006"))
+---
+>                 If (XOSI ("Windows 2006"))
+3492c3522
+<                 If (_OSI ("Windows 2009"))
+---
+>                 If (XOSI ("Windows 2009"))
+3497c3527
+<                 If (_OSI ("Windows 2012"))
+---
+>                 If (XOSI ("Windows 2012"))
+3502c3532
+<                 If (_OSI ("Windows 2013"))
+---
+>                 If (XOSI ("Windows 2013"))
+3507c3537
+<                 If (_OSI ("Windows 2015"))
+---
+>                 If (XOSI ("Windows 2015"))
+3512c3542
+<                 If (_OSI ("Windows 2016"))
+---
+>                 If (XOSI ("Windows 2016"))
+3517c3547
+<                 If (_OSI ("Windows 2017"))
+---
+>                 If (XOSI ("Windows 2017"))
+3535c3565
+<             If (CondRefOf (\_OSI))
+---
+>             If (CondRefOf (\XOSI))
+3537c3567
+<                 If ((_OSI ("Linux") | _OSI ("Linux-HPI-Hybrid-Graphics")))
+---
+>                 If ((XOSI ("Linux") | XOSI ("Linux-HPI-Hybrid-Graphics")))
+13985c14015,14016
+<     Else
+---
+> 
+>     Scope (\_SB.PC00)
+13987c14018,14020
+<         Scope (_SB.PC00)
+---
+>         Noop
+>         Noop
+>         Device (AWAC)
+13989,13997c14022,14028
+<             Device (AWAC)
+<             {
+<                 Name (_HID, "ACPI000E" /* Time and Alarm Device */)  // _HID: Hardware ID
+<                 Name (WAST, Zero)
+<                 Name (WTTR, Zero)
+<                 Method (_PRW, 0, NotSerialized)  // _PRW: Power Resources for Wake
+<                 {
+<                     Return (GPRW (0x72, 0x04))
+<                 }
+---
+>             Name (_HID, "ACPI000E" /* Time and Alarm Device */)  // _HID: Hardware ID
+>             Name (WAST, Zero)
+>             Name (WTTR, Zero)
+>             Method (_PRW, 0, NotSerialized)  // _PRW: Power Resources for Wake
+>             {
+>                 Return (GPRW (0x72, 0x04))
+>             }
+13999,14000c14030,14033
+<                 Mutex (RTCL, 0x00)
+<                 Method (_STA, 0, NotSerialized)  // _STA: Status
+---
+>             Mutex (RTCL, 0x00)
+>             Method (_STA, 0, NotSerialized)  // _STA: Status
+>             {
+>                 If ((STAS == Zero))
+14002,14014c14035
+<                     If ((STAS == Zero))
+<                     {
+<                         Return (0x0F)
+<                     }
+<                     Else
+<                     {
+<                         Return (Zero)
+<                     }
+<                 }
+< 
+<                 Method (_GCP, 0, NotSerialized)  // _GCP: Get Capabilities
+<                 {
+<                     Return (0xB7)
+---
+>                     Return (0x0F)
+14016,14018c14037
+< 
+<                 OperationRegion (RTCM, SystemCMOS, Zero, 0x3F)
+<                 Field (RTCM, ByteAcc, Lock, Preserve)
+---
+>                 Else
+14020,14031c14039
+<                     SEC,    8, 
+<                     Offset (0x02), 
+<                     MIN,    8, 
+<                     Offset (0x04), 
+<                     HOR,    8, 
+<                     Offset (0x07), 
+<                     DAY,    8, 
+<                     MON,    8, 
+<                     YEAR,   8, 
+<                     REGA,   8, 
+<                     Offset (0x32), 
+<                     CNTY,   8
+---
+>                     Return (Zero)
+14032a14041
+>             }
+14034,14054c14043,14046
+<                 Method (_GRT, 0, Serialized)  // _GRT: Get Real Time
+<                 {
+<                     Name (BUFF, Buffer (0x10){})
+<                     CreateWordField (BUFF, Zero, Y)
+<                     CreateByteField (BUFF, 0x02, M)
+<                     CreateByteField (BUFF, 0x03, D)
+<                     CreateByteField (BUFF, 0x04, H)
+<                     CreateByteField (BUFF, 0x05, MIN1)
+<                     CreateByteField (BUFF, 0x06, S)
+<                     CreateByteField (BUFF, 0x07, V)
+<                     CreateWordField (BUFF, 0x0A, TZ)
+<                     CreateByteField (BUFF, 0x0C, DL)
+<                     Acquire (RTCL, 0xFFFF)
+<                     Local1 = Zero
+<                     Name (TOUT, 0x000186A0)
+<                     TOUT /= 0x0A
+<                     While (((REGA & 0x80) && (Local1 < TOUT)))
+<                     {
+<                         Stall (0x0A)
+<                         Local1 += 0x0A
+<                     }
+---
+>             Method (_GCP, 0, NotSerialized)  // _GCP: Get Capabilities
+>             {
+>                 Return (0xB7)
+>             }
+14056,14059c14048,14063
+<                     If ((Local1 >= TOUT))
+<                     {
+<                         ADBG ("_GRT timeout fail")
+<                     }
+---
+>             OperationRegion (RTCM, SystemCMOS, Zero, 0x3F)
+>             Field (RTCM, ByteAcc, Lock, Preserve)
+>             {
+>                 SEC,    8, 
+>                 Offset (0x02), 
+>                 MIN,    8, 
+>                 Offset (0x04), 
+>                 HOR,    8, 
+>                 Offset (0x07), 
+>                 DAY,    8, 
+>                 MON,    8, 
+>                 YEAR,   8, 
+>                 REGA,   8, 
+>                 Offset (0x32), 
+>                 CNTY,   8
+>             }
+14061,14073c14065,14084
+<                     FromBCD (YEAR, Local5)
+<                     FromBCD (CNTY, Local6)
+<                     Y = ((Local6 * 0x64) + Local5)
+<                     FromBCD (MON, M) /* \_SB_.PC00.AWAC._GRT.M___ */
+<                     FromBCD (DAY, D) /* \_SB_.PC00.AWAC._GRT.D___ */
+<                     FromBCD (HOR, H) /* \_SB_.PC00.AWAC._GRT.H___ */
+<                     FromBCD (MIN, MIN1) /* \_SB_.PC00.AWAC._GRT.MIN1 */
+<                     FromBCD (SEC, S) /* \_SB_.PC00.AWAC._GRT.S___ */
+<                     Release (RTCL)
+<                     TZ = 0x07FF
+<                     DL = Zero
+<                     V = One
+<                     Return (BUFF) /* \_SB_.PC00.AWAC._GRT.BUFF */
+---
+>             Method (_GRT, 0, Serialized)  // _GRT: Get Real Time
+>             {
+>                 Name (BUFF, Buffer (0x10){})
+>                 CreateWordField (BUFF, Zero, Y)
+>                 CreateByteField (BUFF, 0x02, M)
+>                 CreateByteField (BUFF, 0x03, D)
+>                 CreateByteField (BUFF, 0x04, H)
+>                 CreateByteField (BUFF, 0x05, MIN1)
+>                 CreateByteField (BUFF, 0x06, S)
+>                 CreateByteField (BUFF, 0x07, V)
+>                 CreateWordField (BUFF, 0x0A, TZ)
+>                 CreateByteField (BUFF, 0x0C, DL)
+>                 Acquire (RTCL, 0xFFFF)
+>                 Local1 = Zero
+>                 Name (TOUT, 0x000186A0)
+>                 TOUT /= 0x0A
+>                 While (((REGA & 0x80) && (Local1 < TOUT)))
+>                 {
+>                     Stall (0x0A)
+>                     Local1 += 0x0A
+14076c14087
+<                 Method (_SRT, 1, NotSerialized)  // _SRT: Set Real Time
+---
+>                 If ((Local1 >= TOUT))
+14078,14092c14089,14090
+<                     CreateWordField (Arg0, Zero, Y)
+<                     CreateByteField (Arg0, 0x02, M)
+<                     CreateByteField (Arg0, 0x03, D)
+<                     CreateByteField (Arg0, 0x04, H)
+<                     CreateByteField (Arg0, 0x05, MIN1)
+<                     CreateByteField (Arg0, 0x06, S)
+<                     Acquire (RTCL, 0xFFFF)
+<                     Local1 = Zero
+<                     Name (TOUT, 0x000186A0)
+<                     TOUT /= 0x0A
+<                     While (((REGA & 0x80) && (Local1 < TOUT)))
+<                     {
+<                         Stall (0x0A)
+<                         Local1 += 0x0A
+<                     }
+---
+>                     ADBG ("_GRT timeout fail")
+>                 }
+14094,14099c14092,14105
+<                     If ((Local1 >= TOUT))
+<                     {
+<                         ADBG ("_SRT timeout fail")
+<                         Release (RTCL)
+<                         Return (0xFFFFFFFF)
+<                     }
+---
+>                 FromBCD (YEAR, Local5)
+>                 FromBCD (CNTY, Local6)
+>                 Y = ((Local6 * 0x64) + Local5)
+>                 FromBCD (MON, M) /* \_SB_.PC00.AWAC._GRT.M___ */
+>                 FromBCD (DAY, D) /* \_SB_.PC00.AWAC._GRT.D___ */
+>                 FromBCD (HOR, H) /* \_SB_.PC00.AWAC._GRT.H___ */
+>                 FromBCD (MIN, MIN1) /* \_SB_.PC00.AWAC._GRT.MIN1 */
+>                 FromBCD (SEC, S) /* \_SB_.PC00.AWAC._GRT.S___ */
+>                 Release (RTCL)
+>                 TZ = 0x07FF
+>                 DL = Zero
+>                 V = One
+>                 Return (BUFF) /* \_SB_.PC00.AWAC._GRT.BUFF */
+>             }
+14101,14108c14107,14127
+<                     Divide (Y, 0x64, Local5, Local4)
+<                     ToBCD (Local4, CNTY) /* \_SB_.PC00.AWAC.CNTY */
+<                     ToBCD (Local5, YEAR) /* \_SB_.PC00.AWAC.YEAR */
+<                     ToBCD (M, MON) /* \_SB_.PC00.AWAC.MON_ */
+<                     ToBCD (D, DAY) /* \_SB_.PC00.AWAC.DAY_ */
+<                     ToBCD (H, HOR) /* \_SB_.PC00.AWAC.HOR_ */
+<                     ToBCD (MIN1, MIN) /* \_SB_.PC00.AWAC.MIN_ */
+<                     ToBCD (S, SEC) /* \_SB_.PC00.AWAC.SEC_ */
+---
+>             Method (_SRT, 1, NotSerialized)  // _SRT: Set Real Time
+>             {
+>                 CreateWordField (Arg0, Zero, Y)
+>                 CreateByteField (Arg0, 0x02, M)
+>                 CreateByteField (Arg0, 0x03, D)
+>                 CreateByteField (Arg0, 0x04, H)
+>                 CreateByteField (Arg0, 0x05, MIN1)
+>                 CreateByteField (Arg0, 0x06, S)
+>                 Acquire (RTCL, 0xFFFF)
+>                 Local1 = Zero
+>                 Name (TOUT, 0x000186A0)
+>                 TOUT /= 0x0A
+>                 While (((REGA & 0x80) && (Local1 < TOUT)))
+>                 {
+>                     Stall (0x0A)
+>                     Local1 += 0x0A
+>                 }
+> 
+>                 If ((Local1 >= TOUT))
+>                 {
+>                     ADBG ("_SRT timeout fail")
+14110c14129
+<                     Return (Zero)
+---
+>                     Return (0xFFFFFFFF)
+14113c14132,14147
+<                 Method (_GWS, 1, Serialized)  // _GWS: Get Wake Status
+---
+>                 Divide (Y, 0x64, Local5, Local4)
+>                 ToBCD (Local4, CNTY) /* \_SB_.PC00.AWAC.CNTY */
+>                 ToBCD (Local5, YEAR) /* \_SB_.PC00.AWAC.YEAR */
+>                 ToBCD (M, MON) /* \_SB_.PC00.AWAC.MON_ */
+>                 ToBCD (D, DAY) /* \_SB_.PC00.AWAC.DAY_ */
+>                 ToBCD (H, HOR) /* \_SB_.PC00.AWAC.HOR_ */
+>                 ToBCD (MIN1, MIN) /* \_SB_.PC00.AWAC.MIN_ */
+>                 ToBCD (S, SEC) /* \_SB_.PC00.AWAC.SEC_ */
+>                 Release (RTCL)
+>                 Return (Zero)
+>             }
+> 
+>             Method (_GWS, 1, Serialized)  // _GWS: Get Wake Status
+>             {
+>                 Local0 = Zero
+>                 If ((Arg0 == Zero))
+14115,14116c14149
+<                     Local0 = Zero
+<                     If ((Arg0 == Zero))
+---
+>                     If (((ACWA == 0xFFFFFFFF) && (One & WTTR)))
+14118,14125d14150
+<                         If (((ACWA == 0xFFFFFFFF) && (One & WTTR)))
+<                         {
+<                             Local0 |= One
+<                             WTTR ^= One /* \_SB_.PC00.AWAC.WTTR */
+<                         }
+<                     }
+<                     ElseIf (((DCWA == 0xFFFFFFFF) && (0x02 & WTTR)))
+<                     {
+14127c14152
+<                         WTTR ^= 0x02 /* \_SB_.PC00.AWAC.WTTR */
+---
+>                         WTTR ^= One /* \_SB_.PC00.AWAC.WTTR */
+14129,14136d14153
+< 
+<                     If (WAST)
+<                     {
+<                         Local0 |= 0x02
+<                         WAST = Zero
+<                     }
+< 
+<                     Return (Local0)
+14138,14139c14155
+< 
+<                 Method (_CWS, 1, NotSerialized)  // _CWS: Clear Wake Alarm Status
+---
+>                 ElseIf (((DCWA == 0xFFFFFFFF) && (0x02 & WTTR)))
+14141c14157,14158
+<                     Return (Zero)
+---
+>                     Local0 |= One
+>                     WTTR ^= 0x02 /* \_SB_.PC00.AWAC.WTTR */
+14144c14161
+<                 Method (_STP, 2, NotSerialized)  // _STP: Set Expired Timer Wake Policy
+---
+>                 If (WAST)
+14146,14155c14163,14164
+<                     If ((Arg0 == Zero))
+<                     {
+<                         ACET = Arg1
+<                     }
+<                     Else
+<                     {
+<                         DCET = Arg1
+<                     }
+< 
+<                     Return (Zero)
+---
+>                     Local0 |= 0x02
+>                     WAST = Zero
+14158,14169c14167,14168
+<                 Method (_STV, 2, Serialized)  // _STV: Set Timer Value
+<                 {
+<                     If ((Arg0 == Zero))
+<                     {
+<                         ACWA = Arg1
+<                         WTTR |= One /* \_SB_.PC00.AWAC.WTTR */
+<                     }
+<                     Else
+<                     {
+<                         DCWA = Arg1
+<                         WTTR |= 0x02 /* \_SB_.PC00.AWAC.WTTR */
+<                     }
+---
+>                 Return (Local0)
+>             }
+14171,14172c14170,14173
+<                     Return (Zero)
+<                 }
+---
+>             Method (_CWS, 1, NotSerialized)  // _CWS: Clear Wake Alarm Status
+>             {
+>                 Return (Zero)
+>             }
+14174c14175,14177
+<                 Method (_TIP, 1, NotSerialized)  // _TIP: Expired Timer Wake Policy
+---
+>             Method (_STP, 2, NotSerialized)  // _STP: Set Expired Timer Wake Policy
+>             {
+>                 If ((Arg0 == Zero))
+14176,14183c14179
+<                     If ((Arg0 == Zero))
+<                     {
+<                         Return (ACET) /* External reference */
+<                     }
+<                     Else
+<                     {
+<                         Return (DCET) /* External reference */
+<                     }
+---
+>                     ACET = Arg1
+14185,14186c14181,14191
+< 
+<                 Method (_TIV, 1, NotSerialized)  // _TIV: Timer Values
+---
+>                 Else
+>                 {
+>                     DCET = Arg1
+>                 }
+> 
+>                 Return (Zero)
+>             }
+> 
+>             Method (_STV, 2, Serialized)  // _STV: Set Timer Value
+>             {
+>                 If ((Arg0 == Zero))
+14188,14195c14193,14194
+<                     If ((Arg0 == Zero))
+<                     {
+<                         Return (ACWA) /* External reference */
+<                     }
+<                     Else
+<                     {
+<                         Return (DCWA) /* External reference */
+<                     }
+---
+>                     ACWA = Arg1
+>                     WTTR |= One /* \_SB_.PC00.AWAC.WTTR */
+14196a14196,14202
+>                 Else
+>                 {
+>                     DCWA = Arg1
+>                     WTTR |= 0x02 /* \_SB_.PC00.AWAC.WTTR */
+>                 }
+> 
+>                 Return (Zero)
+14197a14204,14227
+> 
+>             Method (_TIP, 1, NotSerialized)  // _TIP: Expired Timer Wake Policy
+>             {
+>                 If ((Arg0 == Zero))
+>                 {
+>                     Return (ACET) /* External reference */
+>                 }
+>                 Else
+>                 {
+>                     Return (DCET) /* External reference */
+>                 }
+>             }
+> 
+>             Method (_TIV, 1, NotSerialized)  // _TIV: Timer Values
+>             {
+>                 If ((Arg0 == Zero))
+>                 {
+>                     Return (ACWA) /* External reference */
+>                 }
+>                 Else
+>                 {
+>                     Return (DCWA) /* External reference */
+>                 }
+>             }
+14273c14303
+<         If ((PCHA == Zero))
+---
+>         Scope (^PC00)
+14274a14305
+>             Noop
+15521c15552
+<         If ((PCHS != 0x04))
+---
+>         Scope (^PC00)
+15522a15554,15556
+>             Noop
+>             Noop
+>             Noop
+15847c15881
+<     If ((PCHS != 0x04))
+---
+>     Scope (\)
+15848a15883,15888
+>         Noop
+>         Noop
+>         Noop
+>         Noop
+>         Noop
+>         Noop
+16405c16445
+<                     If (CondRefOf (PU2C))
+---
+>                     Scope (^RHUB)
+16407c16447,16449
+<                         If ((One <= PU2C))
+---
+>                         Noop
+>                         Noop
+>                         Scope (^RHUB)
+16408a16451,16452
+>                             Noop
+>                             Noop
+16415c16459
+<                         If ((0x02 <= PU2C))
+---
+>                         Scope (^RHUB)
+16416a16461,16463
+>                             Noop
+>                             Noop
+>                             Noop
+16423c16470
+<                         If ((0x03 <= PU2C))
+---
+>                         Scope (^RHUB)
+16424a16472,16474
+>                             Noop
+>                             Noop
+>                             Noop
+16516c16566
+<                         If ((0x04 <= PU2C))
+---
+>                         Scope (^RHUB)
+16517a16568,16570
+>                             Noop
+>                             Noop
+>                             Noop
+16524c16577
+<                         If ((0x05 <= PU2C))
+---
+>                         Scope (^RHUB)
+16525a16579,16581
+>                             Noop
+>                             Noop
+>                             Noop
+16617c16673
+<                         If ((0x06 <= PU2C))
+---
+>                         Scope (^RHUB)
+16618a16675,16677
+>                             Noop
+>                             Noop
+>                             Noop
+16625c16684
+<                         If ((0x07 <= PU2C))
+---
+>                         Scope (^RHUB)
+16626a16686,16688
+>                             Noop
+>                             Noop
+>                             Noop
+16633c16695
+<                         If ((0x08 <= PU2C))
+---
+>                         Scope (^RHUB)
+16634a16697,16699
+>                             Noop
+>                             Noop
+>                             Noop
+16641c16706
+<                         If ((0x09 <= PU2C))
+---
+>                         Scope (^RHUB)
+16642a16708,16710
+>                             Noop
+>                             Noop
+>                             Noop
+16649c16717
+<                         If ((0x0A <= PU2C))
+---
+>                         Scope (^RHUB)
+16650a16719,16721
+>                             Noop
+>                             Noop
+>                             Noop
+16706c16777
+<                     If (CondRefOf (PU3C))
+---
+>                     Scope (^RHUB)
+16708c16779,16781
+<                         If ((One <= PU3C))
+---
+>                         Noop
+>                         Noop
+>                         Scope (^RHUB)
+16709a16783,16784
+>                             Noop
+>                             Noop
+16719c16794
+<                         If ((0x02 <= PU3C))
+---
+>                         Scope (^RHUB)
+16720a16796,16798
+>                             Noop
+>                             Noop
+>                             Noop
+17723c17801
+<     If ((PCHS != 0x04))
+---
+>     Scope (\)
+17724a17803,17808
+>         Noop
+>         Noop
+>         Noop
+>         Noop
+>         Noop
+>         Noop
+18957c19041
+<             If ((CRFP == One))
+---
+>             Scope (^PC00)
+18959c19043,19044
+<                 If ((CWFC == One))
+---
+>                 Noop
+>                 Scope (^PC00)
+18960a19046
+>                     Noop
+19036c19122
+<                             Method (_STA, 0, NotSerialized)  // _STA: Status
+---
+>                             Method (XSTA, 0, NotSerialized)
+22300c22386
+<                     If (CondRefOf (PU2C))
+---
+>                     Scope (^RHUB)
+22302c22388,22390
+<                         If ((One <= PU2C))
+---
+>                         Noop
+>                         Noop
+>                         Scope (^RHUB)
+22303a22392,22393
+>                             Noop
+>                             Noop
+22310c22400
+<                         If ((0x02 <= PU2C))
+---
+>                         Scope (^RHUB)
+22311a22402,22404
+>                             Noop
+>                             Noop
+>                             Noop
+22318c22411
+<                         If ((0x03 <= PU2C))
+---
+>                         Scope (^RHUB)
+22319a22413,22415
+>                             Noop
+>                             Noop
+>                             Noop
+22411c22507
+<                         If ((0x04 <= PU2C))
+---
+>                         Scope (^RHUB)
+22412a22509,22511
+>                             Noop
+>                             Noop
+>                             Noop
+22419c22518
+<                         If ((0x05 <= PU2C))
+---
+>                         Scope (^RHUB)
+22420a22520,22522
+>                             Noop
+>                             Noop
+>                             Noop
+22512c22614
+<                         If ((0x06 <= PU2C))
+---
+>                         Scope (^RHUB)
+22513a22616,22618
+>                             Noop
+>                             Noop
+>                             Noop
+22520c22625
+<                         If ((0x07 <= PU2C))
+---
+>                         Scope (^RHUB)
+22521a22627,22629
+>                             Noop
+>                             Noop
+>                             Noop
+22528c22636
+<                         If ((0x08 <= PU2C))
+---
+>                         Scope (^RHUB)
+22529a22638,22640
+>                             Noop
+>                             Noop
+>                             Noop
+22536c22647
+<                         If ((0x09 <= PU2C))
+---
+>                         Scope (^RHUB)
+22537a22649,22651
+>                             Noop
+>                             Noop
+>                             Noop
+22544c22658
+<                         If ((0x0A <= PU2C))
+---
+>                         Scope (^RHUB)
+22545a22660,22662
+>                             Noop
+>                             Noop
+>                             Noop
+22601c22718
+<                     If (CondRefOf (PU3C))
+---
+>                     Scope (^RHUB)
+22603c22720,22722
+<                         If ((One <= PU3C))
+---
+>                         Noop
+>                         Noop
+>                         Scope (^RHUB)
+22604a22724,22725
+>                             Noop
+>                             Noop
+22614c22735
+<                         If ((0x02 <= PU3C))
+---
+>                         Scope (^RHUB)
+22615a22737,22739
+>                             Noop
+>                             Noop
+>                             Noop
+38781c38905
+<                             Method (_STA, 0, NotSerialized)  // _STA: Status
+---
+>                             Method (XSTA, 0, NotSerialized)
+48144,48146c48268
+<                 ITLB ()
+<                 SBTN (Local0, 0x81)
+<                 PRIT ()
+---
+>                 XTLB (SBTN (Local0, 0x81), XPRI ())
+51205c51327
+<             Name (_CRS, ResourceTemplate ()  // _CRS: Current Resource Settings
+---
+>             Name (XCRS, ResourceTemplate ()
+52021c52143
+<             If (CondRefOf (\_OSI))
+---
+>             If (CondRefOf (\XOSI))
+52023c52145
+<                 If (_OSI ("Windows 2001"))
+---
+>                 If (XOSI ("Windows 2001"))
+52028c52150
+<                 If (_OSI ("Windows 2001 SP1"))
+---
+>                 If (XOSI ("Windows 2001 SP1"))
+52033c52155
+<                 If (_OSI ("Windows 2001 SP2"))
+---
+>                 If (XOSI ("Windows 2001 SP2"))
+52038c52160
+<                 If (_OSI ("Windows 2001.1"))
+---
+>                 If (XOSI ("Windows 2001.1"))
+52043c52165
+<                 If (_OSI ("Windows 2006"))
+---
+>                 If (XOSI ("Windows 2006"))
+52048c52170
+<                 If (_OSI ("Windows 2009"))
+---
+>                 If (XOSI ("Windows 2009"))
+52053c52175
+<                 If (_OSI ("Windows 2012"))
+---
+>                 If (XOSI ("Windows 2012"))
+52058c52180
+<                 If (_OSI ("Windows 2013"))
+---
+>                 If (XOSI ("Windows 2013"))
+52063c52185
+<                 If (_OSI ("Windows 2015"))
+---
+>                 If (XOSI ("Windows 2015"))
+52869c52991
+<                 If (_OSI ("Processor Aggregator Device"))
+---
+>                 If (XOSI ("Processor Aggregator Device"))
+54041c54163
+<         If (CondRefOf (GP1E))
+---
+>         Scope (\_GPE)
+54043c54165,54167
+<             If ((GP1E != Zero))
+---
+>             Noop
+>             Noop
+>             Scope (\_GPE)
+54045c54169,54171
+<                 Method (_LC7, 0, Serialized)  // _Lxx: Level-Triggered GPE, xx=0x00-0xFF
+---
+>                 Noop
+>                 Noop
+>                 Method (XLC7, 0, Serialized)
+54053c54179
+<         If (CondRefOf (GP1E))
+---
+>         Scope (\_GPE)
+54055c54181,54183
+<             If ((GP1E != Zero))
+---
+>             Noop
+>             Noop
+>             Scope (\_GPE)
+54057c54185,54187
+<                 Method (_LA7, 0, NotSerialized)  // _Lxx: Level-Triggered GPE, xx=0x00-0xFF
+---
+>                 Noop
+>                 Noop
+>                 Method (XLA7, 0, NotSerialized)
+58498c58628
+<     If ((PCHA == Zero))
+---
+>     Scope (\)
+58499a58630,58633
+>         Noop
+>         Noop
+>         Noop
+>         Noop
+70168c70302
+<     If ((PCHA == Zero))
+---
+>     Scope (\)
+70169a70304,70307
+>         Noop
+>         Noop
+>         Noop
+>         Noop

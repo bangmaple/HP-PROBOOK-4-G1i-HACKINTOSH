@@ -1,0 +1,114 @@
+--- kexts/NVRM/accel/nvrm-accel.cpp
++++ kexts/NVRM/accel/nvrm-accel.cpp
+@@ -729,6 +729,11 @@
+ static int gGsPowerMw = -1;                  // last PP1 power, mW, -1 = none yet
+ static bool gGsRc6Moved;                     // the RC6 counter has advanced at least once (else RC6 is off: no %)
+ static SInt64 gGsReads, gGsRoundTripFail;
++// GS2 (patch 12): idle clock and GPU memory for iStat Menus
++static int gGsLastAct;                       // last non-zero CAGF (MHz): the clock the GT runs at when it is awake
++static int gGsRpnMhz;                        // MTL_RP_STATE_CAP (0x138000) bits 24:16 x 50/3 (RPn), 0 if implausible
++static int gGsShownMhz;                      // last "Core Clock(MHz)" published (status only)
++static uint64_t gGsMemUsed, gGsMemBudget;    // last vramUsedBytes / budget published (status only)
+ 
+ static inline uint64_t gsRdmsr(uint32_t msr)
+ {
+@@ -756,7 +761,22 @@
+     const uint32_t v = gsGtRd(0xc60);
+     if (v == 0xFFFFFFFFu) return -1;
+     return (int)(((v & 0x1FF) * 50 + 1) / 3);
++}
++// GS2: "Core Clock(MHz)" when the sample lands in RC6 (CAGF reads 0 there and iStat drops 0): the last clock the GT
++// ran at if it was awake during the interval (utilization > 0), else RPn, the floor of the GT's frequency range.
++static int gsShownMhz(int act, int util)
++{
++    if (act > 0) { gGsLastAct = act; return act; }
++    if (act < 0) return -1;
++    if (util > 0 && gGsLastAct > 0) return gGsLastAct;
++    if (gGsRpnMhz > 0) return gGsRpnMhz;
++    return gGsLastAct;
+ }
++static uint64_t gsDictU64(OSDictionary *d, const char *k)
++{
++    OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject(k)) : nullptr;
++    return n ? n->unsigned64BitValue() : 0;
++}
+ static int gsGpuTemp(const char **src)
+ {
+     if (gGsMch) {
+@@ -854,7 +874,25 @@
+         if (OSNumber *n = OSNumber::withNumber((unsigned long long)(v < 0 ? 0 : v), 32)) { d->setObject(k, n); n->release(); }
+     };
+     if (util >= 0) put("Device Utilization %", util > 100 ? 100 : util);
+-    if (act >= 0) put("Core Clock(MHz)", act);
++    IOLockLock(gGsLock);
++    const int shown = gsShownMhz(act, util);
++    gGsShownMhz = shown;
++    IOLockUnlock(gGsLock);
++    if (shown > 0) put("Core Clock(MHz)", shown);
++    // GS2: GPU memory.  iStat 7.50 (BBRStatisticsGPU processDeviceMemoryUsage:stats:) takes used = gartUsedBytes, or
++    // vramUsedBytes when that is 0, and divides by the device's memory size (the GPU IOPCIDevice's VRAM,totalMB).
++    // This accelerator's own accounting is the family's inUseVidMemoryBytes + inUseSysMemoryBytes (resources it backs);
++    // the budget is the family's gartSizeBytes.  gart* keys are left as the family wrote them.
++    const uint64_t used = gsDictU64(d, "inUseVidMemoryBytes") + gsDictU64(d, "inUseSysMemoryBytes");
++    const uint64_t budget = gsDictU64(d, "gartSizeBytes");
++    auto put64 = [d](const char *k, uint64_t v) {
++        if (OSNumber *n = OSNumber::withNumber((unsigned long long)v, 64)) { d->setObject(k, n); n->release(); }
++    };
++    if (used) {
++        put64("vramUsedBytes", used);
++        if (budget > used) put64("vramFreeBytes", budget - used);
++    }
++    gGsMemUsed = used; gGsMemBudget = budget;
+     if (temp > 0 && temp < 125) put("Temperature(C)", temp);
+     if (pmw >= 0 && pmw < 200000) put("Total Power(W)", (pmw + 500) / 1000);
+ }
+@@ -888,7 +926,7 @@
+ 
+ static int gsStatusText SYSCTL_HANDLER_ARGS
+ {
+-    char b[512];
++    char b[768];
+     const char *src = "";
+     if (!gGsLock) {
+         snprintf(b, sizeof b, "GS1 not installed (boot-arg -xegfxaccelnosensors, or the accelerator did not start)");
+@@ -903,9 +941,11 @@
+     if (gGsMch) { pkgM = (int)(gGsMch[0x978 / 4] & 0xFF); pp0 = (int)(gGsMch[0x97C / 4] & 0xFF); pp1 = (int)(gGsMch[0x980 / 4] & 0xFF); }
+     snprintf(b, sizeof b, "GS1 enable %d wrapped %d reads %lld roundtrip_fail %lld | clock %d MHz (0xc60) | util %d %% "
+              "(rc6 0x%08x moved %d) | temp %d C from %s; msr package %d C tjmax %u | mchbar state %d (boot: unit 0x%x pkg %u "
+-             "msr %u pp1 %u) now pkg %d pp0 %d pp1 %d | pp1 power %d mW",
++             "msr %u pp1 %u) now pkg %d pp0 %d pp1 %d | pp1 power %d mW | GS2 clock shown %d (last awake %d, rpn %d) "
++             "| mem vramUsedBytes %llu budget %llu",
+              gGsEnable, gGsMine ? 1 : 0, gGsReads, gGsRoundTripFail, act, util, rc6, moved ? 1 : 0, temp, src, pkg,
+-             gsTjMax(), gGsMchState, gGsMchUnit0, gGsMchPkg0, gGsMsrPkg0, gGsMchPp10, pkgM, pp0, pp1, pmw);
++             gsTjMax(), gGsMchState, gGsMchUnit0, gGsMchPkg0, gGsMsrPkg0, gGsMchPp10, pkgM, pp0, pp1, pmw,
++             gGsShownMhz, gGsLastAct, gGsRpnMhz, gGsMemUsed, gGsMemBudget);
+     return SYSCTL_OUT(req, b, strlen(b) + 1);
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xegfxaccel_gpu_sensors_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
+@@ -923,6 +963,13 @@
+     gGsLock = IOLockAlloc();
+     if (!gGsLock) return;
+     gsMchbarSetup(gpu);
++    {   // GS2: RPn from MTL_RP_STATE_CAP (render GT, no forcewake: same range as 0x138108); used only for the idle clock
++        const uint32_t cap = gsGtRd(0x138000);
++        const int rpn = cap == 0xFFFFFFFFu ? 0 : (int)((((cap >> 16) & 0x1FF) * 50 + 1) / 3);
++        gGsRpnMhz = (rpn >= 100 && rpn <= 3000) ? rpn : 0;
++        ALOG("XeGfxAccel GS2: RP_STATE_CAP 0x%08x -> RPn %d MHz (idle clock floor), GPU memory keys vramUsedBytes/vramFreeBytes",
++             cap, gGsRpnMhz);
++    }
+     OSSerializer *mine = OSSerializer::forTarget(nullptr, &gsSerialize, nullptr);
+     if (!mine) { ALOG("XeGfxAccel GS1: OSSerializer::forTarget failed"); return; }
+     orig->retain(); gGsOrig = orig;              // kept for the boot: a reader may still hold our serializer
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.3</string>
+-	<key>CFBundleVersion</key><string>0.1.3</string>
++	<key>CFBundleShortVersionString</key><string>0.1.4</string>
++	<key>CFBundleVersion</key><string>0.1.4</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

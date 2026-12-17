@@ -1,0 +1,109 @@
+--- a/gpu/xkpi/src/i915/xg_display_hook.c
++++ b/gpu/xkpi/src/i915/xg_display_hook.c
+@@ -1460,6 +1460,7 @@
+ static struct xg_x3_inst	*gXgX3C = &gXgX3Inst[0];
+ static unsigned int		 gXgX3NInst = 1;	/* X4: 2 at ext=3 with pipe C free */
+ static int			 gXgX3Multi;
++static int			 gXgX3Cold;	/* X6: X3 came up with no external display at boot */
+ static struct intel_connector	*gXgX3Cand[XG_X3_MAX_CAND];	/* X4: every external connector the setup kept */
+ static unsigned int		 gXgX3NCand;
+ #define gXgExtCrtc		(gXgX3C->crtc)
+@@ -3979,7 +3980,7 @@
+ 	}
+ 	if (conn != NULL && (enc = intel_attached_encoder(conn)) != NULL && intel_digital_port_connected(enc))
+ 		cand = conn;
+-	for (i = 0; cand == NULL && gXgX3Multi && i < gXgX3NCand; i++) {
++	for (i = 0; cand == NULL && (gXgX3Multi || conn == NULL) && i < gXgX3NCand; i++) {	/* X6: never bound */
+ 		struct intel_connector *c = gXgX3Cand[i];
+ 
+ 		if (c == conn || xg_x3_conn_taken(gXgX3C, c))
+@@ -4086,7 +4087,7 @@
+ 	unsigned int i;
+ 
+ 	(void)w;
+-	if (display == NULL || gXgX3Inst[0].crtc == NULL || gXgX3Inst[0].conn == NULL || !READ_ONCE(gXgX3On))
++	if (display == NULL || gXgX3Inst[0].crtc == NULL || !READ_ONCE(gXgX3On))	/* X6: conn may still be NULL */
+ 		return;		/* the X3 watchdog fell back to the mirror, or X3 never came up: stop polling */
+ 	if (xg_i915_pm_is_suspended()) {
+ 		/*
+@@ -4182,13 +4183,13 @@
+  * pipe C to the first external connector that turns live and is not pipe B's.
+  */
+ static int
+-xg_x3_idle_setup(struct intel_display *display, struct intel_crtc *crtc)
++xg_x3_idle_setup(struct intel_display *display, unsigned int idx, struct intel_crtc *crtc)
+ {
+ 	static const int t[2][9] = {
+ 		{ 594000, 3840, 4016, 4104, 4400, 2160, 2168, 2178, 2250 },
+ 		{ 148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125 },
+ 	};
+-	struct xg_x3_inst *x = &gXgX3Inst[1];
++	struct xg_x3_inst *x = &gXgX3Inst[idx];
+ 	struct drm_framebuffer *fb;
+ 	char line[160];
+ 	unsigned int i;
+@@ -4228,7 +4229,7 @@
+ 		x->modecount = 0;
+ 		gXgX3C = &gXgX3Inst[0];
+ 		mutex_unlock(&gXgKmsModeLock);
+-		xg_disp_line(display, "kms: X4 pipe C idle setup failed: one extended display only");
++		xg_disp_line(display, "kms: X4 idle pipe setup failed");
+ 		return (-ENOMEM);
+ 	}
+ 	x->fb = fb;
+@@ -4239,7 +4240,7 @@
+ 	x->conn = NULL;
+ 	gXgX3C = &gXgX3Inst[0];
+ 	mutex_unlock(&gXgKmsModeLock);
+-	snprintf(line, sizeof(line), "kms: X4 pipe %c idle (no second display at boot): waits for a live external connector "
++	snprintf(line, sizeof(line), "kms: X4 pipe %c idle (no display for it at boot): waits for a live external connector "
+ 	    "(%u candidate(s))", pipe_name(crtc->pipe), gXgX3NCand);
+ 	xg_disp_line(display, line);
+ 	return (0);
+@@ -4294,7 +4295,7 @@
+ 		if (dc->connector_type != DRM_MODE_CONNECTOR_HDMIA &&
+ 		    !(level >= 2 && dc->connector_type == DRM_MODE_CONNECTOR_DisplayPort))
+ 			continue;
+-		if (gXgX3Multi && gXgX3NCand < XG_X3_MAX_CAND)
++		if (x3 && gXgX3NCand < XG_X3_MAX_CAND)	/* X6: also with one pipe (cold hotplug) */
+ 			gXgX3Cand[gXgX3NCand++] = conn;	/* X4: the hotplug poll may give it a pipe later */
+ 		if (done)
+ 			continue;
+@@ -4396,11 +4397,23 @@
+ 	}
+ 	drm_connector_list_iter_end(&it);
+ 	gXgX3C = &gXgX3Inst[0];
+-	if (gXgX3Multi && (!gXgX3On || xg_x3_idle_setup(display, crtcs[1]) != 0)) {
++	/*
++	 * X6 (cold hotplug, hardware 12-16 02:41): nothing connected at boot (or no commit worked, pipe A untouched).  With
++	 * the extended desktop on, pipe B starts idle as pipe C does (X4): its XeGfxExtFramebuffer starts offline, the
++	 * hotplug poll scans every external connector, and the first live one gets the whole X3 setup (EDID, modes, commit
++	 * with audio, ELD) at runtime.  The X3 watchdog is not armed (there was no boot display to fall back from).
++	 */
++	if (x3 && !gXgX3On && !gXgExtOn && !done && gXgX3NCand > 0 && xg_x3_idle_setup(display, 0, crtcs[0]) == 0) {
++		gXgX3On = 1;
++		gXgX3Cold = 1;
++		xg_disp_line(display, "kms: X6 cold hotplug: no external display at boot; pipe B idle, the hotplug poll will "
++		    "set it up on the first plug");
++	}
++	if (gXgX3Multi && (!gXgX3On || xg_x3_idle_setup(display, 1, crtcs[1]) != 0)) {
+ 		gXgX3Multi = 0;	/* X4: no extended display at all, or no idle instance: one pipe as before */
+ 		gXgX3NInst = 1;
+ 	}
+-	if (!done && k == 0)
++	if (!done && k == 0 && !gXgX3Cold)
+ 		xg_disp_line(display, "kms: X1 no external display mirrored (none connected at boot, or every commit refused)");
+ 	if (gXgX3On) {
+ 		xg_display_ext_nub_publish();	/* X3: the second IOFramebuffer's nub */
+@@ -4410,8 +4423,9 @@
+ 			INIT_DELAYED_WORK(&gXgX3Watch, xg_x3_watch_fn);
+ 			gXgX3WatchInit = 1;
+ 		}
+-		schedule_delayed_work(&gXgX3Watch, msecs_to_jiffies(XG_X3_WATCH_MS));
+-		if (xg_display_hotplug_level() >= 1) {	/* X3k: unplug / replug at runtime */
++		if (!gXgX3Cold)	/* X6: no boot display to fall back from */
++			schedule_delayed_work(&gXgX3Watch, msecs_to_jiffies(XG_X3_WATCH_MS));
++		if (xg_display_hotplug_level() >= 1 || gXgX3Cold) {	/* X3k: unplug / replug at runtime (X6: always when cold) */
+ 			if (!gXgX3HpInit) {
+ 				INIT_DELAYED_WORK(&gXgX3Hp, xg_x3_hp_fn);
+ 				gXgX3HpInit = 1;

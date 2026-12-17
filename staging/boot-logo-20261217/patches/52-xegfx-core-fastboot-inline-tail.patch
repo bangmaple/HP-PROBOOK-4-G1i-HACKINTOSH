@@ -1,0 +1,94 @@
+--- a/gpu/xkpi/src/i915/xg_display_hook.c
++++ b/gpu/xkpi/src/i915/xg_display_hook.c
+@@ -4586,12 +4586,12 @@
+ 	struct intel_plane *primary = to_intel_plane(crtc->base.primary);
+ 	struct drm_crtc_commit *commit = NULL;
+ 	struct drm_modeset_acquire_ctx ctx;
+-	struct drm_atomic_state *state;
++	struct drm_atomic_state *state, *hold = NULL;
+ 	struct intel_crtc_state *cs;
+ 	struct drm_plane_state *ps;
+ 	struct intel_encoder *encoder;
+ 	u64 t0 = ktime_get_ns(), t1 = 0, t2 = 0;
+-	int ret, hw = -1;
++	int ret, hw = -1, wst = -1, inl = 0;
+ 
+ 	*what = "-";
+ 	state = drm_atomic_state_alloc(display->drm);
+@@ -4609,7 +4609,12 @@
+ 	ret = drm_atomic_add_affected_planes(state, &crtc->base);
+ 	if (ret)
+ 		goto out;
+-	cs->uapi.color_mgmt_changed = true;	/* as intel_initial_commit() */
++	/*
++	 * 52: no color_mgmt_changed (intel_initial_commit sets it to load i915's default LUT).  With it, a no-modeset
++	 * commit sends its event from a drm_vblank_work (intel_crtc_needs_vblank_work) instead of arming it at
++	 * intel_pipe_update_end; the firmware's LUT is what the panel shows now anyway, and the colour path (K-colour)
++	 * programs WindowServer's gamma later.  The event then goes the way the K2 modeset's does.
++	 */
+ 	for_each_intel_encoder_mask(display->drm, encoder, cs->uapi.encoder_mask)
+ 		if (encoder->initial_fastset_check != NULL && !encoder->initial_fastset_check(encoder, cs)) {
+ 			ret = -EAGAIN;
+@@ -4636,6 +4641,7 @@
+ 	if (ret == 0) {
+ 		*what = cs->update_pipe ? "fastset" : "unchanged";
+ 		t1 = ktime_get_ns();
++		hold = drm_atomic_state_get(state);	/* 52: keeps commit_work addressable after the commit returns */
+ 		ret = drm_atomic_nonblocking_commit(state);
+ 		t2 = ktime_get_ns();
+ 		if (ret == 0 && cs->uapi.commit != NULL)
+@@ -4643,6 +4649,10 @@
+ 	}
+ out:
+ 	if (ret == -EDEADLK) {
++		if (hold != NULL) {
++			drm_atomic_state_put(hold);
++			hold = NULL;
++		}
+ 		drm_atomic_state_clear(state);
+ 		drm_modeset_backoff(&ctx);
+ 		goto retry;
+@@ -4658,21 +4668,37 @@
+ 		 * placeholder for scanout before it returns (prepare_fb: 36.9 MB shmem object, cache level + GGTT bind),
+ 		 * while the panel still shows the firmware plane; 03:40 spent the whole budget there and gave up at 152 ms.
+ 		 */
+-		if (wait_for_completion_timeout(&commit->flip_done, usecs_to_jiffies(XG_FASTBOOT_MAX_US) + 1) == 0) {
+-			hw = try_wait_for_completion(&commit->hw_done) ? 1 : 0;	/* 1: tail ran, event lost; 0: tail late */
++		/*
++		 * 52: 04:02 timed out with hw_done unset (i915 signals hw_done only after flip_done, so that alone does not
++		 * say whether the i915_flip work ever started).  After 20 ms, if commit_work is still only queued, take it
++		 * off the queue and run the commit tail here, as a blocking commit would; if it is running, keep waiting
++		 * up to the 150 ms bound.  The log says which (work state 2 = queued, 3 = running, 0 = done).
++		 */
++		if (wait_for_completion_timeout(&commit->flip_done, msecs_to_jiffies(20)) == 0 && hold != NULL) {
++			wst = atomic_read(&hold->commit_work.state);
++			if (cancel_work(&hold->commit_work)) {
++				inl = 1;
++				hold->commit_work.func(&hold->commit_work);	/* intel_atomic_commit_work: the tail */
++			}
++		}
++		if (!completion_done(&commit->flip_done) &&
++		    wait_for_completion_timeout(&commit->flip_done, usecs_to_jiffies(XG_FASTBOOT_MAX_US) + 1) == 0) {
++			hw = try_wait_for_completion(&commit->hw_done) ? 1 : 0;
+ 			complete_all(&commit->flip_done);
+ 			ret = -ETIMEDOUT;
+ 		}
+ 		drm_crtc_commit_put(commit);
+ 	}
++	if (hold != NULL)
++		drm_atomic_state_put(hold);
+ 	*us_out = (ktime_get_ns() - t0) / 1000;
+ 	if (t1 != 0) {
+ 		char line[200];
+ 
+-		snprintf(line, sizeof(line), "kms: fastboot timing: check %llu us, prepare+queue %llu us, flip_done wait %llu us%s",
+-		    (unsigned long long)((t1 - t0) / 1000), (unsigned long long)((t2 - t1) / 1000),
+-		    (unsigned long long)((ktime_get_ns() - t2) / 1000),
+-		    hw < 0 ? "" : hw ? " (hw_done yes: the vblank event never came)" : " (hw_done no: the commit tail had not run)");
++		snprintf(line, sizeof(line), "kms: fastboot timing: check %llu us, prepare+queue %llu us, flip_done wait %llu us; "
++		    "work state at 20 ms %d%s%s", (unsigned long long)((t1 - t0) / 1000), (unsigned long long)((t2 - t1) / 1000),
++		    (unsigned long long)((ktime_get_ns() - t2) / 1000), wst, inl ? ", tail run inline" : "",
++		    hw < 0 ? "" : hw ? "; hw_done yes" : "; hw_done no");
+ 		xg_disp_line(display, line);
+ 	}
+ 	return (ret);

@@ -1,0 +1,74 @@
+--- CpuTopologyRebuild.cpp.orig	2026-12-15 19:41:14
++++ CpuTopologyRebuild.cpp	2026-12-15 19:42:11
+@@ -107,6 +107,10 @@
+ static A2Mode g_mode = MODE_PERDIE;
+ static bool g_smt_spoof = true;
+ static bool g_hide_e_core = false;
++// 2.2.1 (hybrid-sched, opt-in): ctrsmt=off is honoured on CPUs without real HT (Arrow Lake).
++// Then no E/LPE core is paired as an SMT secondary: all CPUs are primaries in one pset, so XNU
++// places work on any idle CPU instead of only on P-cores. Default (no ctrsmt=off) = 2.2.0 behaviour.
++static bool g_smt_off_req = false;
+ static bool g_fix_core_count = false;
+ static bool g_targets_ok = false;
+ static bool g_validate_ran = false;
+@@ -675,8 +679,8 @@
+         g_sbuf.udec(extra_cnt); g_sbuf.ch('X');
+ 
+         if (p1_cnt == 0 && p0_cnt > 0) {
+-            // No real SMT on P-cores (Arrow Lake)
+-            g_smt_spoof = true;
++            // No real SMT on P-cores (Arrow Lake); 2.2.1: keep it off if the user asked for ctrsmt=off
++            g_smt_spoof = !g_smt_off_req;
+         } else if (p1_cnt != 0 && p1_cnt != p0_cnt) {
+             g_sbuf.str(" ABORT:ht_mismatch");
+             return;
+@@ -854,8 +858,11 @@
+             }
+             lc->caches[llc_depth] = main_llc;
+             // Attach to highest-indexed P-cores (which only got 1 E-core each on 6P+8E)
+-            uint32_t target_p = (main_p0_count - 1) - (i % main_p0_count);
+-            record_pair(lc->cpu_num, main_p0[target_p]->cpu_num);
++            // 2.2.1: with ctrsmt=off the LPE cores only join pset 0, as primaries (no pairing)
++            if (g_smt_spoof) {
++                uint32_t target_p = (main_p0_count - 1) - (i % main_p0_count);
++                record_pair(lc->cpu_num, main_p0[target_p]->cpu_num);
++            }
+         }
+         g_sbuf.str(" unify_lpe="); g_sbuf.udec(lpe_count);
+     }
+@@ -951,7 +958,9 @@
+ 
+     dump_psets(g_pbuf, "PSET_PRE", ncpus);
+ 
+-    if (g_mode != MODE_PRINTONLY && g_targets_ok && g_pair_count > 0 &&
++    // 2.2.1: with ctrsmt=off (flat) run the reset even with 0 pairs, so any pairing XNU derived on
++    // its own (interleaved APIC order: E-cores c2..c9 under c1) is cleared and every CPU is a primary.
++    if (g_mode != MODE_PRINTONLY && g_targets_ok && (g_pair_count > 0 || g_smt_off_req) &&
+         is_kern_ptr(g_processor_array) && g_processor_set_primary) {
+         // Reset processor_primary / processor_secondary / is_SMT / primary_map on all CPUs
+         // (Safe: single-threaded on CPU 0 right after cpu_topology_sort, before any AP boots)
+@@ -1242,6 +1251,7 @@
+     } else if (strstr(ctrsmt, "off")) {
+         g_smt_spoof = false;
+         g_hide_e_core = false;
++        g_smt_off_req = true;
+     }
+ 
+     if (checkKernelArgument("-ctrfixcnt")) {
+@@ -1267,6 +1277,7 @@
+         default:             g_sbuf.str("perdie");    break;
+     }
+     g_sbuf.str(" hide_e="); g_sbuf.udec(g_hide_e_core ? 1 : 0);
++    g_sbuf.str(" flat="); g_sbuf.udec(g_smt_off_req ? 1 : 0);
+     g_sbuf.str(" fixcnt="); g_sbuf.udec(g_fix_core_count ? 1 : 0);
+ 
+     static char ctra2_hwp[32] = "off";
+@@ -1321,7 +1332,7 @@
+             }
+         }
+ 
+-        setProperty("VersionInfo", "A2-2.2.0-hwp-2026-12-08");
++        setProperty("VersionInfo", "A2-2.2.1-hwp-flat-2026-12-15");
+         setProperty("A2Status", g_status_buf);
+         return this;
+     }

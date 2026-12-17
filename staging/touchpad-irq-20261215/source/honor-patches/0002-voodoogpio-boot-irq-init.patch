@@ -1,0 +1,150 @@
+--- a/VoodooGPIO/VoodooGPIOIntel.cpp	2026-12-07 20:27:19
++++ b/VoodooGPIO/VoodooGPIOIntel.cpp	2026-12-07 20:27:19
+@@ -487,6 +487,24 @@
+         base = community->regs + community->hostown_offset;
+         for (unsigned int gpp = 0; gpp < community->ngpps; gpp++)
+             communityContexts[i].hostown[gpp] = readl(base + gpp * 4);
++    }
++}
++
++static inline void vg_put_ch(char *buf, size_t cap, size_t *pos, char ch) {
++    if (*pos + 1 < cap) buf[(*pos)++] = ch;
++}
++static inline void vg_put_str(char *buf, size_t cap, size_t *pos, const char *s) {
++    while (*s) vg_put_ch(buf, cap, pos, *s++);
++}
++static inline void vg_put_hex(char *buf, size_t cap, size_t *pos, UInt32 v) {
++    static const char hd[] = "0123456789abcdef";
++    int started = 0;
++    for (int sh = 28; sh >= 0; sh -= 4) {
++        unsigned d = (v >> sh) & 0xfU;
++        if (d || started || sh == 0) {
++            vg_put_ch(buf, cap, pos, hd[d]);
++            started = 1;
++        }
+     }
+ }
+ 
+@@ -494,6 +512,8 @@
+     for (size_t i = 0; i < ncommunities; i++) {
+         struct intel_community *community = &communities[i];
+         IOVirtualAddress base = community->regs;
++        if (!base)
++            continue;
+ 
+         for (unsigned gpp = 0; gpp < community->ngpps; gpp++) {
+             /* Mask and clear all interrupts */
+@@ -725,7 +745,35 @@
+     if (!registered_pin_list) {
+         stop(provider);
+         return false;
++    }
++
++    {
++        static char diag[512];
++        size_t pos = 0;
++        for (size_t i = 0; i < ncommunities; i++) {
++            struct intel_community *c = &communities[i];
++            if (!c->regs) continue;
++            for (unsigned gpp = 0; gpp < c->ngpps; gpp++) {
++                UInt32 ie = readl(c->regs + c->ie_offset + gpp * 4);
++                UInt32 is = readl(c->regs + intel_is_offset(c) + gpp * 4);
++                if (ie || is) {
++                    if (pos) vg_put_ch(diag, sizeof(diag), &pos, ' ');
++                    vg_put_ch(diag, sizeof(diag), &pos, 'c');
++                    vg_put_hex(diag, sizeof(diag), &pos, (UInt32)i);
++                    vg_put_ch(diag, sizeof(diag), &pos, 'g');
++                    vg_put_hex(diag, sizeof(diag), &pos, (UInt32)gpp);
++                    vg_put_ch(diag, sizeof(diag), &pos, '=');
++                    vg_put_hex(diag, sizeof(diag), &pos, ie);
++                    vg_put_ch(diag, sizeof(diag), &pos, '/');
++                    vg_put_hex(diag, sizeof(diag), &pos, is);
++                }
++            }
++        }
++        diag[pos] = '\0';
++        setProperty("BootPreInitIEIS", pos ? diag : "clean");
+     }
++    /* Match Linux pinctrl-intel intel_gpio_irq_init_hw(): mask & clear stale firmware GPI_IE/GPI_IS */
++    intel_gpio_irq_init();
+ 
+     intel_pinctrl_pm_init();
+ 
+@@ -935,6 +983,24 @@
+     IOLog("%s::Registering hardware pin 0x%02X for GPIO IRQ pin 0x%02X (padcfg0=0x%08x hostown=0x%08x host_owned=%d locked=0x%x)\n",
+           getName(), hw_pin, pin, padcfg0_val, hostown_val,
+           intel_pad_owned_by_host(hw_pin) ? 1 : 0, intel_pad_locked(hw_pin));
++    {
++        static char pdiag[160];
++        size_t pos = 0;
++        vg_put_str(pdiag, sizeof(pdiag), &pos, "pin=");
++        vg_put_hex(pdiag, sizeof(pdiag), &pos, (UInt32)pin);
++        vg_put_str(pdiag, sizeof(pdiag), &pos, " hw=");
++        vg_put_hex(pdiag, sizeof(pdiag), &pos, (UInt32)hw_pin);
++        vg_put_str(pdiag, sizeof(pdiag), &pos, " cfg0=");
++        vg_put_hex(pdiag, sizeof(pdiag), &pos, padcfg0_val);
++        vg_put_str(pdiag, sizeof(pdiag), &pos, " hown=");
++        vg_put_hex(pdiag, sizeof(pdiag), &pos, hostown_val);
++        vg_put_str(pdiag, sizeof(pdiag), &pos, " own=");
++        vg_put_hex(pdiag, sizeof(pdiag), &pos, intel_pad_owned_by_host(hw_pin) ? 1U : 0U);
++        vg_put_str(pdiag, sizeof(pdiag), &pos, " lck=");
++        vg_put_hex(pdiag, sizeof(pdiag), &pos, (UInt32)intel_pad_locked(hw_pin));
++        pdiag[pos] = '\0';
++        setProperty("RegisteredPinDiag", pdiag);
++    }
+ 
+     unsigned communityidx = hw_pin - community->pin_base;
+ 
+@@ -1046,9 +1112,50 @@
+ }
+ 
+ void VoodooGPIOIntel::InterruptOccurred(void *refCon, IOService *nub, int source) {
+-    for (int i = 0; i < registered_pin_list->getCount(); i++) {
++    bool any_registered_pending = false;
++    unsigned int reg_count = registered_pin_list->getCount();
++    for (unsigned int i = 0; i < reg_count; i++) {
+         if (OSNumber* registered_pin = OSDynamicCast(OSNumber, registered_pin_list->getObject(i))) {
+-            intel_gpio_pin_irq_handler(registered_pin->unsigned32BitValue());
++            unsigned hw_pin = registered_pin->unsigned32BitValue();
++            intel_community *c = intel_get_community(hw_pin);
++            intel_padgroup *pg = c ? intel_community_get_padgroup(c, hw_pin) : NULL;
++            if (c && c->regs && pg) {
++                UInt32 pend = readl(c->regs + intel_is_offset(c) + pg->reg_num * 4);
++                UInt32 en = readl(c->regs + c->ie_offset + pg->reg_num * 4);
++                if ((pend & en) & static_cast<UInt32>(BIT(hw_pin - pg->base))) {
++                    any_registered_pending = true;
++                }
++            }
++            intel_gpio_pin_irq_handler(hw_pin);
+         }
+     }
++    if (!any_registered_pending) {
++        for (size_t ci = 0; ci < ncommunities; ci++) {
++            struct intel_community *c = &communities[ci];
++            if (!c->regs) continue;
++            for (unsigned gpp = 0; gpp < c->ngpps; gpp++) {
++                const struct intel_padgroup *pg = &c->gpps[gpp];
++                UInt32 ie_addr_off = c->ie_offset + pg->reg_num * 4;
++                UInt32 is_addr_off = intel_is_offset(c) + pg->reg_num * 4;
++                UInt32 en = readl(c->regs + ie_addr_off);
++                UInt32 pend = readl(c->regs + is_addr_off);
++                UInt32 stray = pend & en;
++                if (!stray) continue;
++                UInt32 keep = 0;
++                for (unsigned int ri = 0; ri < reg_count; ri++) {
++                    if (OSNumber *rn = OSDynamicCast(OSNumber, registered_pin_list->getObject(ri))) {
++                        unsigned hp = rn->unsigned32BitValue();
++                        if (hp >= pg->base && hp < pg->base + pg->size) {
++                            keep |= static_cast<UInt32>(BIT(hp - pg->base));
++                        }
++                    }
++                }
++                stray &= ~keep;
++                if (stray) {
++                    writel(en & ~stray, c->regs + ie_addr_off);
++                    writel(stray, c->regs + is_addr_off);
++                }
++            }
++        }
++    }
+ }

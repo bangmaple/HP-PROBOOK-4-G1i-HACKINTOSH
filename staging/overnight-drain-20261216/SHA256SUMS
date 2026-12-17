@@ -1,0 +1,4 @@
+2e6c71b7f52ee262032e0a69c2b64b2c02dd8c06c2a4917e751edd7ece178305  lowbatt-guard/install.sh
+2a8a717590a3533d55c569287256b2d5a55a4193bbaa8c033a0fc2b53540c06e  lowbatt-guard/local.hackintosh.lowbatt-guard.plist
+924570dd0650b8c562c938a2e89f9febf2abfa38c820974ca08ede51f7f8d22e  lowbatt-guard/lowbatt-guard.sh
+2e0749d93275fc4716c023cc3a363eb4ed39c7eb0cba69652d38ba59f2e801a4  lowbatt-guard/rollback.sh

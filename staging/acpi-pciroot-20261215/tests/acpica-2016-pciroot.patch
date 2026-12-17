@@ -1,0 +1,51 @@
+diff -ru acpi-errfix/acpica-2016/source/components/events/evrgnini.c pciroot-errfix/acpica-2016/source/components/events/evrgnini.c
+--- acpi-errfix/acpica-2016/source/components/events/evrgnini.c	2026-12-15 14:36:59
++++ pciroot-errfix/acpica-2016/source/components/events/evrgnini.c	2026-12-15 16:25:11
+@@ -117,6 +117,7 @@
+ #include "accommon.h"
+ #include "acevents.h"
+ #include "acnamesp.h"
++#include <stdlib.h>
+ 
+ #define _COMPONENT          ACPI_EVENTS
+         ACPI_MODULE_NAME    ("evrgnini")
+@@ -319,6 +320,13 @@
+             {
+                 /* Install a handler for this PCI root bridge */
+ 
++                if (getenv ("AE_TRACE_PCIROOT"))
++                {
++                    AcpiOsPrintf ("PCIROOT-TRACE: region [%4.4s] parent [%4.4s] root [%4.4s] root type %u\n",
++                        AcpiUtGetNodeName (RegionObj->Region.Node),
++                        AcpiUtGetNodeName (ParentNode),
++                        AcpiUtGetNodeName (PciRootNode), PciRootNode->Type);
++                }
+                 Status = AcpiInstallAddressSpaceHandler (
+                     (ACPI_HANDLE) PciRootNode,
+                     ACPI_ADR_SPACE_PCI_CONFIG,
+diff -ru acpi-errfix/acpica-2016/source/tools/acpiexec/aeregion.c pciroot-errfix/acpica-2016/source/tools/acpiexec/aeregion.c
+--- acpi-errfix/acpica-2016/source/tools/acpiexec/aeregion.c	2026-12-15 14:36:59
++++ pciroot-errfix/acpica-2016/source/tools/acpiexec/aeregion.c	2026-12-15 16:21:50
+@@ -114,6 +114,7 @@
+  *****************************************************************************/
+ 
+ #include "aecommon.h"
++#include <stdlib.h>
+ 
+ #define _COMPONENT          ACPI_TOOLS
+         ACPI_MODULE_NAME    ("aeregion")
+@@ -248,6 +249,14 @@
+      */
+     for (i = 0; i < ACPI_ARRAY_LENGTH (DefaultSpaceIdList); i++)
+     {
++        /* AE_APPLE_PCIDEF=1: keep ACPICA's default PCI_Config handler at the
++         * root (as AppleACPIPlatform does) instead of the acpiexec override */
++        if (DefaultSpaceIdList[i] == ACPI_ADR_SPACE_PCI_CONFIG &&
++            getenv ("AE_APPLE_PCIDEF") && getenv ("AE_APPLE_PCIDEF")[0] == '1')
++        {
++            continue;
++        }
++
+         /* Install handler at the root object */
+ 
+         Status = AcpiInstallAddressSpaceHandler (ACPI_ROOT_OBJECT,

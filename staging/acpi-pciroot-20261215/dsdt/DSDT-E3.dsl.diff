@@ -1,0 +1,19 @@
+8c8
+<  * Disassembly of dsdt-live.aml, Tue Dec 15 16:25:29 2026
+---
+>  * Disassembly of e3.aml, Tue Dec 15 16:28:53 2026
+14c14
+<  *     Checksum         0x99
+---
+>  *     Checksum         0x47
+19201c19201
+<             If (CRFP == One)
+---
+>             Scope (^PC00)
+19203c19203,19204
+<                 If (CWFC == One)
+---
+>                 Noop
+>                 Scope (^PC00)
+19204a19206
+>                     Noop

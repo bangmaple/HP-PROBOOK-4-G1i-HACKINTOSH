@@ -1,0 +1,56 @@
+--- a/gpu/xkpi/src/i915/xg_display_hook.c
++++ b/gpu/xkpi/src/i915/xg_display_hook.c
+@@ -264,6 +264,7 @@
+     unsigned long long *count_out, unsigned long long *age_ns_out);
+ struct intel_panel;
+ static unsigned int xg_kms_backlight_pct(const struct intel_panel *panel);
++static int gXgBlDark;	/* 55: PWM forced to 0 by XG_KMS_BACKLIGHT_OFF; cleared by the next set and at resume */
+ 
+ #define XG_KMS_TIMING_TAG		0x4b350001U
+ #define XG_KMS_TIMING_WORDS		13
+@@ -2103,14 +2104,34 @@
+ 		return (XG_KMS_ERR_UNSUPPORTED);
+ 	dev = conn->base.dev;
+ 	drm_modeset_lock(&dev->mode_config.connection_mutex, NULL);
++	/*
++	 * 55 (sleep-blank): XG_KMS_BACKLIGHT_OFF (-3) turns the backlight dark now -- PWM duty 0, level and the enable bit
++	 * kept, so the next brightness (or i915's own enable at resume) lights it again at the saved level.  Used by
++	 * XeGfxDisplay at display-off / sleep entry; intel_backlight_set_acpi() never goes below the panel minimum.
++	 */
++	if (set_percent == -3) {
++		if (panel->backlight.enabled && conn->base.state != NULL && conn->base.state->crtc != NULL) {
++			mutex_lock(&to_i915(dev)->display.backlight.lock);
++			intel_backlight_set_pwm_level(conn->base.state, intel_backlight_invert_pwm_level(conn, 0));
++			mutex_unlock(&to_i915(dev)->display.backlight.lock);
++			gXgBlDark = 1;
++			pr_info("XEGFX_DISP: kms: B3 backlight dark (PWM 0, level %u kept)\n", panel->backlight.level);
++		}
++		if (percent_out != NULL)
++			*percent_out = gXgBlDark ? 0 : xg_kms_backlight_pct(panel);
++		drm_modeset_unlock(&dev->mode_config.connection_mutex);
++		return (XG_KMS_OK);
++	}
+ 	if (set_percent >= 0) {
+ 		if (set_percent > 100)
+ 			set_percent = 100;
+ 		/* HP: macOS re-sends the same brightness at every AC/battery switch; skip the PWM rewrite when unchanged */
+-		if (panel->backlight.enabled && (unsigned int)set_percent == xg_kms_backlight_pct(panel))
+-			set_percent = -2;
+-		else
++		if (panel->backlight.enabled && !gXgBlDark && (unsigned int)set_percent == xg_kms_backlight_pct(panel))
++			set_percent = -2;
++		else {
+ 			intel_backlight_set_acpi(conn->base.state, (u32)set_percent, 100);
++			gXgBlDark = 0;
++		}
+ 	}
+ 	if (percent_out != NULL)
+ 		*percent_out = xg_kms_backlight_pct(panel);
+@@ -3128,6 +3149,7 @@
+ {
+ 	struct intel_display *display = gXgKmsDisplay;
+ 
++	gXgBlDark = 0;	/* 55: i915's resume enabled the backlight at its saved level (called at every resume) */
+ 	if (display == NULL || !gXgAudioPowered)
+ 		return;
+ 	if (gXgAudioReleased) {

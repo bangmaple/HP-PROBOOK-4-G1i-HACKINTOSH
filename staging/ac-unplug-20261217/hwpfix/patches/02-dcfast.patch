@@ -1,0 +1,159 @@
+--- x/ThinkBookHWPFix.cpp	2026-12-17 01:37:50
++++ x/ThinkBookHWPFix.cpp	2026-12-17 01:37:50
+@@ -912,6 +912,15 @@
+     const uint64_t half = (which == 1) ? (cur & 0xFFFFULL) : ((cur >> 32) & 0xFFFFULL);
+     return half == ((((static_cast<uint64_t>(val) << unit) & 0x7FFFULL)) | 0x8000ULL);
+ }
++// MMIO PL1/PL2 targets: each field is written only if it differs, and only that field changes (raise-only when the
++// firmware lowered it; never a transient lower value). 1.2.1: also called by the AC/DC burst (dcFastTick).
++static void mmioPlReapplyNow() {
++    const int m1 = __atomic_load_n(&gMmioPl1, __ATOMIC_RELAXED), m2 = __atomic_load_n(&gMmioPl2, __ATOMIC_RELAXED);
++    if ((m1 > 0 || m2 > 0) && __atomic_load_n(&gMmioErr, __ATOMIC_RELAXED) != 2 && mmioEnsure()) {
++        if (m2 > 0 && !mmioFieldIs(2, m2) && mmioPlWrite(2, m2) == 0) __atomic_fetch_add(&gMmioReapply, 1ULL, __ATOMIC_RELAXED);
++        if (m1 > 0 && !mmioFieldIs(1, m1) && mmioPlWrite(1, m1) == 0) __atomic_fetch_add(&gMmioReapply, 1ULL, __ATOMIC_RELAXED);
++    }
++}
+ static void plEnforce(thread_call_param_t, thread_call_param_t) {
+     __atomic_fetch_add(&gPlTicks, 1ULL, __ATOMIC_RELAXED);
+     sqRegisterOnce();   // 1.1.9: root domain exists by the first tick (20 s after start)
+@@ -919,11 +928,7 @@
+     if (__atomic_load_n(&gSysAsleep, __ATOMIC_ACQUIRE)) return;   // fired while going to sleep: re-armed on wake
+     msrPlReapplyHere();
+     tsPlTick();   // 1.2.0-hp: PL3 / AC PL4 targets
+-    const int m1 = __atomic_load_n(&gMmioPl1, __ATOMIC_RELAXED), m2 = __atomic_load_n(&gMmioPl2, __ATOMIC_RELAXED);
+-    if ((m1 > 0 || m2 > 0) && __atomic_load_n(&gMmioErr, __ATOMIC_RELAXED) != 2 && mmioEnsure()) {
+-        if (m2 > 0 && !mmioFieldIs(2, m2) && mmioPlWrite(2, m2) == 0) __atomic_fetch_add(&gMmioReapply, 1ULL, __ATOMIC_RELAXED);
+-        if (m1 > 0 && !mmioFieldIs(1, m1) && mmioPlWrite(1, m1) == 0) __atomic_fetch_add(&gMmioReapply, 1ULL, __ATOMIC_RELAXED);
+-    }
++    mmioPlReapplyNow();
+     plArm(30);
+ }
+ static void plStart() {
+@@ -1616,6 +1621,71 @@
+ }
+ 
+ // ===================================================================================================================
++// 1.2.1-hp (ac-unplug 2026-12-17): fast DC limits. Before, after an unplug the battery PL4 (dc_pl4) waited for the
++// next DC tick (15 s while on AC, 5 s only once applied) and a firmware-lowered MMIO PL1/PL2 for the next 30 s PL tick,
++// while the SMI 0xB3 had already set PL4 = 80 W. Now the ACPI AC notify (acNotify below) starts a burst: the same
++// dcTickLocked() plus the PL1/PL2 re-apply at +0, 100 ms steps to 1 s, 250 ms steps to 2 s, then 2.5 and 3 s. The SMI
++// runs at an unknown point right after the notify, and ExternalConnected turns 0 only at the next AppleSmartBattery
++// poll (~750 ms here), so the repeats catch both. All dc_pl4 guards are unchanged (battery + SoC + temperature +
++// voltage + current budget + 120 W ceiling + lock bit; nothing is written while ExternalConnected still says AC), and
++// every write is raise-only toward the target. After the burst the normal DC tick is re-armed (5 s if applied on
++// battery, else 15 s). Kill switch: boot-arg hphwp_dcfast=0 (1.2.0 timing).
++// ===================================================================================================================
++static volatile int gDcFast = 1;
++static thread_call_t gDcFastCall = nullptr;
++static volatile uint64_t gDcFastT0 = 0, gDcFastKicks = 0, gDcFastTicks = 0;
++static volatile int gDcFastN = 0, gDcFastExt0Ms = -1, gDcFastOkMs = -1;
++static const uint16_t kDcFastMs[] = { 0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000,
++                                      1250, 1500, 1750, 2000, 2500, 3000 };
++constexpr int kDcFastSteps = static_cast<int>(sizeof(kDcFastMs) / sizeof(kDcFastMs[0]));
++static void dcFastTick(thread_call_param_t, thread_call_param_t) {
++    if (__atomic_load_n(&gSysAsleep, __ATOMIC_ACQUIRE)) return;   // the wake path re-arms the normal ticks
++    __atomic_fetch_add(&gDcFastTicks, 1ULL, __ATOMIC_RELAXED);
++    const uint64_t t0 = __atomic_load_n(&gDcFastT0, __ATOMIC_ACQUIRE);
++    const uint64_t now = mach_absolute_time();
++    const int ms = static_cast<int>(now > t0 ? (now - t0) / 1000000ULL : 0ULL);
++    bool keep = false, fast = false;
++    if (gDcLock && gDcCall) {
++        IOLockLock(gDcLock);
++        if (__atomic_load_n(&gDcPl4Target, __ATOMIC_RELAXED) > 0 || gDcApplied) {
++            dcTickLocked();
++            if (gDcLastBatt.ext == 0 && gDcFastExt0Ms < 0) gDcFastExt0Ms = ms;
++            if (gDcApplied && gDcLastBatt.ext == 0 && gDcFastOkMs < 0) gDcFastOkMs = ms;
++        }
++        keep = __atomic_load_n(&gDcPl4Target, __ATOMIC_RELAXED) > 0 || gDcApplied;
++        fast = gDcApplied && gDcLastBatt.ext == 0;
++        IOLockUnlock(gDcLock);
++    }
++    msrPlReapplyHere();
++    mmioPlReapplyNow();
++    const int n = __atomic_add_fetch(&gDcFastN, 1, __ATOMIC_ACQ_REL);
++    if (n < kDcFastSteps) {
++        thread_call_enter_delayed(gDcFastCall, t0 + static_cast<uint64_t>(kDcFastMs[n]) * 1000000ULL);
++    } else if (keep) {
++        dcArm(fast ? 5 : 15);   // back to the normal DC tick
++    }
++}
++static void dcFastKick() {   // from acNotify: non-blocking
++    if (!__atomic_load_n(&gDcFast, __ATOMIC_RELAXED) || !gDcFastCall) return;
++    const uint64_t now = mach_absolute_time();
++    __atomic_store_n(&gDcFastT0, now, __ATOMIC_RELEASE);
++    __atomic_store_n(&gDcFastN, 0, __ATOMIC_RELEASE);
++    __atomic_store_n(&gDcFastExt0Ms, -1, __ATOMIC_RELAXED);
++    __atomic_store_n(&gDcFastOkMs, -1, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&gDcFastKicks, 1ULL, __ATOMIC_RELAXED);
++    thread_call_enter_delayed(gDcFastCall, now);   // restarts a burst that is still running
++}
++static int dcFastLine(char *buf, size_t len) {
++    const int n = snprintf(buf, len, "DCFAST: on=%d kicks=%llu ticks=%llu last: ext0_at=%dms pl4_ok_at=%dms (ms after the AC notify, -1 = not seen)\n",
++        __atomic_load_n(&gDcFast, __ATOMIC_RELAXED),
++        static_cast<unsigned long long>(__atomic_load_n(&gDcFastKicks, __ATOMIC_RELAXED)),
++        static_cast<unsigned long long>(__atomic_load_n(&gDcFastTicks, __ATOMIC_RELAXED)),
++        __atomic_load_n(&gDcFastExt0Ms, __ATOMIC_RELAXED), __atomic_load_n(&gDcFastOkMs, __ATOMIC_RELAXED));
++    if (n < 0) return 0;
++    return (n >= static_cast<int>(len)) ? static_cast<int>(len) - 1 : n;
++}
++
++// ===================================================================================================================
+ // 1.2.1-hp (ac-unplug 2026-12-17): AC/DC event recorder, read-only text in debug.hphwp.unplug.
+ // Hook: general interest on the ACPI AC device (IOACPIPlatformDevice "ACPI0003" = \_SB.AC), the notification
+ // SMCBatteryManager itself uses. EC _Q06 runs Notify(AC, 0x80) and then UDTS -> TM06 -> PT04 -> SW-SMI 0xB3 (battery
+@@ -1763,12 +1833,13 @@
+             __atomic_fetch_add(&gUpIgnored, 1ULL, __ATOMIC_RELAXED);   // window already running (replug bounce)
+         }
+     }
++    dcFastKick();
+     return kIOReturnSuccess;
+ }
+ static void acRegisterOnce() {
+     const int st = __atomic_load_n(&gAcState, __ATOMIC_ACQUIRE);
+     if (st != 0 && st != -1) return;
+-    if (__atomic_load_n(&gUpMode, __ATOMIC_RELAXED) == 0) {
++    if (__atomic_load_n(&gUpMode, __ATOMIC_RELAXED) == 0 && !(__atomic_load_n(&gDcFast, __ATOMIC_RELAXED) && gDcFastCall)) {
+         __atomic_store_n(&gAcState, -3, __ATOMIC_RELEASE); return;
+     }
+     if (++gAcTries > 20) { __atomic_store_n(&gAcState, -2, __ATOMIC_RELEASE); return; }   // ~10 min of 30 s ticks
+@@ -1785,11 +1856,12 @@
+     ac->release();   // the notifier holds its own reference
+     __atomic_store_n(&gAcState, gAcNotifier ? 1 : -2, __ATOMIC_RELEASE);
+     if (gAcNotifier) upArmHere();
+-    SYSLOG("arlhwp", "1.2.1-hp ACPI AC notifier %s (unplug recorder mode %d)", gAcNotifier ? "registered" : "FAILED",
+-           gUpMode);
++    SYSLOG("arlhwp", "1.2.1-hp ACPI AC notifier %s (unplug recorder mode %d, dcfast %d)", gAcNotifier ? "registered" : "FAILED",
++           gUpMode, gDcFast);
+ }
+ static void upSleep() {
+     if (gUpCall && thread_call_cancel(gUpCall)) __atomic_store_n(&gUpActive, 0, __ATOMIC_RELEASE);
++    if (gDcFastCall) thread_call_cancel(gDcFastCall);
+ }
+ static void upStart() {
+     int v = -1;
+@@ -1844,6 +1916,7 @@
+     if (!buf) return ENOMEM;
+     buf[0] = 0;
+     int off = unplugSummaryLine(buf, kLen);
++    off += dcFastLine(buf + off, kLen - static_cast<size_t>(off));
+     const uint32_t u = static_cast<uint32_t>(readMsrHere(kMsrPkgPowerUnit) & 0xFu);
+     auto w = [u](uint32_t raw) -> unsigned { return u < 16 ? static_cast<unsigned>((raw & 0x7FFFu) >> u) : 0u; };
+     if (gUpLock) {
+@@ -1934,6 +2007,9 @@
+     v = -1;
+     if (PE_parse_boot_argn("hphwp_dc_minsoc", &v, sizeof(v)) && v >= 5 && v <= 100) gDcMinSoc = v;
+     gDcCall = thread_call_allocate(dcEnforce, nullptr);
++    v = -1;
++    if (PE_parse_boot_argn("hphwp_dcfast", &v, sizeof(v)) && v == 0) gDcFast = 0;   // 1.2.1-hp kill switch
++    if (gDcFast) gDcFastCall = thread_call_allocate(dcFastTick, nullptr);
+     SYSLOG("arlhwp", "1.1.8-hp dc_pl4=%d imax=%dmA min_soc=%d (-1 = off, nothing written)", gDcPl4Target, gDcImaxMa, gDcMinSoc);
+     if (gDcCall && gDcPl4Target > 0) dcArm(25);
+ }
+@@ -2038,6 +2114,7 @@
+     if (off < 7000) off += extraStatusLine(buf + off, static_cast<size_t>(8192 - off));
+     if (off < 7000) off += tsStatusLine(buf + off, static_cast<size_t>(8192 - off));   // 1.2.0-hp
+     if (off < 7000) off += unplugSummaryLine(buf + off, static_cast<size_t>(8192 - off));   // 1.2.1-hp
++    if (off < 7000) off += dcFastLine(buf + off, static_cast<size_t>(8192 - off));          // 1.2.1-hp
+     const uint32_t gen = __atomic_load_n(&gGen, __ATOMIC_RELAXED);
+     for (int i = 0; i < kMaxCpus && off < 7700; i++) {
+         const CoreHwpCap &c = gCaps[i];

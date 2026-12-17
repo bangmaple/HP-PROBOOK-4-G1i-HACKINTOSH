@@ -1,0 +1,208 @@
+diff -ru -x build -x FwBinary.cpp -x *.o wifi-perf-20261216/ForbiddenItlwm/WCL/WCL.cpp wifi-perf3-roam/ForbiddenItlwm/WCL/WCL.cpp
+--- wifi-perf-20261216/ForbiddenItlwm/WCL/WCL.cpp	2026-12-15 14:38:23
++++ wifi-perf3-roam/ForbiddenItlwm/WCL/WCL.cpp	2026-12-16 22:13:14
+@@ -921,7 +921,9 @@
+     wclAssociatedBeacons = 0;
+     bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
+     disassocIsVoluntary = false;
+-    joinTimer->setTimeoutMS(30000);
++    // wifiperf3 0x200: net80211 never reports a pinned BSS that isn't heard or doesn't answer; only this timer
++    // ends the attempt. WCL gives the whole candidate list 35 s, so 30 s on a stale node left no time for the next.
++    joinTimer->setTimeoutMS(ic->ic_roam_reconnect ? 10000 : 30000);
+     if (ic->ic_state != IEEE80211_S_SCAN && ic->ic_newstate(ic, IEEE80211_S_SCAN, -1)) {
+         joinPending = false;
+         joinTimer->cancelTimeout();
+@@ -1368,6 +1370,8 @@
+                 memcpy(event.bssid, joinBSSID, 6);
+                 event.driverStatus = event.status ? kIOReturnError : kIOReturnSuccess;
+                 assocNotified = !event.status;
++                if (assocNotified && ic->ic_roam_reconnect)
++                    joinTimer->setTimeoutMS(30000);   // associated: the handshake / 802.1X keeps the full time
+                 wclPost(AirportWCL::AssocComplete, &event, sizeof(event), true);
+                 if (event.status)
+                     finishWCLJoin(event.status, 0, kIOReturnError);
+diff -ru -x build -x FwBinary.cpp -x *.o wifi-perf-20261216/itl80211/openbsd/net80211/ieee80211_input.c wifi-perf3-roam/itl80211/openbsd/net80211/ieee80211_input.c
+--- wifi-perf-20261216/itl80211/openbsd/net80211/ieee80211_input.c	2026-12-15 14:38:23
++++ wifi-perf3-roam/itl80211/openbsd/net80211/ieee80211_input.c	2026-12-16 22:02:01
+@@ -451,7 +451,11 @@
+                 timeout_del(&ic->ic_bgscan_timeout);
+             else if (!timeout_pending(&ic->ic_bgscan_timeout) &&
+                      (ic->ic_flags & IEEE80211_F_BGSCAN) == 0 &&
+-                     (ic->ic_flags & IEEE80211_F_DESBSSID) == 0)
++                     ((ic->ic_flags & IEEE80211_F_DESBSSID) == 0
++#ifdef AIRPORT_WCL
++                      || ic->ic_roam_reconnect   // macOS always pins the BSSID; 0x200 roams anyway
++#endif
++                     ))
+                 timeout_add_msec(&ic->ic_bgscan_timeout,
+                                  500 * (ic->ic_bgscan_fail + 1));
+         }
+diff -ru -x build -x FwBinary.cpp -x *.o wifi-perf-20261216/itl80211/openbsd/net80211/ieee80211_node.c wifi-perf3-roam/itl80211/openbsd/net80211/ieee80211_node.c
+--- wifi-perf-20261216/itl80211/openbsd/net80211/ieee80211_node.c	2026-12-15 14:38:23
++++ wifi-perf3-roam/itl80211/openbsd/net80211/ieee80211_node.c	2026-12-16 22:13:00
+@@ -76,6 +76,14 @@
+ void ieee80211_choose_rsnparams(struct ieee80211com *);
+ u_int8_t ieee80211_node_getrssi(struct ieee80211com *,
+                                 const struct ieee80211_node *);
++#ifdef AIRPORT_WCL
++/* wifiperf3 0x200: roam scans that ran with the BSSID pin lifted, leaves for a stronger node, and the last
++ * leave: old/new RSSI (dB above the noise floor scale of ni_rssi) and old/new channel. Read by ITLAudit. */
++uint32_t itlRoamScans, itlRoamTriggers;
++int itlRoamLast[4];
++#define ITL_ROAM_MARGIN_DB 8    /* new node must be this much stronger: no ping-pong between two nodes */
++#define ITL_ROAM_FAIL_CAP  20   /* weak link: roam scan at least every 10.5 s (500 ms x (fail + 1)), not 180 s */
++#endif
+ int ieee80211_node_checkrssi(struct ieee80211com *,
+                              const struct ieee80211_node *);
+ int ieee80211_ess_is_better(struct ieee80211com *ic, struct ieee80211_node *,
+@@ -1548,7 +1556,42 @@
+     if (!bgscan && ic->ic_opmode == IEEE80211_M_STA)
+         ieee80211_switch_ess(ic);
+     
++#ifdef AIRPORT_WCL
++    /*
++     * wifiperf3 itlaudit 0x200: macOS (WCL) joins with a pinned BSSID and has no roam engine of its own
++     * (ROAM_PROFILE_CONFIG/SET_ROAM_LOCK are firmware features), so a Mac stayed on a weak mesh node until
++     * the link died. For the roam scan every BSS of the same network competes. A native switch would be torn
++     * down by WCL's "link down indication" leave anyway, so we leave cleanly and WCL's join manager rejoins
++     * the strongest node from its own fresh scan.
++     */
++    const bool roamPinned = roamscan && ic->ic_roam_reconnect && (ic->ic_flags & IEEE80211_F_DESBSSID);
++    if (roamPinned)
++        ic->ic_flags &= ~IEEE80211_F_DESBSSID;
++#endif
+     selbs = ieee80211_node_choose_bss(ic, bgscan, &curbs);
++#ifdef AIRPORT_WCL
++    if (roamPinned) {
++        ic->ic_flags |= IEEE80211_F_DESBSSID;
++        ++itlRoamScans;
++        /* Against the live RSSI of the current BSS: walking away, its beacon may be missing from the scan. */
++        if (selbs && ieee80211_node_cmp(ic->ic_bss, selbs) != 0 &&
++            selbs->ni_rssi >= ic->ic_bss->ni_rssi + ITL_ROAM_MARGIN_DB) {
++            itlRoamLast[0] = ic->ic_bss->ni_rssi; itlRoamLast[1] = selbs->ni_rssi;
++            itlRoamLast[2] = ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan);
++            itlRoamLast[3] = ieee80211_chan2ieee(ic, selbs->ni_chan);
++            ++itlRoamTriggers;
++            ic->ic_flags &= ~(IEEE80211_F_BGSCAN | IEEE80211_F_DISABLE_BG_AUTO_CONNECT);
++            ic->ic_bgscan_fail = 0;
++            /* Don't let net80211 rejoin the pinned (old) BSS by itself; WCL owns the rejoin. */
++            ic->ic_wcl_join_requested = false;
++            ic->ic_deauth_reason = IEEE80211_REASON_AUTH_LEAVE;
++            IEEE80211_SEND_MGMT(ic, ic->ic_bss, IEEE80211_FC0_SUBTYPE_DEAUTH, IEEE80211_REASON_AUTH_LEAVE);
++            ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
++            return;
++        }
++        selbs = curbs;   /* not clearly better: stay; the branch below backs the next roam scan off */
++    }
++#endif
+     if (bgscan) {
+         struct ieee80211_node_switch_bss_arg *arg;
+         
+@@ -1571,7 +1614,11 @@
+          * and make background scans less frequent.
+          */
+         if (selbs == curbs) {
+-            if (ic->ic_bgscan_fail < IEEE80211_BGSCAN_FAIL_MAX)
++            if (ic->ic_bgscan_fail < IEEE80211_BGSCAN_FAIL_MAX
++#ifdef AIRPORT_WCL
++                && (!ic->ic_roam_reconnect || ic->ic_bgscan_fail < ITL_ROAM_FAIL_CAP)
++#endif
++                )
+                 ic->ic_bgscan_fail++;
+             ic->ic_flags &= ~IEEE80211_F_BGSCAN;
+             /*
+diff -ru -x build -x FwBinary.cpp -x *.o wifi-perf-20261216/itl80211/openbsd/net80211/ieee80211_var.h wifi-perf3-roam/itl80211/openbsd/net80211/ieee80211_var.h
+--- wifi-perf-20261216/itl80211/openbsd/net80211/ieee80211_var.h	2026-12-15 16:13:57
++++ wifi-perf3-roam/itl80211/openbsd/net80211/ieee80211_var.h	2026-12-16 22:01:57
+@@ -472,6 +472,9 @@
+     bool ic_wcl_mac_reconfig;
+     bool ic_wcl_enterprise;
+     bool ic_wcl_join_requested;
++    // wifiperf3 itlaudit 0x200 "roam": background-scan while joined to a pinned BSSID, and leave for a
++    // clearly stronger BSS of the same network so macOS's join manager rejoins there (mesh nodes).
++    bool ic_roam_reconnect;
+     bool ic_wcl_scan_requested;
+     bool ic_wcl_scan_active;
+     uint8_t ic_wcl_scan_ssid_length;
+diff -ru -x build -x FwBinary.cpp -x *.o wifi-perf-20261216/itlwm/hal_iwx/ItlIwx.cpp wifi-perf3-roam/itlwm/hal_iwx/ItlIwx.cpp
+--- wifi-perf-20261216/itlwm/hal_iwx/ItlIwx.cpp	2026-12-16 20:39:02
++++ wifi-perf3-roam/itlwm/hal_iwx/ItlIwx.cpp	2026-12-16 22:13:14
+@@ -799,10 +799,16 @@
+ //        parked otherwise, as -itlfixdfs2nowin. AirDrop works here only with Ethernet plugged, and it needs the real
+ //        windows (the phone's AirDrop service resolves over awdl0 only); without Ethernet the windows cost the router
+ //        link ~17 % airtime for nothing (opt-in)
++//   0x200 wifiperf3 "roam": mesh roaming on Tahoe (WCL). macOS joins with a pinned BSSID and expects the firmware
++//        to roam (WCL ROAM_PROFILE_CONFIG / SET_ROAM_LOCK, unsupported here), so the Mac stayed on a weak node until
++//        the link died. With 0x200 the net80211 RSSI-triggered background scan runs despite the pin; when another
++//        BSS of the same network is >= 8 dB stronger, the driver deauths and drops the link, and WCL's join
++//        manager rejoins the strongest node. The per-candidate join timeout drops from 30 s to 10 s until
++//        association, so a stale candidate no longer eats WCL's 35 s join budget (opt-in)
+ enum : uint32_t {
+     kItlAuditSleepGuard = 0x01, kItlAuditPollFix = 0x02, kItlAuditRxTrim = 0x04, kItlAuditPsm = 0x08,
+     kItlAuditPsmAwdl = 0x10, kItlAuditAspm = 0x20, kItlAuditSleepPg = 0x40, kItlAuditAmsduRx = 0x80,
+-    kItlAuditEthWin = 0x100,
++    kItlAuditEthWin = 0x100, kItlAuditRoam = 0x200,
+     kItlAuditDefault = kItlAuditSleepGuard | kItlAuditPollFix | kItlAuditRxTrim,
+ };
+ static uint32_t itlAudit = kItlAuditDefault;
+@@ -864,22 +870,35 @@
+ bool itlAuditSleepGuardOn() { return itlAuditBits() & kItlAuditSleepGuard; }
+ void itlAuditNoteGuardIdle() { ++itlAuditGuardIdles; }
+ // ITLAudit (registry root, live): what itlaudit selected and what each part did. Read-only.
++#ifdef AIRPORT_WCL
++extern uint32_t itlRoamScans, itlRoamTriggers;   // ieee80211_node.c
++extern int itlRoamLast[4];
++#endif
+ static bool itlAuditSerialize(void *, void *, OSSerialize *serializer)
+ {
+-    char text[600];
++    char text[760];
+     snprintf(text, sizeof(text),
+              "itlaudit 0x%x (sleepguard %d pollfix %d rxtrim %d psm %d psmawdl %d aspm %d sleeppg %d amsdurx %d "
+              "ethwin %d); router A-MSDU subframes %u max idx %u; wired link %d (checks %u, changes %u), AWDL windows "
+              "parked for no wired link %u ticks; hal down %d, "
+              "system sleeping %d; guard idles %u, cmds refused %u; poll all-ones timeouts %u; psm sends %u last %d; "
+-             "sleep-pg runs %u fails %u",
++             "sleep-pg runs %u fails %u"
++#ifdef AIRPORT_WCL
++             "; roam %d: roam scans %u, leaves for a stronger node %u (last: RSSI %d -> %d dB, ch %d -> %d)"
++#endif
++             ,
+              itlAudit, !!(itlAudit & kItlAuditSleepGuard), !!(itlAudit & kItlAuditPollFix), !!(itlAudit & kItlAuditRxTrim),
+              !!(itlAudit & kItlAuditPsm), !!(itlAudit & kItlAuditPsmAwdl), !!(itlAudit & kItlAuditAspm),
+              !!(itlAudit & kItlAuditSleepPg), !!(itlAudit & kItlAuditAmsduRx), !!(itlAudit & kItlAuditEthWin),
+              itlAuditAmsduSubs, itlAuditAmsduMaxIdx, int(itlWiredUp), itlWiredChecks, itlWiredChanges, itlEthWinParks,
+              int(itlHalDown), int(itlSystemSleeping), itlAuditGuardIdles,
+              itlAuditGuardCmdRefused, itlAuditPollDead, itlAuditPsmSends, itlAuditPsmLast, itlAuditSleepPgRuns,
+-             itlAuditSleepPgFails);
++             itlAuditSleepPgFails
++#ifdef AIRPORT_WCL
++             , !!(itlAudit & kItlAuditRoam), itlRoamScans, itlRoamTriggers, itlRoamLast[0], itlRoamLast[1],
++             itlRoamLast[2], itlRoamLast[3]
++#endif
++             );
+     OSString *str = OSString::withCString(text);
+     if (!str)
+         return false;
+@@ -35138,6 +35157,9 @@
+          * disabled and WPA2 joins behave exactly as before.
+          */
+         ic->ic_wpa3 = PE_parse_boot_argn("-itlwmwpa3", &dummy, sizeof(dummy));
++#ifdef AIRPORT_WCL
++        ic->ic_roam_reconnect = itlAuditBits() & kItlAuditRoam;   // wifiperf3 0x200
++#endif
+         timeout_set(&mccProbeTimer, mccProbeTimeout, sc);
+         timeout_set(&rfkillPollTimer, rfkillPollTimeout, sc);
+         rfkillReportPower = PE_parse_boot_argn("-itlwmrfkillpower", &dummy, sizeof(dummy));
+diff -ru -x build -x FwBinary.cpp -x *.o wifi-perf-20261216/tools/build.py wifi-perf3-roam/tools/build.py
+--- wifi-perf-20261216/tools/build.py	2026-12-16 20:39:02
++++ wifi-perf3-roam/tools/build.py	2026-12-16 22:13:14
+@@ -13,7 +13,7 @@
+ NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.0'
+ # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
+ TARGETS={
+-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf2',skip=('macOS15','macOS14','macOS13')),
++    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf3',skip=('macOS15','macOS14','macOS13')),
+     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.7.0-beta.4-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
+     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.7.0-beta.4-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),

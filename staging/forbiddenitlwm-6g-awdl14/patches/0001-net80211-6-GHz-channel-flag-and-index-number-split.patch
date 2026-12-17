@@ -1,0 +1,306 @@
+diff -ruN a/itl80211/openbsd/net80211/ieee80211.c b/itl80211/openbsd/net80211/ieee80211.c
+--- a/itl80211/openbsd/net80211/ieee80211.c	2026-12-14 14:56:36
++++ b/itl80211/openbsd/net80211/ieee80211.c	2026-12-15 04:10:28
+@@ -207,7 +207,8 @@
+                 ic->ic_modecaps |= 1<<IEEE80211_MODE_11N;
+             if (IEEE80211_IS_CHAN_AC(c))
+                 ic->ic_modecaps |= 1<<IEEE80211_MODE_11AC;
+-            if (IEEE80211_IS_CHAN_N(c) && (ic->ic_flags & IEEE80211_F_HEON)) {
++            if ((IEEE80211_IS_CHAN_N(c) || IEEE80211_IS_CHAN_6GHZ(c)) &&
++                (ic->ic_flags & IEEE80211_F_HEON)) {
+                 ic->ic_modecaps |= 1<<IEEE80211_MODE_11AX;
+                 ic->ic_caps |= IEEE80211_C_HE;
+             }
+@@ -299,7 +300,11 @@
+ u_int
+ ieee80211_mhz2ieee(u_int freq, u_int flags)
+ {
+-    if (flags & IEEE80211_CHAN_2GHZ) {    /* 2GHz band */
++    if (flags & IEEE80211_CHAN_6GHZ) {    /* 6GHz band */
++        if (freq == 5935)                 /* channel 2 */
++            return 2;
++        return (freq - 5950) / 5;
++    } else if (flags & IEEE80211_CHAN_2GHZ) {    /* 2GHz band */
+         if (freq == 2484)
+             return 14;
+         if (freq < 2484)
+@@ -315,6 +320,8 @@
+             return (freq - 2407) / 5;
+         if (freq < 5000)
+             return 15 + ((freq - 2512) / 20);
++        if (freq > 5950)                  /* 6GHz: above 5 GHz channel 181 (5905) */
++            return (freq - 5950) / 5;
+         return (freq - 5000) / 5;
+     }
+ }
+@@ -336,12 +343,59 @@
+ }
+ 
+ /*
++ * Convert channel to the IEEE channel number used on the air, by the
++ * firmware and by macOS. Differs from ieee80211_chan2ieee() (the index into
++ * ic_channels[]) only for 6 GHz channels.
++ */
++u_int
++ieee80211_chan2number(struct ieee80211com *ic, const struct ieee80211_channel *c)
++{
++    if (c == IEEE80211_CHAN_ANYC)
++        return IEEE80211_CHAN_ANY;
++    if (ic->ic_channels <= c && c <= &ic->ic_channels[IEEE80211_CHAN_MAX]) {
++        if (c->ic_flags & IEEE80211_CHAN_6GHZ)
++            return ieee80211_mhz2ieee(c->ic_freq, c->ic_flags);
++        return c - ic->ic_channels;
++    }
++    return ieee80211_chan2ieee(ic, c);
++}
++
++/*
++ * Map a channel number and a band (IEEE80211_CHAN_2GHZ/5GHZ/6GHZ, or 0 for
++ * "2.4/5 GHz, whichever the number says") to the index into ic_channels[].
++ * Returns 0 if the channel is not one the driver set up.
++ */
++u_int
++ieee80211_ieee2chanidx(struct ieee80211com *ic, u_int chan, u_int flags)
++{
++    u_int idx;
++
++    if (flags & IEEE80211_CHAN_6GHZ) {
++        if (!IEEE80211_6GHZ_VALID_CHAN(chan))
++            return 0;
++        idx = IEEE80211_6GHZ_CHAN2IDX(chan);
++    } else {
++        idx = chan;
++    }
++    if (idx == 0 || idx > IEEE80211_CHAN_MAX || ic->ic_channels[idx].ic_flags == 0)
++        return 0;
++    if (((ic->ic_channels[idx].ic_flags & IEEE80211_CHAN_6GHZ) != 0) !=
++        ((flags & IEEE80211_CHAN_6GHZ) != 0))
++        return 0;
++    return idx;
++}
++
++/*
+  * Convert IEEE channel number to MHz frequency.
+  */
+ u_int
+ ieee80211_ieee2mhz(u_int chan, u_int flags)
+ {
+-    if (flags & IEEE80211_CHAN_2GHZ) {    /* 2GHz band */
++    if (flags & IEEE80211_CHAN_6GHZ) {    /* 6GHz band */
++        if (chan == 2)
++            return 5935;
++        return 5950 + chan * 5;
++    } else if (flags & IEEE80211_CHAN_2GHZ) {    /* 2GHz band */
+         if (chan == 14)
+             return 2484;
+         if (chan < 14)
+@@ -1167,9 +1221,15 @@
+         IEEE80211_CHAN_A,    /* IEEE80211_MODE_11A */
+         IEEE80211_CHAN_B,    /* IEEE80211_MODE_11B */
+         IEEE80211_CHAN_PUREG,    /* IEEE80211_MODE_11G */
+-        IEEE80211_CHAN_HT,    /* IEEE80211_MODE_11N */
+-        IEEE80211_CHAN_VHT | IEEE80211_CHAN_HT,    /* IEEE80211_MODE_11AC */
+-        IEEE80211_CHAN_VHT | IEEE80211_CHAN_HT,    /* IEEE80211_MODE_11AX */
++        /*
++         * 6 GHz channels carry neither HT nor VHT flags (HE only), but the
++         * active set built for 11n/11ac/11ax must keep them: the driver moves
++         * to 11ac/11ax as soon as it joins such an AP and still has to scan
++         * 6 GHz afterwards.
++         */
++        IEEE80211_CHAN_HT | IEEE80211_CHAN_6GHZ,    /* IEEE80211_MODE_11N */
++        IEEE80211_CHAN_VHT | IEEE80211_CHAN_HT | IEEE80211_CHAN_6GHZ,    /* IEEE80211_MODE_11AC */
++        IEEE80211_CHAN_VHT | IEEE80211_CHAN_HT | IEEE80211_CHAN_6GHZ,    /* IEEE80211_MODE_11AX */
+     };
+     const struct ieee80211_channel *c;
+     u_int modeflags;
+@@ -1352,7 +1412,7 @@
+     }
+     
+     /* Deduce a legacy mode based on the channel characteristics. */
+-    if (IEEE80211_IS_CHAN_5GHZ(chan))
++    if (IEEE80211_IS_CHAN_5GHZ(chan) || IEEE80211_IS_CHAN_6GHZ(chan))
+         return IEEE80211_MODE_11A;
+     else if (chan->ic_flags & (IEEE80211_CHAN_OFDM|IEEE80211_CHAN_DYN))
+         return IEEE80211_MODE_11G;
+diff -ruN a/itl80211/openbsd/net80211/ieee80211_input.c b/itl80211/openbsd/net80211/ieee80211_input.c
+--- a/itl80211/openbsd/net80211/ieee80211_input.c	2026-12-14 14:56:36
++++ b/itl80211/openbsd/net80211/ieee80211_input.c	2026-12-15 04:10:28
+@@ -1802,6 +1802,13 @@
+      else
+          bchan = ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan);
+     chan = bchan;
++    /*
++     * bchan is an index into ic_channels[]. On 6 GHz it is not the channel
++     * number, and 6 GHz beacons carry no DS Parameter Set or HT Operation
++     * channel (those number 2.4/5 GHz channels), so keep the receive channel.
++     */
++    const int rx6ghz = bchan <= IEEE80211_CHAN_MAX &&
++        IEEE80211_IS_CHAN_6GHZ(&ic->ic_channels[bchan]);
+     erp = 0;
+     dtim_count = dtim_period = 0;
+     while (frm + 2 <= efrm) {
+@@ -1824,7 +1831,8 @@
+                     ic->ic_stats.is_rx_elem_toosmall++;
+                     break;
+                 }
+-                chan = frm[2];
++                if (!rx6ghz)
++                    chan = frm[2];
+                 break;
+             case IEEE80211_ELEMID_XRATES:
+                 xrates = frm;
+@@ -1861,7 +1869,8 @@
+                     break;
+                 }
+                 htop = frm;
+-                chan = frm[2];
++                if (!rx6ghz)
++                    chan = frm[2];
+                 break;
+             case IEEE80211_ELEMID_TIM:
+                 if (frm[1] > 3) {
+diff -ruN a/itl80211/openbsd/net80211/ieee80211_ioctl.c b/itl80211/openbsd/net80211/ieee80211_ioctl.c
+--- a/itl80211/openbsd/net80211/ieee80211_ioctl.c	2026-12-14 14:56:36
++++ b/itl80211/openbsd/net80211/ieee80211_ioctl.c	2026-12-15 04:10:28
+@@ -98,7 +98,7 @@
+ 	bcopy(ni->ni_essid, nr->nr_nwid, IEEE80211_NWID_LEN);
+ 
+ 	/* Channel and rates */
+-	nr->nr_channel = ieee80211_chan2ieee(ic, ni->ni_chan);
++	nr->nr_channel = ieee80211_chan2number(ic, ni->ni_chan);
+ 	if (ni->ni_chan != IEEE80211_CHAN_ANYC)
+         nr->nr_chan_flags = ni->ni_chan->ic_flags;
+ 	if (ic->ic_curmode != IEEE80211_MODE_11N)
+@@ -828,7 +828,7 @@
+ 			chan = ic->ic_bss->ni_chan;
+ 			break;
+ 		}
+-		chanreq->i_channel = ieee80211_chan2ieee(ic, chan);
++		chanreq->i_channel = ieee80211_chan2number(ic, chan);
+ 		break;
+ 	case SIOCG80211ALLCHANS:
+ 		error = kernel_copyout(ic->ic_channels,
+diff -ruN a/itl80211/openbsd/net80211/ieee80211_node.c b/itl80211/openbsd/net80211/ieee80211_node.c
+--- a/itl80211/openbsd/net80211/ieee80211_node.c	2026-12-14 14:56:36
++++ b/itl80211/openbsd/net80211/ieee80211_node.c	2026-12-15 04:10:28
+@@ -487,8 +487,8 @@
+     if (ni->ni_capinfo & IEEE80211_CAPINFO_PRIVACY)
+         score += 4;
+     
+-    /* 5GHz with a good signal */
+-    if (IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) &&
++    /* 5 or 6GHz with a good signal */
++    if ((IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) || IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)) &&
+         ni->ni_rssi > min_5ghz_rssi)
+         score += 2;
+     
+@@ -1418,7 +1418,8 @@
+             if (IEEE80211_IS_CHAN_2GHZ(ni->ni_chan) &&
+                 (selbs2 == NULL || ni->ni_rssi > selbs2->ni_rssi))
+                 selbs2 = ni;
+-            else if (IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) &&
++            else if ((IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) ||
++                      IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)) &&
+                      (selbs5 == NULL || ni->ni_rssi > selbs5->ni_rssi))
+                 selbs5 = ni;
+         } else if (selbs == NULL || ni->ni_rssi > selbs->ni_rssi)
+diff -ruN a/itl80211/openbsd/net80211/ieee80211_output.c b/itl80211/openbsd/net80211/ieee80211_output.c
+--- a/itl80211/openbsd/net80211/ieee80211_output.c	2026-12-14 14:56:36
++++ b/itl80211/openbsd/net80211/ieee80211_output.c	2026-12-15 04:10:28
+@@ -812,7 +812,7 @@
+ {
+ 	*frm++ = IEEE80211_ELEMID_DSPARMS;
+     *frm++ = 1;
+-    *frm++ = ieee80211_chan2ieee(ic, ni->ni_chan);
++    *frm++ = ieee80211_chan2number(ic, ni->ni_chan);
+     return frm;
+ }
+ 
+@@ -1377,7 +1377,7 @@
+ {
+ 	*frm++ = IEEE80211_ELEMID_HTOP;
+     *frm++ = 22;
+-    *frm++ = ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan);
++    *frm++ = ieee80211_chan2number(ic, ic->ic_bss->ni_chan);
+     *frm++ = ic->ic_bss->ni_htop0;
+     LE_WRITE_2(frm, ic->ic_bss->ni_htop1); frm += 2;
+     LE_WRITE_2(frm, ic->ic_bss->ni_htop2); frm += 2;
+diff -ruN a/itl80211/openbsd/net80211/ieee80211_proto.c b/itl80211/openbsd/net80211/ieee80211_proto.c
+--- a/itl80211/openbsd/net80211/ieee80211_proto.c	2026-12-14 14:56:36
++++ b/itl80211/openbsd/net80211/ieee80211_proto.c	2026-12-15 04:10:28
+@@ -710,7 +710,8 @@
+ 
+     for (freq = center - width / 2 + 10; freq < center + width / 2;
+          freq += 20) {
+-        chan = ieee80211_mhz2ieee(freq, c->ic_flags);
++        chan = ieee80211_ieee2chanidx(ic, ieee80211_mhz2ieee(freq, c->ic_flags),
++            c->ic_flags & IEEE80211_CHAN_6GHZ);
+         if (chan == 0 || chan > IEEE80211_CHAN_MAX ||
+             ic->ic_channels[chan].ic_freq != freq ||
+             (ic->ic_channels[chan].ic_flags & perm) == 0)
+@@ -742,7 +743,8 @@
+     } else
+         return 0;
+ 
+-    chan = ieee80211_mhz2ieee(sec, c->ic_flags);
++    chan = ieee80211_ieee2chanidx(ic, ieee80211_mhz2ieee(sec, c->ic_flags),
++        c->ic_flags & IEEE80211_CHAN_6GHZ);
+     if (chan == 0 || chan > IEEE80211_CHAN_MAX ||
+         ic->ic_channels[chan].ic_flags == 0 ||
+         ic->ic_channels[chan].ic_freq != sec)
+diff -ruN a/itl80211/openbsd/net80211/ieee80211_var.h b/itl80211/openbsd/net80211/ieee80211_var.h
+--- a/itl80211/openbsd/net80211/ieee80211_var.h	2026-12-14 14:56:45
++++ b/itl80211/openbsd/net80211/ieee80211_var.h	2026-12-15 04:10:28
+@@ -319,7 +319,24 @@
+ #define IEEE80211_CHAN_VHT80    0x08000000 /* VHT80 channel */
+ #define IEEE80211_CHAN_VHT160    0x10000000 /* VHT160 channel */
+ #define IEEE80211_CHAN_VHT80_80    0x20000000 /* VHT80+80 channel */
++#define IEEE80211_CHAN_6GHZ    0x40000000 /* 6 GHz spectrum channel */
+ 
++/*
++ * 6 GHz channel numbers (1, 5, ... 233) overlap the 2.4 and 5 GHz numbers, so
++ * ic_channels[] is indexed by a channel *index*: 2.4/5 GHz channels sit at their
++ * own number, 6 GHz channel N at 181 + (N + 3) / 4 (182 .. 240). Use
++ * ieee80211_chan2ieee() for the index (bitmaps, ic_channels[]) and
++ * ieee80211_chan2number() for the number that goes on the air, to the firmware
++ * or to macOS. ieee80211_ieee2chanidx() maps a (number, band) pair back.
++ */
++#define IEEE80211_6GHZ_CHAN_FIRST_IDX   182
++#define IEEE80211_6GHZ_CHAN_LAST_IDX    240
++#define IEEE80211_6GHZ_CHAN2IDX(_n)     (181 + ((_n) + 3) / 4)
++#define IEEE80211_6GHZ_IDX2CHAN(_i)     (((_i) - 181) * 4 - 3)
++#define IEEE80211_6GHZ_VALID_CHAN(_n)   ((_n) >= 1 && (_n) <= 233 && (((_n) - 1) % 4) == 0)
++/* Preferred scanning channels: 5, 21, 37, ... 229 (IEEE 802.11ax-2021 26.17.2.3.3). */
++#define IEEE80211_6GHZ_IS_PSC(_n)       ((_n) >= 5 && (_n) <= 229 && (((_n) - 5) % 16) == 0)
++
+ #define IEEE80211_CHAN_HT40    (IEEE80211_CHAN_HT40U | IEEE80211_CHAN_HT40D)
+ #define IEEE80211_CHAN_HT    (IEEE80211_CHAN_HT20 | IEEE80211_CHAN_HT40)
+ 
+@@ -329,7 +346,7 @@
+                 | IEEE80211_CHAN_VHT160)
+ 
+ #define IEEE80211_CHAN_ALL  \
+-    (IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ | \
++    (IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ | IEEE80211_CHAN_6GHZ | \
+     IEEE80211_CHAN_CCK | IEEE80211_CHAN_OFDM | IEEE80211_CHAN_PASSIVE | IEEE80211_CHAN_DYN | IEEE80211_CHAN_XR | \
+     IEEE80211_CHAN_HT | IEEE80211_CHAN_VHT)
+ 
+@@ -362,6 +379,8 @@
+ 	(((_c)->ic_flags & IEEE80211_CHAN_2GHZ) != 0)
+ #define	IEEE80211_IS_CHAN_5GHZ(_c) \
+ 	(((_c)->ic_flags & IEEE80211_CHAN_5GHZ) != 0)
++#define	IEEE80211_IS_CHAN_6GHZ(_c) \
++	(((_c)->ic_flags & IEEE80211_CHAN_6GHZ) != 0)
+ #define	IEEE80211_IS_CHAN_OFDM(_c) \
+ 	(((_c)->ic_flags & IEEE80211_CHAN_OFDM) != 0)
+ #define	IEEE80211_IS_CHAN_CCK(_c) \
+@@ -783,6 +802,9 @@
+ u_int	ieee80211_mhz2ieee(u_int, u_int);
+ u_int	ieee80211_chan2ieee(struct ieee80211com *,
+ 		const struct ieee80211_channel *);
++u_int	ieee80211_chan2number(struct ieee80211com *,
++		const struct ieee80211_channel *);
++u_int	ieee80211_ieee2chanidx(struct ieee80211com *, u_int, u_int);
+ u_int	ieee80211_ieee2mhz(u_int, u_int);
+ int	ieee80211_min_basic_rate(struct ieee80211com *);
+ int	ieee80211_max_basic_rate(struct ieee80211com *);

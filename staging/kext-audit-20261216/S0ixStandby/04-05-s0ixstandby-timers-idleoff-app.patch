@@ -1,0 +1,279 @@
+diff -ru -x build -x .build -x MacKernelSDK S0ixStandby-base/S0ixStandby/S0ixStandby.cpp S0ixStandby/S0ixStandby/S0ixStandby.cpp
+--- S0ixStandby-base/S0ixStandby/S0ixStandby.cpp	2026-12-16 18:02:43
++++ S0ixStandby/S0ixStandby/S0ixStandby.cpp	2026-12-16 18:08:39
+@@ -203,6 +203,50 @@
+ static const uint32_t kActionPriority = 0x8000;
+ 
+ static const uint32_t kSleepTypeDeepIdle = 7;   // kIOPMSleepTypeDeepIdle
++
++// ---------------------------------------------------------------------------
++// kext-audit 05 (opt-in -s0ixidleoff): other CPUs "halt -> off" before the Deep Idle halt
++// ---------------------------------------------------------------------------
++// XNU's S3 path (acpi_sleep_kernel) moves every non-boot CPU from XCPM's halt to "off" with
++// pmCPUExitHaltToOff() before sleeping; the Deep Idle path (acpi_idle_kernel) does not ("slave processors
++// are expected already to have been offlined in the deepest C-state", true on real Macs). Here the boot
++// core reaches CC7 99 % but the package stays in PC0, i.e. another core is not deep. vikenzo196/S0ixSleep
++// (Raptor Lake) does the same loop before its Deep Idle wait (debug.s0ix.idle_off) and reports PC10 99.9 %
++// with all cores in C10. Wake is unchanged: IOCPUSleepKernel restarts the CPUs with processor_wake()
++// (INIT/SIPI) in both paths. pmCPUExitHaltToOff is not a KPI: it is found next to the exported
++// pmCPUControl (com.apple.kpi.unsupported) by its exact code bytes (rip-relative displacements masked),
++// unique match required, else the feature stays off.
++extern "C" int pmCPUControl(uint32_t cmd, void *datap);
++extern "C" unsigned int real_ncpus;
++extern "C" int cpu_number(void);
++typedef int (*ExitHaltToOffFn)(int cpu);
++static ExitHaltToOffFn gExitHaltToOff = nullptr;
++static const uint8_t kExitHaltToOffCode[] = {
++	0x55, 0x48, 0x89, 0xe5, 0x83, 0x3d, 0x75, 0x1b, 0xa1, 0x00, 0x00, 0x0f, 0x95, 0xc1, 0x48, 0x8b, 0x05, 0x63, 0x1b,
++	0xa1, 0x00, 0x48, 0x85, 0xc0, 0x0f, 0x95, 0xc2, 0x20, 0xca, 0x80, 0xfa, 0x01, 0x75, 0x2b, 0x48, 0x8b, 0x80, 0x98,
++	0x00, 0x00, 0x00, 0x48, 0x85, 0xc0, 0x74, 0x1f, 0x48, 0x63, 0xcf, 0x48, 0x8d, 0x15, 0xf8, 0x9f, 0x88, 0x00, 0x48,
++	0x8b, 0x0c, 0xca, 0x48, 0x8d, 0xb9, 0x90, 0x15, 0x00, 0x00, 0x48, 0x85, 0xc9, 0x48, 0x0f, 0x44, 0xf9, 0x5d, 0xff,
++	0xe0, 0x31, 0xc0, 0x5d, 0xc3,
++};
++static bool exitHaltMasked(uint32_t i)   // rip-relative disp32: pmInitDone, pmDispatch, cpu_data_ptr
++{
++	return (i >= 6 && i <= 9) || (i >= 17 && i <= 20) || (i >= 52 && i <= 55);
++}
++static uintptr_t findExitHaltToOff(int &matches)
++{
++	matches = 0;
++	uintptr_t found = 0;
++	const uint8_t *anchor = reinterpret_cast<const uint8_t *>(&pmCPUControl);
++	// xnu-12377.161.15 x86_64: 0xE0 bytes before pmCPUControl; scan +-1 KiB (same __text, always mapped)
++	for (intptr_t d = -0x400; d <= 0x400; d += 0x10) {   // functions are 16-byte aligned
++		const uint8_t *p = anchor + d;
++		bool ok = true;
++		for (uint32_t i = 0; i < sizeof(kExitHaltToOffCode) && ok; i++)
++			if (!exitHaltMasked(i) && p[i] != kExitHaltToOffCode[i]) ok = false;
++		if (ok) { matches++; found = reinterpret_cast<uintptr_t>(p); }
++	}
++	return matches == 1 ? found : 0;
++}
+ static const uint16_t kPm1RtcEn = 1u << 10;      // PM1_EN.RTC_EN (ACPI fixed event)
+ static const uint16_t kPm1PwrbtnEn = 1u << 8;    // PM1_EN.PWRBTN_EN / PM1_STS.PWRBTN_STS
+ static const uint8_t  kCmosAie  = 1u << 5;       // RTC register B: alarm interrupt enable
+@@ -487,7 +531,33 @@
+ 	setProperty("CPU model", (unsigned long long)model, 32);
+ 	setupBlockerReport(model);
+ 	if (isArrowLake(model))
+-		setProperty("HP patches", "01 ARL C-state meter, 02 ARL two-PMC blocker report (S0ixArl.cpp, set up 30 s after start; -s0ixnoarl = off), 03 ARL boot-core CC7 + raw CPUID leaf 5 (-s0ixnoarlcc7 = off)");
++		setProperty("HP patches", "01 ARL C-state meter, 02 ARL two-PMC blocker report (S0ixArl.cpp, set up 30 s after start; -s0ixnoarl = off), 03 ARL boot-core CC7 + raw CPUID leaf 5 (-s0ixnoarlcc7 = off), 04 live report 60 s + timer leeway (-s0ixfasttimers = off), 05 Deep Idle other CPUs halt->off (opt-in -s0ixidleoff)");
++	// kext-audit 04: the awake-only live report ran every 10 s forever; 60 s with 25 % leeway lets the
++	// kernel coalesce it with other wakeups. -s0ixfasttimers restores 10 s without leeway.
++	if (bootArg("-s0ixfasttimers")) { liveMs = 10000; timerLeeway = false; }
++	else { uint32_t ms = 0; if (PE_parse_boot_argn("s0ixlivems", &ms, sizeof(ms)) && ms >= 1000 && ms <= 600000) liveMs = ms; }
++	{
++		char lb[64];
++		snprintf(lb, sizeof(lb), "%u ms, leeway %s", liveMs, timerLeeway ? "25%" : "off");
++		setProperty("Live report period", lb);
++	}
++	idleOff = bootArg("-s0ixidleoff");
++	if (idleOff) {
++		int m = 0;
++		const uintptr_t a = findExitHaltToOff(m);
++		char ib[128];
++		if (a && real_ncpus > 1) {
++			gExitHaltToOff = reinterpret_cast<ExitHaltToOffFn>(a);
++			snprintf(ib, sizeof(ib), "armed: pmCPUExitHaltToOff found (pmCPUControl%+ld), %u CPUs", (long)((intptr_t)a - (intptr_t)&pmCPUControl), real_ncpus);
++		} else {
++			idleOff = false;
++			snprintf(ib, sizeof(ib), "off: pmCPUExitHaltToOff not found (%d matches) - kernel differs", m);
++		}
++		setProperty("Deep Idle CPUs off", ib);
++		LOG("-s0ixidleoff %s", ib);
++	} else {
++		setProperty("Deep Idle CPUs off", "off (opt-in boot-arg -s0ixidleoff)");
++	}
+ 	if (isArrowLake(model)) {
+ 		gArlCc7 = !bootArg("-s0ixnoarlcc7");
+ 		// Raw CPUID (the OpenCore Cpuid1Data spoof only changes what XNU stores, not the instruction):
+@@ -993,6 +1063,17 @@
+ 	return blockers;
+ }
+ 
++// kext-audit 04: periodic timers with leeway (coalesced with other wakeups); -s0ixfasttimers = plain setTimeoutMS.
++void S0ixStandby::armTimer(IOTimerEventSource *t, uint32_t ms)
++{
++	if (!t) return;
++	if (!timerLeeway) { t->setTimeoutMS(ms); return; }
++	AbsoluteTime iv = 0, lw = 0;
++	nanoseconds_to_absolutetime((uint64_t)ms * 1000000ULL, &iv);
++	nanoseconds_to_absolutetime((uint64_t)(ms / 4) * 1000000ULL, &lw);
++	t->setTimeout(kIOTimeOptionsWithLeeway, iv, lw);
++}
++
+ void S0ixStandby::liveTimerFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	if (S0ixStandby *self = OSDynamicCast(S0ixStandby, owner)) {
+@@ -1005,7 +1086,8 @@
+ 			self->arlPublishLive();
+ 		}
+ 		self->publishLiveBlockers();
+-		sender->setTimeoutMS(10000);
++		// first 30 s (ARL PMC setup) keep the 10 s cadence, then the report period
++		self->armTimer(sender, (isArrowLake(self->cpuModel) && !self->arlTried) ? 10000 : self->liveMs);
+ 	}
+ }
+ 
+@@ -1949,6 +2031,19 @@
+ 		// Interrupts are disabled in these two: MSR reads only, no locks/logging.
+ 		if (functionName->isEqualTo("IOPlatformQuiesceAction")) {
+ 			trace(kTraceQuiesce);
++			// kext-audit 05: before any capture, so the halt snapshot sees the other cores off
++			if (idleOff && gExitHaltToOff && lastSleepType == kSleepTypeDeepIdle) {
++				const int me = cpu_number();
++				const unsigned n = real_ncpus;
++				idleOffLast = 0; idleOffRc = 0;
++				for (unsigned c = 0; c < n && c < 64; c++) {
++					if ((int)c == me) continue;
++					const int rc = gExitHaltToOff((int)c);
++					if (rc) { idleOffRc = 0x80000000u | (c << 16) | ((uint32_t)rc & 0xFFFF); break; }
++					idleOffLast++;
++				}
++				idleOffSleeps++;
++			}
+ 			if (rtcBlocked) outw(pm1EnPort, (uint16_t)(inw(pm1EnPort) & ~kPm1RtcEn));
+ 			if (pm1EnPort) {
+ 				pm1EnAtHalt = inw(pm1EnPort);
+@@ -2616,7 +2711,7 @@
+ 		if (self->pciDump || self->l12Enabled) self->setupPciDump();
+ 		if (self->sataSlumber && !self->pciDump && !self->l12Enabled) self->setupSata();
+ 		self->publishLog();
+-		sender->setTimeoutMS(60000);
++		self->armTimer(sender, 60000);
+ 	}
+ }
+ 
+@@ -2836,6 +2931,12 @@
+ 		setProperty("Sleep trace now", t);
+ 	}
+ 	if (d3Unbound) scanUnbound();
++	if (idleOff) {
++		char ib[128];
++		snprintf(ib, sizeof(ib), "last sleep: %u CPUs moved to off, rc 0x%x; %u Deep Idle sleeps with it",
++		         idleOffLast, idleOffRc, idleOffSleeps);
++		setProperty("Deep Idle CPUs off last sleep", ib);
++	}
+ 
+ 	uint64_t ticks = 0, residencyUs = 0;
+ 	if (counter) {
+diff -ru -x build -x .build -x MacKernelSDK S0ixStandby-base/S0ixStandby/S0ixStandby.hpp S0ixStandby/S0ixStandby/S0ixStandby.hpp
+--- S0ixStandby-base/S0ixStandby/S0ixStandby.hpp	2026-12-16 17:57:13
++++ S0ixStandby/S0ixStandby/S0ixStandby.hpp	2026-12-16 18:08:19
+@@ -130,6 +130,13 @@
+ 	void publishLiveBlockers();
+ 	OSArray *blockerNames(const uint8_t *gatingBytesPtr, char *line, size_t lineSize);
+ 	IOTimerEventSource *liveTimer {nullptr};
++	// kext-audit 04: live report period (ms) and timer leeway (-s0ixfasttimers = old 10 s, no leeway)
++	uint32_t liveMs {60000};
++	bool timerLeeway {true};
++	// kext-audit 05: -s0ixidleoff (other CPUs halt -> off at the Deep Idle quiesce action)
++	bool idleOff {false};
++	uint32_t idleOffLast {0}, idleOffRc {0}, idleOffSleeps {0};
++	void armTimer(IOTimerEventSource *t, uint32_t ms);
+ 	static void liveTimerFired(OSObject *owner, IOTimerEventSource *sender);
+ 	void d3Enter();
+ 
+diff -ru -x build -x .build -x MacKernelSDK S0ixStandby-base/VERSION S0ixStandby/VERSION
+--- S0ixStandby-base/VERSION	2026-12-16 17:57:13
++++ S0ixStandby/VERSION	2026-12-16 18:02:51
+@@ -1 +1 @@
+-0.10.5
++0.10.50
+diff -ru -x build -x .build -x MacKernelSDK S0ixStandby-base/app/Sources/S0ixStandbyApp/AppModel.swift S0ixStandby/app/Sources/S0ixStandbyApp/AppModel.swift
+--- S0ixStandby-base/app/Sources/S0ixStandbyApp/AppModel.swift	2026-12-16 17:57:13
++++ S0ixStandby/app/Sources/S0ixStandbyApp/AppModel.swift	2026-12-16 18:03:53
+@@ -62,11 +62,13 @@
+             let b = Battery.read()
+             let p = PendingSleep(start: Date(), totalResidencyUs: k.number("Total residency us"),
+                                  battery: b?.percent, onAC: b?.onAC ?? true)
++            PmsetLog.invalidate()
+             historyLog.info("willSleep: residency \(p.totalResidencyUs ?? -1) us, battery \(p.battery ?? -1) %")
+             Task { @MainActor in self?.sleepStarting(p) }
+         }
+         center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+             let woke = Date()
++            PmsetLog.invalidate()
+             historyLog.info("didWake")
+             Task { @MainActor in
+                 self?.lastWake = woke
+@@ -88,9 +90,12 @@
+                 Task { @MainActor in self?.recordSleep(woke: woke) }
+             }
+         }
+-        timer = Timer.scheduledTimer(withTimeInterval: 120, repeats: true) { [weak self] _ in
++        // kext-audit: 5 min (was 2 min) with 20 % tolerance so the wakeup coalesces; legacyRefresh = old 2 min
++        let t = Timer.scheduledTimer(withTimeInterval: PmsetLog.legacy ? 120 : 300, repeats: true) { [weak self] _ in
+             Task { @MainActor in self?.refresh() }
+         }
++        if !PmsetLog.legacy { t.tolerance = 60 }
++        timer = t
+         refresh()
+     }
+ 
+diff -ru -x build -x .build -x MacKernelSDK S0ixStandby-base/app/Sources/S0ixStandbyApp/History.swift S0ixStandby/app/Sources/S0ixStandbyApp/History.swift
+--- S0ixStandby-base/app/Sources/S0ixStandbyApp/History.swift	2026-12-16 17:57:13
++++ S0ixStandby/app/Sources/S0ixStandbyApp/History.swift	2026-12-16 18:03:58
+@@ -62,7 +62,27 @@
+         var sleeps: [SleepRecord] = []
+     }
+ 
++    // kext-audit: pmset's log only changes on power events, and reading it costs ~3 s CPU in pmset plus the
++    // parse. The result is reused until a sleep/wake (invalidate()) or 15 min have passed.
++    // `defaults write <app bundle id> legacyRefresh -bool YES` = old behaviour (re-read on every refresh).
++    private static let cacheLock = NSLock()
++    nonisolated(unsafe) private static var cached: (Result, Date)?
++    static var legacy: Bool { UserDefaults.standard.bool(forKey: "legacyRefresh") }
++    static func invalidate() { cacheLock.lock(); cached = nil; cacheLock.unlock() }
++
+     static func read(days: Double = 14) -> Result {
++        if !legacy {
++            cacheLock.lock()
++            let c = cached
++            cacheLock.unlock()
++            if let (r, t) = c, Date().timeIntervalSince(t) < 900 { return r }
++        }
++        let r = readNow(days: days)
++        cacheLock.lock(); cached = (r, Date()); cacheLock.unlock()
++        return r
++    }
++
++    private static func readNow(days: Double) -> Result {
+         let out = Shell.run("/usr/bin/pmset", ["-g", "log"], timeout: 30)
+         guard out.status == 0 else { return Result() }
+         let f = DateFormatter()
+@@ -75,7 +95,10 @@
+         var current: SleepRecord?
+         var dark = 0
+ 
++        let lg = legacy
+         for raw in out.output.split(separator: "\n") {
++            // every line used below has "Sleep" or "Wake" in it: skip the rest before the regex
++            if !lg && !(raw.contains("Sleep") || raw.contains("Wake")) { continue }
+             let line = String(raw)
+             guard line.count > 26,
+                   let m = Shell.match(#"^([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} [+-][0-9]{4})\s+(\S+)\s+(.*)$"#, in: line),
+diff -ru -x build -x .build -x MacKernelSDK S0ixStandby-base/app/Sources/S0ixStandbyApp/Shell.swift S0ixStandby/app/Sources/S0ixStandbyApp/Shell.swift
+--- S0ixStandby-base/app/Sources/S0ixStandbyApp/Shell.swift	2026-12-16 17:57:13
++++ S0ixStandby/app/Sources/S0ixStandbyApp/Shell.swift	2026-12-16 18:03:53
+@@ -47,8 +47,19 @@
+     }
+ 
+     /// First regex match's capture groups (group 0 = whole match).
++    // kext-audit: compiled patterns are cached (PmsetLog compiled one per line of a ~76k-line log every refresh).
++    private static let reLock = NSLock()
++    nonisolated(unsafe) private static var reCache: [String: NSRegularExpression] = [:]
++    static func regex(_ pattern: String) -> NSRegularExpression? {
++        reLock.lock(); defer { reLock.unlock() }
++        if let r = reCache[pattern] { return r }
++        guard let r = try? NSRegularExpression(pattern: pattern) else { return nil }
++        reCache[pattern] = r
++        return r
++    }
++
+     static func match(_ pattern: String, in text: String) -> [String]? {
+-        guard let re = try? NSRegularExpression(pattern: pattern),
++        guard let re = regex(pattern),
+               let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
+         return (0..<m.numberOfRanges).map { i in
+             guard let r = Range(m.range(at: i), in: text) else { return "" }

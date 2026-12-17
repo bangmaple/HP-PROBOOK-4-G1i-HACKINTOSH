@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.10.2</string>
+	<string>0.10.5</string>
 	<key>CFBundleVersion</key>
-	<string>0.10.2</string>
+	<string>0.10.5</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>BSD-3-Clause</string>
 	<key>IOKitPersonalities</key>

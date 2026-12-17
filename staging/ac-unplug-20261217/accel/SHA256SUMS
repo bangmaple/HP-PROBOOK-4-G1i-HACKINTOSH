@@ -1,0 +1,4 @@
+399a4ca58167cb8183275e2ec859c7b30ce08eb808fa2cc53245369cea7302e4  accel-x13/XeGfxAccel.kext/Contents/MacOS/XeGfxAccel
+609e6012d15708290c47555cc7a7af941e9c569d9c88f8464442f067c0fc4ae7  patches/47-xegfxaccel-x13-no-unfinished-scanout.patch
+5dd91a2e03ae0a3a1ae8e5c2c6783b2601812e4780eadbac2f01c821f26f1c07  build-accel-x13.sh
+d354e20717016c56a5402c26893229bdfa3941dc4085f1630bc1a0c9df0c0e9b  install-accel-x13.sh

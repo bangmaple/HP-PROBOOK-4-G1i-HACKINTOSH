@@ -1,0 +1,85 @@
+--- /private/tmp/claude-501/s/218821274952/scratchpad/arldmic-orig.cpp	2026-12-16 18:04:46
++++ ArlDmic/kext/ArlDmic.cpp	2026-12-16 18:04:46
+@@ -1,4 +1,4 @@
+-// ArlDmic.kext v1.0.0
++// ArlDmic.kext v1.0.1 (kext-audit 20261216: DSP sleep readout, opt-in DSP power-down)
+ // ThinkBook 14 G7+ IAH (Arrow Lake-H 8086:7728, ACE 1.5) 伴生 DMIC 驱动
+ // 安全准则：
+ //   1. 开机 start() 零写操作，仅验证真实硬件 ID 并注册 root 专属 UserClient。
+@@ -174,6 +174,13 @@
+ 
+     bool dspPoweredByUs = false;
+     bool capActive = false;
++    // kext-audit 20261216 (1.0.1): ACE DSP power state readout across sleep (S0ix blocker list shows DSP0/DSP1).
++    // Read-only by default; boot-arg arldmicdspoff=1 also powers the DSP subsystem down before sleep when it is
++    // on and no capture runs (same sequence as cmdPowerDown). -arldmicnodiag = no readout (1.0.0 behaviour).
++    bool dspDiag = true;
++    bool dspOffOnSleep = false;
++    uint32_t sleepCount = 0;
++    void dspSleepCheckLocked();
+     uint32_t capStreamIdx = 0;
+     uint32_t capStreamTag = 0;
+     DmaBuf capBuf;
+@@ -250,8 +257,13 @@
+         rootDomain->joinPMtree(this);
+     }
+     registerPowerDriver(this, kPowerStates, 2);
++    {
++        uint32_t v = 0;
++        if (PE_parse_boot_argn("-arldmicnodiag", nullptr, 0)) dspDiag = false;
++        if (PE_parse_boot_argn("arldmicdspoff", &v, sizeof(v)) && v == 1) dspOffOnSleep = true;
++    }
+ 
+-    IOLog("ArlDmic: v1.0.0 attached to %s (idle, zero interference with HDEF PM)\n", pci->getName());
++    IOLog("ArlDmic: v1.0.1 attached to %s (idle, zero interference with HDEF PM)\n", pci->getName());
+     registerService();
+     return true;
+ }
+@@ -276,7 +288,34 @@
+     IOService::stop(provider);
+ }
+ 
++// kext-audit 1.0.1: before sleep, record PCI D-state + HFDSSCS/HFPWRSTS (BAR4) in ioreg "ArlDmicDsp"; with
++// arldmicdspoff=1 power the DSP subsystem down if it is on and nothing captures. Never maps a device in D3.
++void ArlDmic::dspSleepCheckLocked() {
++    sleepCount++;
++    uint16_t cmd = 0; uint8_t pm = 0xFF;
++    char buf[200];
++    if (capActive || !ensureMappedD0(&cmd, &pm)) {
++        snprintf(buf, sizeof(buf), "sleep#%u: pm=%u cmd=0x%x cap=%d (not read)", sleepCount, pm, cmd, capActive ? 1 : 0);
++    } else {
++        const uint32_t ss = rd32(b4, hw::MTL_HFDSSCS), ps = rd32(b4, hw::MTL_HFPWRSTS), pc = rd32(b4, hw::MTL_HFPWRCTL);
++        const bool on = ss != 0xFFFFFFFF && (ss & hw::MTL_HFDSSCS_CPA);
++        const char *act = "none";
++        if (on && dspOffOnSleep) act = powerDownDspLocked() ? "powered-down" : "power-down-timeout";
++        const uint32_t ss2 = rd32(b4, hw::MTL_HFDSSCS);
++        snprintf(buf, sizeof(buf), "sleep#%u: pm=%u hfdsscs=0x%08x hfpwrctl=0x%08x hfpwrsts=0x%08x dsp=%s action=%s after=0x%08x",
++                 sleepCount, pm, ss, pc, ps, on ? "ON" : "off", act, ss2);
++        if (!dspPoweredByUs && !capActive) unmapBars();
++    }
++    setProperty("ArlDmicDsp", buf);
++    IOLog("ArlDmic: %s\n", buf);
++}
++
+ IOReturn ArlDmic::setPowerState(unsigned long powerStateOrdinal, IOService *) {
++    if (powerStateOrdinal == 0 && hwLock && dspDiag) {
++        IOLockLock(hwLock);
++        dspSleepCheckLocked();
++        IOLockUnlock(hwLock);
++    }
+     if (powerStateOrdinal == 0 && hwLock) {
+         IOLockLock(hwLock);
+         if (capActive || dspPoweredByUs) {
+--- /private/tmp/claude-501/s/218821274952/scratchpad/arldmic-orig.plist	2026-12-16 18:04:46
++++ ArlDmic/kext/Info.plist	2026-12-16 18:04:46
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>ArlDmic</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>1.0.0</string>
+-	<key>CFBundleVersion</key><string>1.0.0</string>
++	<key>CFBundleShortVersionString</key><string>1.0.1</string>
++	<key>CFBundleVersion</key><string>1.0.1</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.kpi.iokit</key><string>14.0</string>

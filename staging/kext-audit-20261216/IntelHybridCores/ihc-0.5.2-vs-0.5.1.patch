@@ -1,0 +1,35 @@
+--- /private/tmp/claude-501/s/218821274952/scratchpad/ihc-orig.cpp	2026-12-16 18:03:52
++++ IntelHybridCores/src/IntelHybridCores.cpp	2026-12-16 18:03:52
+@@ -495,8 +495,15 @@
+ 	gMode = m;
+ 	hcLog("power %s -> mode %d", ac ? "AC" : "battery", gMode);
+ }
++// kext-audit 20261216 (0.5.2): the 5 s poll re-armed itself forever even with hcpower unset (gPowerAuto false, the
++// default here), i.e. a thread_call wakeup every 5 s through idle and lid sleep for nothing. Now it only runs while
++// auto mode is on; turning auto on via debug.hc_power restarts it. -hcpwrpoll = old behaviour (always poll).
++static bool gPwrPollAlways = false;
++static volatile bool gPwrTcArmed = false;
+ static void pwrTick(thread_call_param_t, thread_call_param_t) {
+ 	pwrCheck();
++	if (!gPowerAuto && !gPwrPollAlways) { gPwrTcArmed = false; return; }
++	gPwrTcArmed = true;
+ 	uint64_t dl; clock_interval_to_deadline(5, kSecondScale, &dl); thread_call_enter_delayed(gPwrTc, dl);
+ }
+ // power auto-mode: "bat,ac" e.g. "4,2" or "0" to disable
+@@ -513,6 +520,7 @@
+ 			gBatMode = b; gAcMode = a; gLastAC = -1; gPowerAuto = true;
+ 			hcLog("power auto bat=%d ac=%d", gBatMode, gAcMode);
+ 			pwrCheck();
++			if (gPwrTc && gPwrSrc && !gPwrTcArmed) { gPwrTcArmed = true; thread_call_enter(gPwrTc); }
+ 		}
+ 	}
+ 	return e;
+@@ -1021,6 +1029,8 @@
+ 		}
+ 	}
+ 	sysctl_register_oid(&sysctl__debug_hc_power);
++	if (checkKernelArgument("-hcpwrpoll")) gPwrPollAlways = true;
++	hcLog("power poll: %s (0.5.2 kext-audit)", gPowerAuto || gPwrPollAlways ? "every 5 s" : "off (hcpower unset)");
+ 	if (gState == 1 && (gPwrTc = thread_call_allocate(pwrTick, nullptr)) && gPwrSrc) thread_call_enter(gPwrTc);
+ }
+ 

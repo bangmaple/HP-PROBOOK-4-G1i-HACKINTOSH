@@ -1,0 +1,36 @@
+--- kexts/NVRM/accel/nvrm-accel.cpp
++++ kexts/NVRM/accel/nvrm-accel.cpp
+@@ -1997,9 +1997,17 @@
+     r.version = NVRM_VRAM_ABI_VERSION;
+     IOReturn ret = a->askFramebufferForScanout(&r, fb);
+ #ifdef NMX_XEGFX
+-    // X3: the external display (head 5) gets no framebuffer resource: its frames take the CPU copy path below, as
+-    // NMIntelFB's did, so nothing ever renders or flips straight into its scanout.
+-    if (head == kNvExtHead && ret == kIOReturnSuccess) r.phys = 0;
++    // X3c (hardware 12-15 18:53 and 20:03): a pipe whose framebuffer resource is NULL never becomes active.  With the
++    // mode change delivered to pipe 1 (X3b), initFramebufferResource(head 5) ran and returned NULL (the CPU-only branch
++    // below), and GATES still read "pipe 1 active(+0x298) = 0", while pipe 0 -- given a vidmem over its scanout -- is
++    // active.  WindowServer then lists the display but never sends pipe 1 a transaction (pipe_perform == head-4 flips,
++    // iop_ok_h5 0).  So head 5 now gets the same kind of resource as head 4: a vidmem over the external display's own
++    // scanout (phys/kva from XeGfxExtFramebuffer's xgGetScanoutInfo).  Frames still reach it only by the copy path
++    // below (head 5 never flips, never writes PLANE_SURF_1_A).  Boot-arg xegfxx3cpuonly=1 restores the X3/X3b NULL.
++    if (head == kNvExtHead && ret == kIOReturnSuccess) {
++        int cpuonly = 0;
++        if (PE_parse_boot_argn("xegfxx3cpuonly", &cpuonly, sizeof cpuonly) && cpuonly) r.phys = 0;
++    }
+ #endif
+     if (ret == kIOReturnSuccess && r.kva && !r.phys) {
+         // Another GPU's panel (NMIntelFB on a laptop without a MUX): its scanout is Intel memory with a CPU mapping and
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.5</string>
+-	<key>CFBundleVersion</key><string>0.1.5</string>
++	<key>CFBundleShortVersionString</key><string>0.1.6</string>
++	<key>CFBundleVersion</key><string>0.1.6</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

@@ -25,7 +25,7 @@
 		<string>MacOSX</string>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>3.7.0</string>
+	<string>3.7.3</string>
 	<key>DTCompiler</key>
 	<string>com.apple.compilers.llvm.clang.1_0</string>
 	<key>DTPlatformBuild</key>
@@ -47,7 +47,7 @@
 		<key>VoodooHDA</key>
 		<dict>
 			<key>AllowMSI</key>
-			<true/>
+			<false/>
 			<key>Boost</key>
 			<integer>1</integer>
 			<key>CFBundleIdentifier</key>

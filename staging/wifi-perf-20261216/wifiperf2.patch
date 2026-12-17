@@ -1,0 +1,152 @@
+--- itlwm-audit-20261216/itlwm/hal_iwx/ItlIwx.cpp	2026-12-16 18:10:27
++++ wifi-perf-20261216/itlwm/hal_iwx/ItlIwx.cpp	2026-12-16 20:39:02
+@@ -790,9 +790,19 @@
+ //   0x20 leave the PCIe L1 enable as the platform set it (amane1234 7a1d72b -itlwmaspm; opt-in)
+ //   0x40 sleep power-gate experiment: on a system-sleep stop only, set HPM_HIPM_GEN_CFG PG_EN|SLP_EN (Linux
+ //        iwl_pcie_gen2_force_power_gating) before the final reset (opt-in, experimental)
++//   0x80 wifi-perf-20261216: advertise VHT Max MPDU 11454 and HT Max A-MSDU 7935, as Linux iwlwifi does by default on
++//        multi-queue RX devices (iwl_init_vht_hw_capab / iwl_init_ht_hw_capab). The hardware de-aggregates A-MSDUs
++//        into one RX buffer per subframe (handled below at IWX_RX_MPDU_MFLG2_AMSDU), so 4 KB buffers suffice.
++//        The AP may then pack more MSDUs per MPDU: more data per A-MPDU under the 64-MPDU VHT Block Ack window (opt-in)
++//   0x100 wifi-perf v2 "ethwin": the AWDL listener windows (fixdfs2, incl. ROC) open only while a wired Ethernet link
++//        is active (any IOEthernetController other than Wi-Fi with IOLinkStatus valid|active, checked every 2 s);
++//        parked otherwise, as -itlfixdfs2nowin. AirDrop works here only with Ethernet plugged, and it needs the real
++//        windows (the phone's AirDrop service resolves over awdl0 only); without Ethernet the windows cost the router
++//        link ~17 % airtime for nothing (opt-in)
+ enum : uint32_t {
+     kItlAuditSleepGuard = 0x01, kItlAuditPollFix = 0x02, kItlAuditRxTrim = 0x04, kItlAuditPsm = 0x08,
+-    kItlAuditPsmAwdl = 0x10, kItlAuditAspm = 0x20, kItlAuditSleepPg = 0x40,
++    kItlAuditPsmAwdl = 0x10, kItlAuditAspm = 0x20, kItlAuditSleepPg = 0x40, kItlAuditAmsduRx = 0x80,
++    kItlAuditEthWin = 0x100,
+     kItlAuditDefault = kItlAuditSleepGuard | kItlAuditPollFix | kItlAuditRxTrim,
+ };
+ static uint32_t itlAudit = kItlAuditDefault;
+@@ -805,6 +815,38 @@
+ bool itlSystemSleeping;
+ static uint32_t itlAuditGuardIdles, itlAuditGuardCmdRefused, itlAuditPollDead, itlAuditPsmSends, itlAuditSleepPgRuns,
+     itlAuditSleepPgFails;
++// wifi-perf: A-MSDU subframes from the router (hardware-split) and the highest subframe index seen (>= 2 means an
++// A-MSDU larger than 3895 bytes was used, only possible with 0x80)
++static uint32_t itlAuditAmsduSubs, itlAuditAmsduMaxIdx;
++// wifi-perf v2 0x100: wired link state as last checked, checks, changes, and fixdfs2 ticks parked for no wired link
++static bool itlWiredUp;
++static uint64_t itlWiredCheckUS;
++static uint32_t itlWiredChecks, itlWiredChanges, itlEthWinParks;
++// true when any non-Wi-Fi Ethernet controller reports IOLinkStatus valid|active (kIONetworkLinkValid|Active = 3).
++// Runs on the systq task thread (the same thread publishes registry properties), never from an interrupt.
++static bool itlWiredLinkActive()
++{
++    OSDictionary *match = IOService::serviceMatching("IOEthernetController");
++    if (!match)
++        return itlWiredUp;
++    OSIterator *it = IOService::getMatchingServices(match);
++    match->release();
++    if (!it)
++        return itlWiredUp;
++    bool up = false;
++    while (OSObject *o = it->getNextObject()) {
++        IOService *s = OSDynamicCast(IOService, o);
++        if (!s || s->metaCast("IO80211Controller") || s->metaCast("AirportItlwm"))
++            continue;
++        OSNumber *n = OSDynamicCast(OSNumber, s->getProperty("IOLinkStatus"));
++        if (n && (n->unsigned32BitValue() & 3) == 3) {
++            up = true;
++            break;
++        }
++    }
++    it->release();
++    return up;
++}
+ static int itlAuditPsmLast = -1;   // what the last MAC power command said (-1 = not sent this association)
+ static bool itlAuditParsed;
+ // Parsed on first use (iwx_apm_config can run from iwx_preinit before iwx_attach's flag block).
+@@ -824,14 +866,18 @@
+ // ITLAudit (registry root, live): what itlaudit selected and what each part did. Read-only.
+ static bool itlAuditSerialize(void *, void *, OSSerialize *serializer)
+ {
+-    char text[400];
++    char text[600];
+     snprintf(text, sizeof(text),
+-             "itlaudit 0x%x (sleepguard %d pollfix %d rxtrim %d psm %d psmawdl %d aspm %d sleeppg %d); hal down %d, "
++             "itlaudit 0x%x (sleepguard %d pollfix %d rxtrim %d psm %d psmawdl %d aspm %d sleeppg %d amsdurx %d "
++             "ethwin %d); router A-MSDU subframes %u max idx %u; wired link %d (checks %u, changes %u), AWDL windows "
++             "parked for no wired link %u ticks; hal down %d, "
+              "system sleeping %d; guard idles %u, cmds refused %u; poll all-ones timeouts %u; psm sends %u last %d; "
+              "sleep-pg runs %u fails %u",
+              itlAudit, !!(itlAudit & kItlAuditSleepGuard), !!(itlAudit & kItlAuditPollFix), !!(itlAudit & kItlAuditRxTrim),
+              !!(itlAudit & kItlAuditPsm), !!(itlAudit & kItlAuditPsmAwdl), !!(itlAudit & kItlAuditAspm),
+-             !!(itlAudit & kItlAuditSleepPg), int(itlHalDown), int(itlSystemSleeping), itlAuditGuardIdles,
++             !!(itlAudit & kItlAuditSleepPg), !!(itlAudit & kItlAuditAmsduRx), !!(itlAudit & kItlAuditEthWin),
++             itlAuditAmsduSubs, itlAuditAmsduMaxIdx, int(itlWiredUp), itlWiredChecks, itlWiredChanges, itlEthWinParks,
++             int(itlHalDown), int(itlSystemSleeping), itlAuditGuardIdles,
+              itlAuditGuardCmdRefused, itlAuditPollDead, itlAuditPsmSends, itlAuditPsmLast, itlAuditSleepPgRuns,
+              itlAuditSleepPgFails);
+     OSString *str = OSString::withCString(text);
+@@ -6640,6 +6686,8 @@
+     }
+     
+     ic->ic_vhtcaps |= IEEE80211_VHTCAP_RXLDPC;
++    if (itlAuditBits() & kItlAuditAmsduRx)   // wifi-perf 0x80: Linux default on multi-queue RX
++        ic->ic_vhtcaps |= IEEE80211_VHTCAP_MAX_MPDU_LENGTH_11454;
+     if (tx_ant > 1)
+         ic->ic_vhtcaps |= IEEE80211_VHTCAP_TXSTBC;
+     else
+@@ -16743,6 +16791,11 @@
+                                 IWX_RX_MPDU_AMSDU_SUBFRAME_IDX_MASK);
+         if (subframe_idx > 0)
+             rxi.rxi_flags |= IEEE80211_RXI_HWDEC_SAME_PN;
++        if (mbuf_len(m) >= 24 && IEEE80211_ADDR_EQ(wh->i_addr2, ic->ic_bss->ni_macaddr)) {   // wifi-perf counters
++            ++itlAuditAmsduSubs;
++            if (subframe_idx > itlAuditAmsduMaxIdx)
++                itlAuditAmsduMaxIdx = subframe_idx;
++        }
+         if (ieee80211_has_qos(wh) && ieee80211_has_addr4(wh) &&
+             mbuf_len(m) >= sizeof(struct ieee80211_qosframe_addr4)) {
+             struct ieee80211_qosframe_addr4 *qwh4 = mtod(m,
+@@ -28938,6 +28991,26 @@
+         ++awdlFixDfs2NoWin25Ticks;
+         awdlFixDfs2State = "parked (-itlfixdfs2nowin: no windows)";
+         return;
++    }
++    if (itlAuditBits() & kItlAuditEthWin) {   // wifi-perf v2: windows only while a wired link is active
++        if (!itlWiredCheckUS || now - itlWiredCheckUS >= 2000000ULL) {
++            itlWiredCheckUS = now;
++            ++itlWiredChecks;
++            const bool up = itlWiredLinkActive();
++            if (gen != sc->sc_generation)
++                return;
++            if (up != itlWiredUp) {
++                itlWiredUp = up;
++                ++itlWiredChanges;
++                XYLog("%s: wifi-perf: wired link %s: AWDL windows %s\n", DEVNAME(sc), up ? "up" : "down",
++                      up ? "allowed" : "parked");
++            }
++        }
++        if (!itlWiredUp) {
++            ++itlEthWinParks;
++            awdlFixDfs2State = "parked (itlaudit 0x100: no wired link)";
++            return;
++        }
+     }
+     if (awdlInfraPause23UntilUS && now < awdlInfraPause23UntilUS) {   // awdl23 soft watchdog
+         ++awdlInfraPause23Ticks;
+@@ -35673,6 +35746,8 @@
+     (IEEE80211_HTCAP_SMPS_DIS << IEEE80211_HTCAP_SMPS_SHIFT);
+     ic->ic_htcaps |= (IEEE80211_HTCAP_CBW20_40 | IEEE80211_HTCAP_SGI40);
+     ic->ic_htcaps |= IEEE80211_HTCAP_LDPC;  /* all of the gen2/gen3 cards support LDPC */
++    if (itlAuditBits() & kItlAuditAmsduRx)   // wifi-perf 0x80
++        ic->ic_htcaps |= IEEE80211_HTCAP_AMSDU7935;
+     ic->ic_htxcaps = 0;
+     ic->ic_txbfcaps = 0;
+     ic->ic_aselcaps = 0;
+--- itlwm-audit-20261216/tools/build.py	2026-12-16 18:10:44
++++ wifi-perf-20261216/tools/build.py	2026-12-16 20:39:02
+@@ -13,7 +13,7 @@
+ NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.0'
+ # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
+ TARGETS={
+-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-itlaudit1',skip=('macOS15','macOS14','macOS13')),
++    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf2',skip=('macOS15','macOS14','macOS13')),
+     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.7.0-beta.4-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
+     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.7.0-beta.4-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),

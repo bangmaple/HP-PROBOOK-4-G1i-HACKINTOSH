@@ -1,0 +1,327 @@
+diff -ru -x out -x fbsd NvGfx-hdmiaudio-pristine-gpu/xegfx/shim/src/xnu/xg_kext.cpp NvGfx-hdmiaudio/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+--- NvGfx-hdmiaudio-pristine-gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-15 01:46:25
++++ NvGfx-hdmiaudio/gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-15 04:33:55
+@@ -2595,6 +2595,26 @@
+ 					if (gResident)
+ 						gResident->setProperty("XeGfxExtLevel", (unsigned long long)ext, 32);
+ 				}
++				/*
++				 * A1/A2 (HP): NVRAM xegfx-disp-audio = 1 powers the display audio codec for the HDA link,
++				 * 2 also commits the X1 external output with audio and writes the hardware ELD.  kms 3 only;
++				 * absent/0 = unchanged (no audio register is touched).
++				 */
++				if (kms >= 3) {
++					uint32_t aud = xg_nvram_u32("xegfx-disp-audio");
++					char kv[64];
++
++					if (aud > 2)
++						aud = 2;
++					if (aud >= 1) {
++						snprintf(kv, sizeof(kv), " compat.linuxkpi.i915_xegfx_audio=%u", aud);
++						strlcat(xg_env, kv, sizeof(xg_env));
++						IOLog("XeGfx: A%u display audio armed by NVRAM xegfx-disp-audio=%u (%s)\n", aud, aud,
++						    aud == 1 ? "codec power" : "codec power + X1 audio + hw ELD");
++					}
++					if (gResident)
++						gResident->setProperty("XeGfxAudioLevel", (unsigned long long)aud, 32);
++				}
+ 				if (kms >= 3) {
+ 					uint32_t mhz = 0, bw = 0, bh = 0;
+ 
+diff -ru -x out -x fbsd NvGfx-hdmiaudio-pristine-gpu/xkpi/src/i915/xg_display_hook.c NvGfx-hdmiaudio/gpu/xkpi/src/i915/xg_display_hook.c
+--- NvGfx-hdmiaudio-pristine-gpu/xkpi/src/i915/xg_display_hook.c	2026-12-15 01:46:25
++++ NvGfx-hdmiaudio/gpu/xkpi/src/i915/xg_display_hook.c	2026-12-15 04:35:36
+@@ -1344,6 +1344,7 @@
+ #include "intel_panel.h"
+ #include "intel_backlight.h"
+ #include "intel_display_driver.h"
++#include "intel_crtc.h"		/* X1: intel_crtc_for_pipe() was implicitly declared (int return, pointer truncated by cltq) */
+ #include "gem/i915_gem_object.h"
+ #include <drm/drm_fourcc.h>
+ #include <drm/drm_vblank.h>
+@@ -2704,12 +2705,175 @@
+ }
+ 
+ /*
++ * A1/A2 (HP): HDMI/DP audio groundwork, NVRAM xegfx-disp-audio -> compat.linuxkpi.i915_xegfx_audio.
++ *
++ * The display audio codec (iDisp, HDA codec address 2, 8086:281D on this machine per the Windows device log) sits on
++ * the PCH HDA link but is powered and fed by the display engine.  On Linux the HDA driver binds to i915's audio
++ * component and calls get_power (POWER_DOMAIN_AUDIO_PLAYBACK; AUD_FREQ_CNTRL restored; AUD_PIN_BUF_ENABLE on
++ * display 10+) and codec_wake_override around its controller reset, so the codec answers on the link; i915 6.2+
++ * then hands the ELD over the component only (it no longer writes the hardware ELD buffer).  macOS has no component:
++ * K1 skips intel_audio_init/register, and VoodooHDA reads the ELD with HDA verbs (GET_HDMI_ELDD), which only sees
++ * the hardware ELD buffer.  So:
++ *   level 1 (A1): hold an AUDIO_PLAYBACK wakeref for the boot, AUD_FREQ_CNTRL = the gen12 value i915 uses, set
++ *                 AUD_PIN_BUF_ENABLE, pulse the codec wake signal (i915_audio_component_get_power + codec_wake_override).
++ *   level 2 (A2): level 1, plus the X1 commit asks for audio from the EDID (force_audio AUTO instead of OFF; i915's
++ *                 own intel_audio_codec_enable then sets AUDIO_OUTPUT_ENABLE and AUD_CONFIG), and the ELD i915
++ *                 computed is written to the hardware ELD buffer with ELD valid set (the i915 <= 6.1 hsw sequence).
++ *                 A commit refused with audio is retried without (the 743c6aac behaviour).
++ * Level 0 (NVRAM absent) runs none of this.  The HDA side is not here: an HDA driver must probe codec 2 after this.
++ */
++#include <drm/drm_eld.h>
++#include "intel_audio_regs.h"
++#include "intel_display_power.h"
++
++#define XG_AUD_FREQ_GEN12	((2U << 14) | (1U << 4))	/* AUD_FREQ_8T | PULLCLKS(0) | BCLK_96M, intel_audio.c */
++
++static int		gXgAudioLevel = -1;
++static int		gXgAudioPowered;
++static intel_wakeref_t	gXgAudioWakeref;
++static int		gXgAudioEldBytes;	/* bytes put in the X1 transcoder's hardware ELD buffer, 0 = none */
++
++int
++xg_display_audio_level(void)
++{
++	int level = 0;
++
++	if (gXgAudioLevel >= 0)
++		return (gXgAudioLevel);
++	getenv_int("compat.linuxkpi.i915_xegfx_audio", &level);
++	if (level < 0 || level > 2)
++		level = 0;
++	gXgAudioLevel = level;
++	return (level);
++}
++
++static void
++xg_audio_regs_line(struct intel_display *display, const char *what)
++{
++	char line[256];
++
++	snprintf(line, sizeof(line), "audio: %s: PWR_WELL_CTL2 0x%08x AUD_FREQ_CNTRL 0x%08x AUD_PIN_BUF_CTL 0x%08x "
++	    "AUD_CHICKENBIT 0x%08x AUD_PIN_ELD_CP_VLD 0x%08x AUD_TS_CDCLK M 0x%08x N 0x%08x", what,
++	    intel_de_read(display, _MMIO(0x45404))	/* HSW_PWR_WELL_CTL2 */, intel_de_read(display, AUD_FREQ_CNTRL),
++	    intel_de_read(display, AUD_PIN_BUF_CTL), intel_de_read(display, HSW_AUD_CHICKENBIT),
++	    intel_de_read(display, HSW_AUD_PIN_ELD_CP_VLD), intel_de_read(display, AUD_TS_CDCLK_M),
++	    intel_de_read(display, AUD_TS_CDCLK_N));
++	xg_disp_line(display, line);
++}
++
++/* A1: the register half of i915_audio_component_get_power + codec_wake_override(true then false); audio mutex held */
++static void
++xg_audio_codec_regs(struct intel_display *display)
++{
++	if (intel_de_read(display, AUD_FREQ_CNTRL) != XG_AUD_FREQ_GEN12)
++		intel_de_write(display, AUD_FREQ_CNTRL, XG_AUD_FREQ_GEN12);
++	intel_de_rmw(display, AUD_PIN_BUF_CTL, 0, AUD_PIN_BUF_ENABLE);
++	intel_de_rmw(display, HSW_AUD_CHICKENBIT, SKL_AUD_CODEC_WAKE_SIGNAL, 0);
++	usleep_range(1000, 1500);
++	intel_de_rmw(display, HSW_AUD_CHICKENBIT, 0, SKL_AUD_CODEC_WAKE_SIGNAL);
++	usleep_range(1000, 1500);
++	intel_de_rmw(display, HSW_AUD_CHICKENBIT, SKL_AUD_CODEC_WAKE_SIGNAL, 0);
++	usleep_range(1000, 1500);
++}
++
++/* A1: once, on the probe thread after the K2 commit (thread context, sleeping allowed) */
++static void
++xg_audio_power_up(struct intel_display *display)
++{
++	struct drm_i915_private *i915 = to_i915(display->drm);
++
++	if (xg_display_audio_level() < 1 || gXgAudioPowered)
++		return;
++	xg_audio_regs_line(display, "A1 before");
++	gXgAudioWakeref = intel_display_power_get(i915, POWER_DOMAIN_AUDIO_PLAYBACK);
++	gXgAudioPowered = 1;
++	mutex_lock(&display->audio.mutex);
++	xg_audio_codec_regs(display);
++	mutex_unlock(&display->audio.mutex);
++	xg_audio_regs_line(display, "A1 after (AUDIO_PLAYBACK held for the boot)");
++}
++
++/*
++ * A2: the hardware ELD buffer of the transcoder, as hsw_audio_codec_enable() did up to Linux 6.1: ELD invalid, write
++ * address 0, the ELD dwords (zero padded to the buffer size), then ELD valid + output enable.  Returns bytes written.
++ */
++static int
++xg_audio_write_hw_eld(struct intel_display *display, const struct intel_crtc_state *cs)
++{
++	const enum transcoder t = cs->cpu_transcoder;
++	const u32 *eld = (const u32 *)cs->eld;
++	int size, len, i;
++
++	if (!cs->has_audio || t < TRANSCODER_A || t > TRANSCODER_D)
++		return (0);
++	mutex_lock(&display->audio.mutex);
++	size = REG_FIELD_GET(IBX_ELD_BUFFER_SIZE_MASK, intel_de_read(display, HSW_AUD_DIP_ELD_CTRL(t)));	/* dwords */
++	if (size <= 0 || size > 32) {
++		mutex_unlock(&display->audio.mutex);
++		return (-EINVAL);
++	}
++	len = min(drm_eld_size(cs->eld), size * 4) / 4;
++	intel_de_rmw(display, HSW_AUD_PIN_ELD_CP_VLD, AUDIO_ELD_VALID(t), 0);
++	intel_de_rmw(display, HSW_AUD_DIP_ELD_CTRL(t), IBX_ELD_ADDRESS_MASK, 0);
++	for (i = 0; i < len; i++)
++		intel_de_write(display, HSW_AUD_EDID_DATA(t), eld[i]);
++	for (; i < size; i++)
++		intel_de_write(display, HSW_AUD_EDID_DATA(t), 0);
++	intel_de_rmw(display, HSW_AUD_PIN_ELD_CP_VLD, 0, AUDIO_ELD_VALID(t) | AUDIO_OUTPUT_ENABLE(t));
++	mutex_unlock(&display->audio.mutex);
++	return (len * 4);
++}
++
++static void
++xg_audio_ext_eld(struct intel_display *display, struct intel_crtc *crtc)
++{
++	const struct intel_crtc_state *cs = to_intel_crtc_state(crtc->base.state);
++	const enum transcoder t = cs->cpu_transcoder;
++	char line[256];
++	int n;
++
++	if (!cs->has_audio) {
++		xg_disp_line(display, "audio: A2 X1 output has no audio (DVI sink, no audio in the EDID, or no ELD)");
++		return;
++	}
++	n = xg_audio_write_hw_eld(display, cs);
++	if (n > 0)
++		gXgAudioEldBytes = n;
++	snprintf(line, sizeof(line), "audio: A2 X1 transcoder %d hw ELD %d bytes (ELD size %d, ver %u, mnl %u, sads %u, "
++	    "spk 0x%02x, conn %s) AUD_PIN_ELD_CP_VLD 0x%08x AUD_CFG 0x%08x AUD_DIP_ELD_CTRL 0x%08x", (int)t, n,
++	    drm_eld_size(cs->eld), (unsigned)(cs->eld[DRM_ELD_VER] >> 3), (unsigned)drm_eld_mnl(cs->eld),
++	    (unsigned)drm_eld_sad_count(cs->eld), (unsigned)cs->eld[DRM_ELD_SPEAKER],
++	    drm_eld_get_conn_type(cs->eld) == DRM_ELD_CONN_TYPE_DP ? "DP" : "HDMI",
++	    intel_de_read(display, HSW_AUD_PIN_ELD_CP_VLD), intel_de_read(display, HSW_AUD_CFG(t)),
++	    intel_de_read(display, HSW_AUD_DIP_ELD_CTRL(t)));
++	xg_disp_line(display, line);
++}
++
++void
++xg_display_audio_resume(void)
++{
++	struct intel_display *display = gXgKmsDisplay;
++
++	if (display == NULL || !gXgAudioPowered)
++		return;
++	mutex_lock(&display->audio.mutex);
++	xg_audio_codec_regs(display);
++	mutex_unlock(&display->audio.mutex);
++	if (gXgExtOn && gXgExtCrtc != NULL && gXgAudioEldBytes > 0 &&
++	    to_intel_crtc_state(gXgExtCrtc->base.state)->hw.active)
++		xg_audio_ext_eld(display, gXgExtCrtc);
++	xg_audio_regs_line(display, "A1 resume");
++}
++
++/*
+  * X1: pipe B onto one external connector with its own EDID mode, the placeholder on its plane (letterboxed).  HDMI audio
+- * is forced off: K1 skips intel_audio_init, so the audio mutex and component are not set up.  8 bpc, no deep colour.
++ * is off (force_audio OFF) unless A2 asks for it (audio = 1: force_audio AUTO, i915 decides from the EDID/ELD).
++ * The audio mutex is initialised in intel_display_driver_early_probe; there is no audio component (K1 skips
++ * intel_audio_init/register), so intel_audio_codec_enable only programs the registers.  8 bpc, no deep colour.
+  */
+ static int
+ xg_kms_ext_commit(struct intel_display *display, struct intel_crtc *crtc, struct intel_connector *conn,
+-    const struct drm_display_mode *m)
++    const struct drm_display_mode *m, int audio)
+ {
+ 	struct drm_modeset_acquire_ctx ctx;
+ 	struct drm_atomic_state *state;
+@@ -2742,7 +2906,7 @@
+ 	if (ret)
+ 		goto out;
+ 	cn->max_requested_bpc = 8;
+-	to_intel_digital_connector_state(cn)->force_audio = HDMI_AUDIO_OFF;
++	to_intel_digital_connector_state(cn)->force_audio = audio ? HDMI_AUDIO_AUTO : HDMI_AUDIO_OFF;
+ 	cs->uapi.active = true;
+ 	cs->uapi.mode_changed = true;
+ 	ret = xg_kms_ext_add_plane(state, crtc, gXgKmsFb, m);
+@@ -2759,13 +2923,15 @@
+ 		const struct intel_crtc_state *ncs = to_intel_crtc_state(crtc->base.state);
+ 
+ 		snprintf(line, sizeof(line), "kms: X1 commit %s pipe %c %dx%d@%d clock %d kHz -> 0 in %llu us: port_clock %d "
+-		    "bpp %d lanes %d output_types 0x%x cdclk %u desktop %ux%u",
++		    "bpp %d lanes %d output_types 0x%x cdclk %u desktop %ux%u%s",
+ 		    conn->base.name, pipe_name(crtc->pipe), m->hdisplay, m->vdisplay, drm_mode_vrefresh(m), m->clock,
+ 		    (unsigned long long)((ktime_get_ns() - t0) / 1000), ncs->port_clock, ncs->pipe_bpp, ncs->lane_count,
+-		    ncs->output_types, display->cdclk.hw.cdclk, gXgKmsFb->width, gXgKmsFb->height);
++		    ncs->output_types, display->cdclk.hw.cdclk, gXgKmsFb->width, gXgKmsFb->height,
++		    !audio ? "" : ncs->has_audio ? " audio on (A2)" : " audio asked, i915 said no (A2)");
+ 	} else
+-		snprintf(line, sizeof(line), "kms: X1 commit %s pipe %c %dx%d@%d clock %d kHz failed: %d", conn->base.name,
+-		    pipe_name(crtc->pipe), m->hdisplay, m->vdisplay, drm_mode_vrefresh(m), m->clock, ret);
++		snprintf(line, sizeof(line), "kms: X1 commit %s pipe %c %dx%d@%d clock %d kHz%s failed: %d", conn->base.name,
++		    pipe_name(crtc->pipe), m->hdisplay, m->vdisplay, drm_mode_vrefresh(m), m->clock,
++		    audio ? " with audio (A2)" : "", ret);
+ 	xg_disp_line(display, line);
+ 	drm_atomic_state_put(state);
+ 	drm_modeset_drop_locks(&ctx);
+@@ -2821,7 +2987,7 @@
+ 		struct intel_connector *conn = to_intel_connector(dc);
+ 		struct intel_encoder *enc = intel_attached_encoder(conn);
+ 		const struct drm_display_mode *m;
+-		int live, n, edid;
++		int live, n, edid, audio, ret;
+ 
+ 		if (done)
+ 			break;
+@@ -2849,7 +3015,14 @@
+ 			continue;
+ 		}
+ 		mutex_lock(&gXgKmsModeLock);
+-		if (xg_kms_ext_commit(display, crtc, conn, m) == 0) {
++		/* A2: with audio first; a refused audio commit falls back to the 743c6aac commit (audio off) */
++		audio = xg_display_audio_level() >= 2;
++		ret = xg_kms_ext_commit(display, crtc, conn, m, audio);
++		if (ret != 0 && audio) {
++			audio = 0;
++			ret = xg_kms_ext_commit(display, crtc, conn, m, 0);
++		}
++		if (ret == 0) {
+ 			gXgExtCrtc = crtc;
+ 			gXgExtConn = conn;
+ 			gXgExtOn = 1;
+@@ -2858,6 +3031,8 @@
+ 		} else
+ 			dc->force = DRM_FORCE_UNSPECIFIED;
+ 		mutex_unlock(&gXgKmsModeLock);
++		if (ret == 0 && audio)
++			xg_audio_ext_eld(display, crtc);
+ 	}
+ 	drm_connector_list_iter_end(&it);
+ 	if (!done)
+@@ -3030,6 +3205,9 @@
+ 		wmb();
+ 		WRITE_ONCE(gXgKmsModesReady, 1);
+ 	}
++	/* A1 (HP): power the display audio codec for the HDA link (NVRAM xegfx-disp-audio >= 1; off: nothing) */
++	if (xg_display_kms_level() >= 3 && gXgKmsCommitted)
++		xg_audio_power_up(display);
+ 	/* X1 (HP): an external display connected at boot mirrors the desktop on pipe B */
+ 	if (xg_display_kms_level() >= 3 && gXgKmsCommitted)
+ 		xg_kms_ext_setup(display);
+diff -ru -x out -x fbsd NvGfx-hdmiaudio-pristine-gpu/xkpi/src/i915/xg_display_hook.h NvGfx-hdmiaudio/gpu/xkpi/src/i915/xg_display_hook.h
+--- NvGfx-hdmiaudio-pristine-gpu/xkpi/src/i915/xg_display_hook.h	2026-12-15 01:46:25
++++ NvGfx-hdmiaudio/gpu/xkpi/src/i915/xg_display_hook.h	2026-12-15 04:32:42
+@@ -51,6 +51,12 @@
+ /* X1 (HP): external outputs, compat.linuxkpi.i915_xegfx_ext: 0 off, 1 keep HDMI on non-Type-C ports and mirror it
+  * on pipe B, 2 also keep the Type-C DP children (experimental).  Only meaningful at kms level 3. */
+ int xg_display_ext_level(void);
++/* A1/A2 (HP): HDMI/DP audio, compat.linuxkpi.i915_xegfx_audio (NVRAM xegfx-disp-audio): 0 off (unchanged), 1 power
++ * the display audio codec for the HDA link (AUDIO_PLAYBACK well, AUD_FREQ_CNTRL, AUD_PIN_BUF_CTL, codec wake),
++ * 2 also commit the X1 external output with audio from its EDID and program the hardware ELD buffer.  kms level 3. */
++int xg_display_audio_level(void);
++/* A1: re-apply the codec power registers (and the X1 hardware ELD) after an S0ix resume; no-op when level 0 */
++void xg_display_audio_resume(void);
+ void xg_display_kms_dump(struct intel_display *display);
+ void xg_display_kms_check(struct intel_display *display);
+ /* J1: whether pipe A is joined with pipe B, pipe B's PLANE_SURF minus pipe A's, and a generation counter */
+diff -ru -x out -x fbsd NvGfx-hdmiaudio-pristine-gpu/xkpi/src/i915/xg_i915_pm.c NvGfx-hdmiaudio/gpu/xkpi/src/i915/xg_i915_pm.c
+--- NvGfx-hdmiaudio-pristine-gpu/xkpi/src/i915/xg_i915_pm.c	2026-12-15 01:46:25
++++ NvGfx-hdmiaudio/gpu/xkpi/src/i915/xg_i915_pm.c	2026-12-15 04:33:47
+@@ -20,6 +20,7 @@
+ #include "gt/intel_gt.h"
+ 
+ #include "xg_i915.h"
++#include "xg_display_hook.h"
+ 
+ extern struct drm_i915_private *xg_i915_dev(void);
+ 
+@@ -132,6 +133,7 @@
+ 	if (pm->complete)
+ 		(pm->complete)(kdev);
+ 	xg_flip_pm_restore();
++	xg_display_audio_resume();	/* A1/A2 (HP): display audio codec registers + X1 hw ELD; no-op unless armed */
+ out:
+ 	xg_pm_suspended = 0;
+ 	xg_pm_tr.res_rc = rc;

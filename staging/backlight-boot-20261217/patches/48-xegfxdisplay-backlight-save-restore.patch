@@ -1,0 +1,162 @@
+diff -ru edit-a/Info.plist edit-b/Info.plist
+--- a/Info.plist	2026-12-17 02:45:01
++++ b/Info.plist	2026-12-17 02:49:26
+@@ -15,9 +15,9 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>0.7.3</string>
++	<string>0.7.4</string>
+ 	<key>CFBundleVersion</key>
+-	<string>0.7.3</string>
++	<string>0.7.4</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>XeGfxExtFramebuffer</key>
+diff -ru edit-a/src/XeGfxDisplay.cpp edit-b/src/XeGfxDisplay.cpp
+--- a/src/XeGfxDisplay.cpp	2026-12-17 02:45:01
++++ b/src/XeGfxDisplay.cpp	2026-12-17 02:49:26
+@@ -168,7 +168,7 @@
+ /*
+  * M3c S3: write a gate back to NVRAM.  This is the ONLY write path in the
+  * kext, it is only reached from the S3 watchdog, and it touches nothing but
+- * /options.  nvram(8) reads integers as 1..4 little-endian bytes; always
++ * /options.  (B2 also writes xegfx-disp-bllevel through it, gated.)  nvram(8) reads integers as 1..4 little-endian bytes; always
+  * store the canonical 4-byte form so a later phase can trust the width.
+  *
+  * Clearing a gate is an explicit write of 0: removeProperty() on /options
+@@ -3228,6 +3228,24 @@
+  */
+ static const SInt32 kXeGfxMinBacklight = 5;   /* never 0: some panels switch the backlight off completely */
+ 
++/*
++ * B2 (gate NVRAM xegfx-disp-blsave=1; absent or 0 = B1 exactly as before): the brightness survives a restart and the
++ * display power path stops flashing 100 %.
++ * - CoreBrightness drives only "linear-brightness" (measured: after many changes IODisplayParameters still has
++ *   brightness=100 from the takeover, linear-brightness=the user's value).  That value is the user's brightness: it is
++ *   written to NVRAM xegfx-disp-bllevel (percent, 4 bytes LE) 2 s after the last change, only when it changed.
++ * - At the takeover publishBacklight() puts the panel at the saved level before AppleBacklightDisplay exists, so
++ *   loginwindow's CoreBrightness reads it as the current brightness instead of the firmware's 100 % (a Mac does the
++ *   same with AppleBacklight's NVRAM "backlight-level").
++ * - AppleBacklightDisplay::updatePowerParam() sends "brightness" 0 (off) / 1 (dim) / min(255, stale dictionary value)
++ *   (on), so every display-on, sleep entry and AC switch put the panel at 100 % until CoreBrightness re-sent its value
++ *   (log: "B1 backlight 100%" then the user level 80 ms later).  With the gate on, a "brightness" above 1 means "on at
++ *   the current brightness" and uses the user's level.
++ */
++#define XEGFX_NVRAM_BLSAVE  "xegfx-disp-blsave"
++#define XEGFX_NVRAM_BLLEVEL "xegfx-disp-bllevel"
++static const uint32_t kXeGfxBlSaveDelayMs = 2000;
++
+ class XeGfxBacklightHandler : public IODisplayParameterHandler {
+     OSDeclareDefaultStructors(XeGfxBacklightHandler)
+     XeGfxKmsBacklightFn fFn = nullptr;
+@@ -3235,9 +3253,13 @@
+     thread_call_t fApply = nullptr;
+     volatile SInt32 fPending = -1;
+     SInt32 fLevel = 100;
++    thread_call_t fSave = nullptr;      /* B2: non-null only with the gate on */
++    volatile SInt32 fUser = -1;         /* B2: the user's brightness (linear-brightness), 0..100 */
++    SInt32 fSaved = -1;                 /* B2: what NVRAM holds */
+     static void applyFire(thread_call_param_t me, thread_call_param_t);
++    static void saveFire(thread_call_param_t me, thread_call_param_t);
+ public:
+-    static XeGfxBacklightHandler *with(XeGfxKmsBacklightFn fn, void *ctx, uint32_t level);
++    static XeGfxBacklightHandler *with(XeGfxKmsBacklightFn fn, void *ctx, uint32_t level, int32_t saved);
+     bool setDisplay(IODisplay *display) APPLE_KEXT_OVERRIDE;
+     bool doIntegerSet(OSDictionary *params, const OSSymbol *paramName, UInt32 value) APPLE_KEXT_OVERRIDE;
+     bool doDataSet(const OSSymbol *, OSData *) APPLE_KEXT_OVERRIDE { return false; }
+@@ -3247,7 +3269,7 @@
+ OSDefineMetaClassAndStructors(XeGfxBacklightHandler, IODisplayParameterHandler)
+ 
+ XeGfxBacklightHandler *
+-XeGfxBacklightHandler::with(XeGfxKmsBacklightFn fn, void *ctx, uint32_t level)
++XeGfxBacklightHandler::with(XeGfxKmsBacklightFn fn, void *ctx, uint32_t level, int32_t saved)
+ {
+     XeGfxBacklightHandler *h = OSTypeAlloc(XeGfxBacklightHandler);
+     if (!h || !h->init()) { OSSafeReleaseNULL(h); return nullptr; }
+@@ -3256,6 +3278,12 @@
+     h->fApply = thread_call_allocate(applyFire, h);
+     h->fLevel = level <= 100 ? (SInt32)level : 100;
+     if (!h->fApply) { h->release(); return nullptr; }
++    if (saved >= 0) {   /* B2 gate on: saved = the NVRAM level, 0 when there is none yet */
++        h->fSaved = saved;
++        h->fUser = h->fLevel;
++        h->fSave = thread_call_allocate(saveFire, h);
++        if (!h->fSave) XLOG("B2: save thread call allocation failed -- B2 off this boot");
++    }
+     return h;
+ }
+ 
+@@ -3267,6 +3295,11 @@
+         while (!thread_call_free(fApply)) { thread_call_cancel(fApply); IOSleep(1); }
+         fApply = nullptr;
+     }
++    if (fSave) {
++        thread_call_cancel(fSave);
++        while (!thread_call_free(fSave)) { thread_call_cancel(fSave); IOSleep(1); }
++        fSave = nullptr;
++    }
+     IODisplayParameterHandler::free();
+ }
+ 
+@@ -3294,12 +3327,36 @@
+ XeGfxBacklightHandler::doIntegerSet(OSDictionary *, const OSSymbol *paramName, UInt32 value)
+ {
+     if (paramName != gIODisplayBrightnessKey && paramName != gIODisplayLinearBrightnessKey) return false;
+-    fPending = value > 100 ? 100 : (SInt32)value;
++    SInt32 v = value > 100 ? 100 : (SInt32)value;
++    if (fSave) {
++        if (paramName == gIODisplayLinearBrightnessKey) {
++            uint64_t deadline;
++            fUser = v;
++            clock_interval_to_deadline(kXeGfxBlSaveDelayMs, kMillisecondScale, &deadline);
++            thread_call_enter_delayed(fSave, deadline);   /* re-arming moves the deadline: one write per settle */
++        } else if (v > 1 && fUser >= 0) {
++            v = fUser;                                    /* power path "on": the user's level, not the stale 100 */
++        }
++    }
++    fPending = v;
+     thread_call_enter(fApply);
+     return true;
+ }
+ 
+ void
++XeGfxBacklightHandler::saveFire(thread_call_param_t p, thread_call_param_t)
++{
++    XeGfxBacklightHandler *me = (XeGfxBacklightHandler *)p;
++    SInt32 v = me->fUser;
++    if (v < kXeGfxMinBacklight) v = kXeGfxMinBacklight;
++    if (v > 100 || v == me->fSaved) return;
++    if (xgNvramSetU32(XEGFX_NVRAM_BLLEVEL, (uint32_t)v)) {
++        XLOG("B2: saved brightness %d%% to NVRAM %s (was %d%%)", (int)v, XEGFX_NVRAM_BLLEVEL, (int)me->fSaved);
++        me->fSaved = v;
++    }
++}
++
++void
+ XeGfxBacklightHandler::applyFire(thread_call_param_t p, thread_call_param_t)
+ {
+     XeGfxBacklightHandler *me = (XeGfxBacklightHandler *)p;
+@@ -3330,7 +3387,21 @@
+         XLOG("B1: core has no panel backlight (0x%x) -- no brightness control", rc);
+         return;
+     }
+-    fBacklight = XeGfxBacklightHandler::with(fn, fCtx, level);
++    /* B2: put the panel at the saved brightness before anything reads it (gate xegfx-disp-blsave=1) */
++    int32_t saved = -1;
++    uint32_t gate = 0, want = 0;
++    if (xgNvramU32(XEGFX_NVRAM_BLSAVE, &gate) && gate == 1) {
++        saved = 0;
++        if (xgNvramU32(XEGFX_NVRAM_BLLEVEL, &want) && want >= (uint32_t)kXeGfxMinBacklight && want <= 100) {
++            uint32_t now = 0, firmware = level;
++            rc = fn(fCtx, (int32_t)want, &now);
++            if (rc == XEGFX_OK) { level = want; saved = (int32_t)want; }
++            XLOG("B2: restored saved brightness %u%% (firmware left %u%%, rc 0x%x, panel reads %u%%)", want, firmware, rc, now);
++        } else {
++            XLOG("B2: no saved brightness yet (NVRAM %s), panel stays at %u%%", XEGFX_NVRAM_BLLEVEL, level);
++        }
++    }
++    fBacklight = XeGfxBacklightHandler::with(fn, fCtx, level, saved);
+     if (!fBacklight) { XLOG("B1: backlight handler allocation failed"); return; }
+     fBacklight->setName("backlight");
+     if (!fBacklight->attach(this)) {

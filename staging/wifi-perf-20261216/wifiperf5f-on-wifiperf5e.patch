@@ -1,0 +1,128 @@
+diff -ruN -x build -x *.pyc -x __pycache__ wifi-perf5e-shared/itlwm/hal_iwx/ItlIwx.cpp wifi-perf5f-bafix/itlwm/hal_iwx/ItlIwx.cpp
+--- wifi-perf5e-shared/itlwm/hal_iwx/ItlIwx.cpp	2026-12-17 02:41:46
++++ wifi-perf5f-bafix/itlwm/hal_iwx/ItlIwx.cpp	2026-12-17 03:26:08
+@@ -881,7 +881,10 @@
+ // [0 outside, 1 in a window][beacon, probe req, probe resp, AWDL action, other action, other mgmt, ctrl, group data,
+ // unicast data to us, other unicast data]; BSSID = AWDL's / foreign (mgmt and ToDS=FromDS=0 data).
+ static uint32_t itlNekoVarAsked, itlNekoVar, itlNekoVarFaultMark, itlNekoVarReverts;
+-static uint32_t itlNekoAwdlGroup[2];   // wifiperf5e: group data with AWDL's BSSID on the listener's channel [out, win]
++static uint32_t itlNekoAwdlGroup[2];
++static uint32_t itlNekoBaidRemoves, itlNekoBaidErrors, itlNekoBaidSkips;   // wifiperf5f: BAID before STA_REMOVE
++static uint32_t itlNekoSharedFaults;    // wifiperf5f: firmware faults while a shared variant ran (re-armed up to 3)
++static uint64_t itlNekoFaultUS;         // wifiperf5f: last firmware fault seen by the tick (router guard ignores 30 s)   // wifiperf5e: group data with AWDL's BSSID on the listener's channel [out, win]
+ static uint32_t itlNekoVarEarly();
+ static uint32_t itlNekoCh[2][10], itlNekoChAwdlBssid[2], itlNekoChForeign[2];
+ static bool itlNekoForceBssid;                // wifiperf5d variants 7/8
+@@ -967,6 +970,7 @@
+              "probereq %u/%u proberesp %u/%u awdl-af %u/%u other-af %u/%u mgmt %u/%u ctrl %u/%u gdata %u/%u "
+              "ucast-us %u/%u ucast-other %u/%u, awdl-bssid %u/%u foreign %u/%u; other-af cat ba %u public %u vendor %u "
+              "other %u first %02x %02x %02x %02x %02x %02x %02x %02x; force bssid %d mcastport %d; awdl gdata %u/%u; "
++             "sta-remove baid removes %u errors %u skips %u, shared faults %u; "
+              "nekobssid %d: sessions %d, now %d (sets %u, clears %u, errors %u), ucast rx %u"
+              ,
+              itlAudit, !!(itlAudit & kItlAuditSleepGuard), !!(itlAudit & kItlAuditPollFix), !!(itlAudit & kItlAuditRxTrim),
+@@ -993,6 +997,7 @@
+              itlNekoOtherFirst[0], itlNekoOtherFirst[1], itlNekoOtherFirst[2], itlNekoOtherFirst[3],
+              itlNekoOtherFirst[4], itlNekoOtherFirst[5], itlNekoOtherFirst[6], itlNekoOtherFirst[7],
+              int(itlNekoForceBssid), int(awdlMcastPort30), itlNekoAwdlGroup[1], itlNekoAwdlGroup[0],
++             itlNekoBaidRemoves, itlNekoBaidErrors, itlNekoBaidSkips, itlNekoSharedFaults,
+              int(itlNekoBssidOn()),
+              int(itlNekoBssid.any()), int(itlNekoBssidApplied), itlNekoBssidSets, itlNekoBssidClears,
+              itlNekoBssidErrors, itlNekoRxUcast
+@@ -12184,8 +12189,8 @@
+         }
+         if (lvl) {
+             const int rgen = sc->sc_generation;
+-            if (itlNekoRx())
+-                itlNekoGuard.trip(rnow);   // wifiperf5: back the listener filter off (the MAC send below carries it)
++            if (itlNekoRx() && (!itlNekoFaultUS || rnow - itlNekoFaultUS > 30000000ULL))
++                itlNekoGuard.trip(rnow);   // wifiperf5f: not while the router link is down from a firmware restart   // wifiperf5: back the listener filter off (the MAC send below carries it)
+             awdlInfraRecover33LastLevel = lvl;
+             awdlInfraRecover33LastUS = rnow;
+             if (awdlPromiscGate32On && awdlPromiscGate32.allowed())
+@@ -23857,6 +23862,15 @@
+             b.action = htole32(IWX_RX_BAID_ACTION_REMOVE);
+             b.u.remove.sta_id_mask = htole32(1u << cmd->sta_id);
+             b.u.remove.tid = htole32(cmd->remove_immediate_ba_tid);
++            // wifiperf5f: a session the firmware no longer has (iwx_awdl_sta_remove already took it) is not removed twice
++            itlNekoBssid.sync(sc->sc_generation);
++            if (itlNekoRx() && cmd->sta_id < ItlNeko::Bssid::kStations &&
++                !(itlNekoBssid.tids[cmd->sta_id] & (1U << (cmd->remove_immediate_ba_tid & 15)))) {
++                ++itlNekoBaidSkips;
++                if (status)
++                    *status = okStatus;
++                return 0;
++            }
+         }
+         err = iwx_send_cmd_pdu_status(sc,
+             iwx_cmd_id(IWX_RX_BAID_ALLOCATION_CONFIG_CMD, IWX_DATA_PATH_GROUP, 0),
+@@ -23993,6 +24007,30 @@
+     // -itlawdlfixdfs2: queues and station go while the listener's link is active, as Linux removes them before it
+     // deactivates a link (no-op unless that link is parked).
+     const int fixDfs2Hold = !(flags & IWX_CMD_ASYNC) ? awdlFixDfs2HoldBegin(sc) : 0;
++    // wifiperf5f: the station's receive Block Ack sessions go first (Linux iwl_mld_remove_sta; the Meteor Lake
++    // branch's stationRemove). 12-17 03:11 var 9: UMAC assert 0x2010303a with STA_REMOVE (0x0c) as the last host
++    // command while peers' ADDBA sessions were open.
++    itlNekoBssid.sync(gen);
++    if (itlNekoRx() && rm->sta_id < ItlNeko::Bssid::kStations && itlNekoBssid.tids[rm->sta_id]) {
++        const uint16_t open = itlNekoBssid.tids[rm->sta_id];
++        for (unsigned tid = 0; tid < 16 && gen == sc->sc_generation; ++tid) {
++            if (!(open & (1U << tid)))
++                continue;
++            struct iwx_rx_baid_cfg_cmd b;
++            memset(&b, 0, sizeof(b));
++            b.action = htole32(IWX_RX_BAID_ACTION_REMOVE);
++            b.u.remove.sta_id_mask = htole32(1u << rm->sta_id);
++            b.u.remove.tid = htole32(tid);
++            const int berr = iwx_send_cmd_pdu(sc, iwx_cmd_id(IWX_RX_BAID_ALLOCATION_CONFIG_CMD, IWX_DATA_PATH_GROUP, 0),
++                                              flags, sizeof(b), &b);
++            ++(berr ? itlNekoBaidErrors : itlNekoBaidRemoves);
++            itlNekoBssid.removed(rm->sta_id, tid);
++        }
++        if (gen != sc->sc_generation) {
++            awdlFixDfs2HoldEnd(sc, fixDfs2Hold);
++            return 0;   // firmware restarted: the station is gone with it
++        }
++    }
+     if (uint16_t *tids = awdlMldStaQueueMask(gen, rm->sta_id)) {
+         const uint16_t mask = *tids;
+         *tids = 0;
+@@ -25394,12 +25432,21 @@
+         const bool nosp = itlCfgArg("-itlfixdfs2nosp");
+         ++itlNekoVarReverts;
+         XYLog("%s: wifi-perf: nekovar %u reverted to 0 after a firmware fault\n", DEVNAME(sc), itlNekoVar);
+-        if (itlNekoSharedVar(itlNekoVar)) {   // wifiperf5e: shared stays (no own channel this boot), filter GRP only
+-            itlNekoVar = 0;
+-            itlNekoForceBssid = false;
+-            awdlMcastPort30 = awdlMcastPort30Boot;
+-            itlNekoGuard.trips = ItlNeko::Guard::kMaxTrips;
++        if (itlNekoSharedVar(itlNekoVar)) {
++            // wifiperf5f: the shared variant stays armed; filter GRP for 60 s after each fault (the guard's back-off),
++            // and after the 3rd fault of the boot GRP only, no BSSID, no multicast port (wifiperf5e's fallback).
++            itlNekoFaultUS = awdlUptimeUS();
+             itlNekoVarFaultMark = itlFwFaultRestarts;
++            --itlNekoVarReverts;   // counted as a shared fault, not a revert
++            if (++itlNekoSharedFaults >= 3) {
++                ++itlNekoVarReverts;
++                itlNekoVar = 0;
++                itlNekoForceBssid = false;
++                awdlMcastPort30 = awdlMcastPort30Boot;
++                itlNekoGuard.trips = ItlNeko::Guard::kMaxTrips;
++            } else {
++                itlNekoGuard.untilUS = itlNekoFaultUS + ItlNeko::Guard::kBackoffUS;
++            }
+         } else {
+         itlNekoVarApply(0);
+         awdlFixDfs2Roc = roc;
+diff -ruN -x build -x *.pyc -x __pycache__ wifi-perf5e-shared/tools/build.py wifi-perf5f-bafix/tools/build.py
+--- wifi-perf5e-shared/tools/build.py	2026-12-17 02:41:46
++++ wifi-perf5f-bafix/tools/build.py	2026-12-17 03:26:16
+@@ -13,7 +13,7 @@
+ NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.0'
+ # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
+ TARGETS={
+-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf5e',skip=('macOS15','macOS14','macOS13')),
++    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf5f',skip=('macOS15','macOS14','macOS13')),
+     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.7.0-beta.4-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
+     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.7.0-beta.4-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),

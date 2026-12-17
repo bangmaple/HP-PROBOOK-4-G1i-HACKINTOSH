@@ -1,0 +1,12 @@
+42102a90679fe00ce9f52fa5d38b0bb72924320a64118a086450cc13c69ef9f3  ForbiddenItlwm.kext/Contents/MacOS/ForbiddenItlwm
+8631bd401389df12a1597a1c2cc2689ce0dfd722f75ae97884ee1b818a5a4ca8  patches/0001-net80211-6-GHz-channel-flag-and-index-number-split.patch
+cbbaa13d1127acd9616a3109f8808fb183588aa01b0f454ffbddce9e41575697  patches/0002-iwx-build-6-GHz-channels-from-the-UHB-profile-opt-in.patch
+179363909355de2c0b88510267cd3f0974e84496bd649fa0355c19d58505d526  patches/0003-Apple-side-report-6-GHz-channels-to-IO80211-WCL.patch
+03b65970d4abda7210c786e613dcfcc39317cafe4d35dd28493b1aa7bd4236c1  patches/0004-iwx-scan-non-PSC-6-GHz-channels-when-macOS-lists-the.patch
+d4da1351f170e371d017c5d35036da4c46be42305f4abcd3e296eefe9a32546c  patches/0005-tests-host-test-for-the-WCL-6-GHz-chanspec-channel-i.patch
+da24fd11bbcd9df6b057a6b1bcd273436142c4a072b1776e2dd0ae9c789fd9f2  patches/0006-AWDL-CHANNELS_INFO-leave-6-GHz-out-of-the-band-less-.patch
+b56e19c6fd1856a314ae10d50b407917c3dcb37865f9773a0d57513085a7ce36  patches/0007-iwx-6-GHz-scan-channels-force-passive-and-channel-map-diagnostic.patch
+a0084a0986ff4dd82ccc624a101959a45ce66d6ec4d9fad9b1ca7e79b2f560ab  patches/0008-net80211-HE-on-6-GHz-band-caps-element-6-GHz-operation-width-no-HT-VHT.patch
+f7834ca2e2e0521e8cdad6e4b101c324895bba00fbb683592b28cb61859a52c0  patches/0009-iwx-HE-for-6-GHz-BSS-on-MLD-firmware-LINK-STA-config.patch
+992a86572de8ebe5aa77476f3493e2d26099cef5dd214a07cf733db5c8faf8ba  README.txt
+de3dada9495e0f690fa985bac742d88728de10d7af100c0fcade8da6fbe845d8  ~/hackintosh/tools/hp/wifi6g-stage.sh

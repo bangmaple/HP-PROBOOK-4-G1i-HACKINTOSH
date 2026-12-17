@@ -1,0 +1,171 @@
+--- a/gpu/xkpi/src/i915/xg_display_hook.c
++++ b/gpu/xkpi/src/i915/xg_display_hook.c
+@@ -1344,6 +1344,7 @@
+ #include "intel_panel.h"
+ #include "intel_backlight.h"
+ #include "intel_display_driver.h"
++#include "intel_display_irq.h"	/* 50: gen8_irq_power_well_post_enable */
+ #include "intel_crtc.h"		/* X1: intel_crtc_for_pipe() was implicitly declared (int return, pointer truncated by cltq) */
+ #include "gem/i915_gem_object.h"
+ #include <drm/drm_fourcc.h>
+@@ -4538,6 +4539,13 @@
+ 	int i;
+ 	char line[160];
+ 
++	/*
++	 * 50: the pipe's DE interrupt enables.  gen8_de_irq_postinstall() sets IER only for pipes whose power domain
++	 * i915 already counted as on; at K1 that was not yet pipe A, and a full modeset sets it later through the
++	 * power well's post_enable.  A fastset never does, so vblank stayed silent (03:18: the counter moved once, from
++	 * the enable-time hardware read, and flip_done waited 10 s).  Do what post_enable does for this pipe.
++	 */
++	gen8_irq_power_well_post_enable(to_i915(display->drm), BIT(crtc->pipe));
+ 	drm_crtc_vblank_reset(&crtc->base);
+ 	intel_crtc_vblank_on(cs);
+ 	if (drm_crtc_vblank_get(&crtc->base) != 0) {
+@@ -4545,14 +4553,15 @@
+ 		xg_disp_line(display, "kms: fastboot skipped: vblank get failed on the firmware pipe");
+ 		return (false);
+ 	}
++	/* two counted interrupts, not one: enabling vblank already bumps the counter once from the hardware frame count */
+ 	c0 = drm_crtc_vblank_count(&crtc->base);
+-	for (i = 0; i < 10 && drm_crtc_vblank_count(&crtc->base) == c0; i++)
++	for (i = 0; i < 10 && drm_crtc_vblank_count(&crtc->base) < c0 + 2; i++)
+ 		msleep(10);
+ 	c1 = drm_crtc_vblank_count(&crtc->base);
+ 	drm_crtc_vblank_put(&crtc->base);
+-	if (c1 == c0) {
++	if (c1 < c0 + 2) {
+ 		intel_crtc_vblank_off(cs);
+-		xg_disp_line(display, "kms: fastboot skipped: no vblank on the firmware pipe within 100 ms");
++		xg_disp_line(display, "kms: fastboot skipped: no vblank interrupts on the firmware pipe within 100 ms");
+ 		return (false);
+ 	}
+ 	snprintf(line, sizeof(line), "kms: fastboot vblank on: %s counter %llu -> %llu", crtc->base.name,
+@@ -4563,7 +4572,97 @@
+ 
+ /* a fastset waits for one or two vblanks; anything near the 10 s flip_done timeout means it did not latch cleanly */
+ #define XG_FASTBOOT_MAX_US	150000ULL
++
++/*
++ * 50: the fastset commit, nonblocking, with flip_done waited for at most 150 ms in real time.  Only a true fastset
++ * (no modeset) is committed: check first, -EAGAIN when i915 wants a modeset or an encoder refuses initial_fastset.
++ * If flip_done does not come in time, complete it ourselves so the next commit (the fallback modeset) does not wait
++ * drm's 10 s dependency timeout on it (03:18: 2 x 10 s); its event, if armed later, completes it again (harmless).
++ */
++static int
++xg_kms_fastboot_commit(struct intel_display *display, struct intel_crtc *crtc, struct drm_framebuffer *fb,
++    unsigned long long *us_out, const char **what)
++{
++	struct intel_plane *primary = to_intel_plane(crtc->base.primary);
++	struct drm_crtc_commit *commit = NULL;
++	struct drm_modeset_acquire_ctx ctx;
++	struct drm_atomic_state *state;
++	struct intel_crtc_state *cs;
++	struct drm_plane_state *ps;
++	struct intel_encoder *encoder;
++	u64 t0 = ktime_get_ns();
++	int ret;
++
++	*what = "-";
++	state = drm_atomic_state_alloc(display->drm);
++	if (state == NULL)
++		return (-ENOMEM);
++	drm_modeset_acquire_init(&ctx, 0);
++	state->acquire_ctx = &ctx;
++	to_intel_atomic_state(state)->internal = true;
++retry:
++	cs = intel_atomic_get_crtc_state(state, crtc);
++	if (IS_ERR(cs)) {
++		ret = PTR_ERR(cs);
++		goto out;
++	}
++	ret = drm_atomic_add_affected_planes(state, &crtc->base);
++	if (ret)
++		goto out;
++	cs->uapi.color_mgmt_changed = true;	/* as intel_initial_commit() */
++	for_each_intel_encoder_mask(display->drm, encoder, cs->uapi.encoder_mask)
++		if (encoder->initial_fastset_check != NULL && !encoder->initial_fastset_check(encoder, cs)) {
++			ret = -EAGAIN;
++			goto out;
++		}
++	ps = drm_atomic_get_plane_state(state, &primary->base);
++	if (IS_ERR(ps)) {
++		ret = PTR_ERR(ps);
++		goto out;
++	}
++	ret = drm_atomic_set_crtc_for_plane(ps, &crtc->base);
++	if (ret)
++		goto out;
++	drm_atomic_set_fb_for_plane(ps, fb);
++	ps->src_x = ps->src_y = 0;
++	ps->src_w = (u32)fb->width << 16;
++	ps->src_h = (u32)fb->height << 16;
++	ps->crtc_x = ps->crtc_y = 0;
++	ps->crtc_w = fb->width;
++	ps->crtc_h = fb->height;
++	ret = drm_atomic_check_only(state);
++	if (ret == 0 && intel_crtc_needs_modeset(cs))
++		ret = -EAGAIN;	/* a modeset here would only repeat the fallback's blank, without its 8 bpc/DRRS rules */
++	if (ret == 0) {
++		*what = cs->update_pipe ? "fastset" : "unchanged";
++		ret = drm_atomic_nonblocking_commit(state);
++		if (ret == 0 && cs->uapi.commit != NULL)
++			commit = drm_crtc_commit_get(cs->uapi.commit);
++	}
++out:
++	if (ret == -EDEADLK) {
++		drm_atomic_state_clear(state);
++		drm_modeset_backoff(&ctx);
++		goto retry;
++	}
++	if (ret == 0)
++		gXgKmsCommitted = 1;
++	drm_atomic_state_put(state);
++	drm_modeset_drop_locks(&ctx);
++	drm_modeset_acquire_fini(&ctx);
++	if (commit != NULL) {
++		u64 left = XG_FASTBOOT_MAX_US - min((ktime_get_ns() - t0) / 1000, XG_FASTBOOT_MAX_US);
+ 
++		if (wait_for_completion_timeout(&commit->flip_done, usecs_to_jiffies(left) + 1) == 0) {
++			complete_all(&commit->flip_done);
++			ret = -ETIMEDOUT;
++		}
++		drm_crtc_commit_put(commit);
++	}
++	*us_out = (ktime_get_ns() - t0) / 1000;
++	return (ret);
++}
++
+ /* fastboot bit 1: the firmware pipe drives the eDP in the preferred mode m */
+ static bool
+ xg_kms_fastboot_match(struct intel_crtc *active, struct intel_connector *edp, const struct drm_display_mode *m)
+@@ -4728,21 +4827,16 @@
+ 			if (booted == NULL && (xg_kms_fastboot_level() & 2)) {
+ 				if (xg_kms_fastboot_match(active, edp, m)) {
+ 					if (xg_kms_fastboot_vblank_on(display, active)) {
+-						u64 t0 = ktime_get_ns(), us;
++						unsigned long long us;
++						const char *what;
++						int rc = xg_kms_fastboot_commit(display, active, fb, &us, &what);
++						char line[160];
+ 
+-						gXgKmsLastCommitRet = -EINVAL;
+-						xg_kms_check_one(display, active, edp, fb, NULL, false, 0, true, "fastboot readout");
+-						us = (ktime_get_ns() - t0) / 1000;
+-						if (gXgKmsLastCommitRet == 0 && us <= XG_FASTBOOT_MAX_US)
++						snprintf(line, sizeof(line), "kms: fastboot commit %s: %d, flip_done in %llu us%s", what, rc,
++						    us, rc == 0 ? "" : "; the full modeset instead");
++						xg_disp_line(display, line);
++						if (rc == 0)
+ 							booted = m;
+-						else {
+-							snprintf(tag, sizeof(tag), "kms: fastboot rc %d in %llu us", gXgKmsLastCommitRet,
+-							    (unsigned long long)us);
+-							xg_disp_line(display, gXgKmsLastCommitRet != 0 ?
+-							    "kms: fastboot commit refused; the full modeset instead" :
+-							    "kms: fastboot commit too slow (> 150 ms); the full modeset instead");
+-							xg_disp_line(display, tag);
+-						}
+ 					}
+ 				} else
+ 					xg_disp_line(display, "kms: fastboot skipped: the firmware pipe is not the eDP's preferred mode");

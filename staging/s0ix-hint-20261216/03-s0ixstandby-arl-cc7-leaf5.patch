@@ -1,0 +1,53 @@
+--- a/S0ixStandby/S0ixStandby.cpp	2026-12-16 17:23:24
++++ b/S0ixStandby/S0ixStandby.cpp	2026-12-16 17:24:04
+@@ -308,6 +308,11 @@
+ 	{ 0xC5, kPC2 | kPC6 | kPC10 }, { 0xC6, kPC2 | kPC6 | kPC10 },
+ };
+ static bool isArrowLake(uint32_t model) { return model == 0xC5 || model == 0xC6; }
++// HP patch 03: on Arrow Lake the P-cores (incl. the boot CPU) count MWAIT C10 (0x60) residency in core C7
++// (MSR 0x3FE), not C6: XCPM's deep_idle_last_stats says CC7 99 % with the Ice Lake spoof while 0x3FD stays 0.
++// Linux perf cstate lists CORE_C7_RES for ARL-H (adl_cstates); Apple pmtelemetry reads 0x3FE on every CPU here.
++// -s0ixnoarlcc7 = previous behaviour (CC7 shown as 0, MSR not read).
++static bool gArlCc7 = true;
+ 
+ // MSR_PKG_CST_CONFIG_CONTROL (0xE2), Skylake+ client encoding of bits 3:0.
+ static const uint32_t kMsrPkgCstConfig = 0xE2;
+@@ -482,14 +487,27 @@
+ 	setProperty("CPU model", (unsigned long long)model, 32);
+ 	setupBlockerReport(model);
+ 	if (isArrowLake(model))
+-		setProperty("HP patches", "01 ARL C-state meter, 02 ARL two-PMC blocker report (S0ixArl.cpp, set up 30 s after start; -s0ixnoarl = off)");
++		setProperty("HP patches", "01 ARL C-state meter, 02 ARL two-PMC blocker report (S0ixArl.cpp, set up 30 s after start; -s0ixnoarl = off), 03 ARL boot-core CC7 + raw CPUID leaf 5 (-s0ixnoarlcc7 = off)");
++	if (isArrowLake(model)) {
++		gArlCc7 = !bootArg("-s0ixnoarlcc7");
++		// Raw CPUID (the OpenCore Cpuid1Data spoof only changes what XNU stores, not the instruction):
++		// leaf 5 EDX nibble n = sub-states of MWAIT hint (n-1)<<4, i.e. which hints this CPU really accepts.
++		uint32_t a5, b5, c5, d5;
++		cpuid(5, a5, b5, c5, d5);
++		char hints[160]; int hn = snprintf(hints, sizeof(hints), "EDX 0x%08x, ECX 0x%x; hints:", d5, c5);
++		for (uint32_t n = 1; n < 8 && hn > 0 && hn < (int)sizeof(hints); n++)
++			for (uint32_t sub = 0; sub < ((d5 >> (4 * n)) & 0xF) && hn < (int)sizeof(hints) - 8; sub++)
++				hn += snprintf(hints + hn, sizeof(hints) - (size_t)hn, " 0x%02x", ((n - 1) << 4) | sub);
++		setProperty("ARL MWAIT leaf 5", hints);
++	}
+ 	setProperty("C-state meter", cstateMask != 0);
+ 	if (cstateMask && isArrowLake(model)) {
+ 		// HP sleep-audit: read every MSR the sleep path will read once now, at boot, so a CPU that lacks one
+ 		// faults here (boot the other OpenCore profile to recover) and never inside the Deep Idle halt.
+ 		uint64_t probe[2 + kCStateCount];
+ 		readHalt(probe);
+-		setProperty("ARL C-state probe", "ok: CC6, PC2, PC6, PC10 readable at boot (CC7/PC8/PC9 not read)");
++		setProperty("ARL C-state probe", gArlCc7 ? "ok: CC6, CC7, PC2, PC6, PC10 readable at boot (PC8/PC9 not read)"
++		                                           : "ok: CC6, PC2, PC6, PC10 readable at boot (CC7/PC8/PC9 not read: -s0ixnoarlcc7)");
+ 	}
+ 	if (cstateMask) {
+ 		// Package C-state limit: a value below C10 caps how deep the package
+@@ -1912,7 +1930,7 @@
+ void S0ixStandby::readHalt(uint64_t *out)
+ {
+ 	out[0] = rdmsr(kMsrCoreC6);
+-	out[1] = isArrowLake(cpuModel) ? 0 : rdmsr(kMsrCoreC7);   // HP sleep-audit: CC7 unverified on ARL
++	out[1] = (isArrowLake(cpuModel) && !gArlCc7) ? 0 : rdmsr(kMsrCoreC7);   // HP patch 03: CC7 on ARL unless -s0ixnoarlcc7
+ 	readCStates(out + 2);
+ }
+ 

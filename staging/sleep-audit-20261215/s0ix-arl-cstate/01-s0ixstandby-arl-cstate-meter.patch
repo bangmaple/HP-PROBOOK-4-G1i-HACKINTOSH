@@ -1,0 +1,38 @@
+--- a/S0ixStandby/S0ixStandby.cpp	2026-12-15 22:57:51
++++ b/S0ixStandby/S0ixStandby.cpp	2026-12-15 22:59:01
+@@ -302,7 +302,12 @@
+ 	{ 0x97, kNewer }, { 0x9A, kNewer }, { 0xBE, kNewer },   // Alder Lake
+ 	{ 0xB7, kNewer }, { 0xBA, kNewer }, { 0xBF, kNewer },   // Raptor Lake
+ 	{ 0xAA, kNewer }, { 0xAC, kNewer },             // Meteor Lake
++	// HP sleep-audit (not upstream): Arrow Lake-H/U (0xC5) and -S (0xC6). Only the package MSRs this
++	// machine is known to have: PC10 0x632 is LPIT's own FFixedHW residency entry on the HP ProBook 4 G1i;
++	// PC2/PC6 are read by XCPM/IOReport here every boot. PC8/PC9 and core C7 are left out (unverified).
++	{ 0xC5, kPC2 | kPC6 | kPC10 }, { 0xC6, kPC2 | kPC6 | kPC10 },
+ };
++static bool isArrowLake(uint32_t model) { return model == 0xC5 || model == 0xC6; }
+ 
+ // MSR_PKG_CST_CONFIG_CONTROL (0xE2), Skylake+ client encoding of bits 3:0.
+ static const uint32_t kMsrPkgCstConfig = 0xE2;
+@@ -477,6 +482,13 @@
+ 	setProperty("CPU model", (unsigned long long)model, 32);
+ 	setupBlockerReport(model);
+ 	setProperty("C-state meter", cstateMask != 0);
++	if (cstateMask && isArrowLake(model)) {
++		// HP sleep-audit: read every MSR the sleep path will read once now, at boot, so a CPU that lacks one
++		// faults here (boot the other OpenCore profile to recover) and never inside the Deep Idle halt.
++		uint64_t probe[2 + kCStateCount];
++		readHalt(probe);
++		setProperty("ARL C-state probe", "ok: CC6, PC2, PC6, PC10 readable at boot (CC7/PC8/PC9 not read)");
++	}
+ 	if (cstateMask) {
+ 		// Package C-state limit: a value below C10 caps how deep the package
+ 		// can go in Deep Idle, whatever the devices do.
+@@ -1889,7 +1901,7 @@
+ void S0ixStandby::readHalt(uint64_t *out)
+ {
+ 	out[0] = rdmsr(kMsrCoreC6);
+-	out[1] = rdmsr(kMsrCoreC7);
++	out[1] = isArrowLake(cpuModel) ? 0 : rdmsr(kMsrCoreC7);   // HP sleep-audit: CC7 unverified on ARL
+ 	readCStates(out + 2);
+ }
+ 

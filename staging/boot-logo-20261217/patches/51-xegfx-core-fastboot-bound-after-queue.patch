@@ -1,0 +1,55 @@
+--- a/gpu/xkpi/src/i915/xg_display_hook.c
++++ b/gpu/xkpi/src/i915/xg_display_hook.c
+@@ -4590,8 +4590,8 @@
+ 	struct intel_crtc_state *cs;
+ 	struct drm_plane_state *ps;
+ 	struct intel_encoder *encoder;
+-	u64 t0 = ktime_get_ns();
+-	int ret;
++	u64 t0 = ktime_get_ns(), t1 = 0, t2 = 0;
++	int ret, hw = -1;
+ 
+ 	*what = "-";
+ 	state = drm_atomic_state_alloc(display->drm);
+@@ -4635,7 +4635,9 @@
+ 		ret = -EAGAIN;	/* a modeset here would only repeat the fallback's blank, without its 8 bpc/DRRS rules */
+ 	if (ret == 0) {
+ 		*what = cs->update_pipe ? "fastset" : "unchanged";
++		t1 = ktime_get_ns();
+ 		ret = drm_atomic_nonblocking_commit(state);
++		t2 = ktime_get_ns();
+ 		if (ret == 0 && cs->uapi.commit != NULL)
+ 			commit = drm_crtc_commit_get(cs->uapi.commit);
+ 	}
+@@ -4651,15 +4653,28 @@
+ 	drm_modeset_drop_locks(&ctx);
+ 	drm_modeset_acquire_fini(&ctx);
+ 	if (commit != NULL) {
+-		u64 left = XG_FASTBOOT_MAX_US - min((ktime_get_ns() - t0) / 1000, XG_FASTBOOT_MAX_US);
+-
+-		if (wait_for_completion_timeout(&commit->flip_done, usecs_to_jiffies(left) + 1) == 0) {
++		/*
++		 * 51: the 150 ms bound starts when the commit is queued.  drm_atomic_nonblocking_commit() pins the
++		 * placeholder for scanout before it returns (prepare_fb: 36.9 MB shmem object, cache level + GGTT bind),
++		 * while the panel still shows the firmware plane; 03:40 spent the whole budget there and gave up at 152 ms.
++		 */
++		if (wait_for_completion_timeout(&commit->flip_done, usecs_to_jiffies(XG_FASTBOOT_MAX_US) + 1) == 0) {
++			hw = try_wait_for_completion(&commit->hw_done) ? 1 : 0;	/* 1: tail ran, event lost; 0: tail late */
+ 			complete_all(&commit->flip_done);
+ 			ret = -ETIMEDOUT;
+ 		}
+ 		drm_crtc_commit_put(commit);
+ 	}
+ 	*us_out = (ktime_get_ns() - t0) / 1000;
++	if (t1 != 0) {
++		char line[200];
++
++		snprintf(line, sizeof(line), "kms: fastboot timing: check %llu us, prepare+queue %llu us, flip_done wait %llu us%s",
++		    (unsigned long long)((t1 - t0) / 1000), (unsigned long long)((t2 - t1) / 1000),
++		    (unsigned long long)((ktime_get_ns() - t2) / 1000),
++		    hw < 0 ? "" : hw ? " (hw_done yes: the vblank event never came)" : " (hw_done no: the commit tail had not run)");
++		xg_disp_line(display, line);
++	}
+ 	return (ret);
+ }
+ 

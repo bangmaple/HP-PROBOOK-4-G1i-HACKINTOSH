@@ -1,0 +1,6 @@
+744ea8270b77af83c169570df118a5ed5e987bc21a811a74d9fcfc80681a0051  ./IntelHybridCores.kext/Contents/Info.plist
+7615ec9d50912326752a50cb2d2923f8bee2a8446a3c02a46d8eb74286143e07  ./IntelHybridCores.kext/Contents/MacOS/IntelHybridCores
+ceeb8df5e8ce4f1d422b61da5a43676407cbf2e75400ffdf3c52557a8098800e  ./README.md
+86faeb9105fa03e42925c10e8f6361bd623cf50b456cdf5a95faa47ff77f46b1  ./ihc-0.5.2-vs-0.5.1.patch
+e52f1fb9bdc371116bcb7d147d3b26e555bda3b758bf839e1ae2a2a7ab4fd9ea  ./install.sh
+6c02fcb3555ce8343250ae69d699b9f6aea14a952810afafe3a1d1c5c493db36  ./rollback.sh

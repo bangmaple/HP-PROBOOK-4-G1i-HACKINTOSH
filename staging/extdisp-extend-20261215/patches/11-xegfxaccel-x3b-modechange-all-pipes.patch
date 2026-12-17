@@ -1,0 +1,50 @@
+--- kexts/NVRM/accel/nvrm-accel.cpp	2026-12-15 18:56:42
++++ kexts/NVRM/accel/nvrm-accel.cpp	2026-12-15 18:56:56
+@@ -1070,6 +1070,14 @@
+         }
+         // X3: the external display is head 5 -- slotted, never parked as head 4 and never the primary framebuffer
+         if (nvXeIsExtFB(newService)) {
++            // X3b A/B: boot-arg xegfxx3noaccel leaves the external framebuffer unaccelerated (no head 5, no pipe), so
++            // WindowServer may draw it in software straight into its aperture (the pipe-B scanout)
++            int noacc = 0;
++            if (PE_parse_boot_argn("xegfxx3noaccel", &noacc, sizeof noacc) && noacc) {
++                ALOG("%s: XeGfxExtFramebuffer NOT slotted (boot-arg xegfxx3noaccel=%d): unaccelerated display",
++                     newService->getName(), noacc);
++                return true;
++            }
+             newService->retain();
+             if (OSCompareAndSwapPtr(nullptr, newService, (void *volatile *)&me->fFBs[kNvExtHead])) {
+                 OSBitOrAtomic(1u << kNvExtHead, &gNvHeadsPublished);
+@@ -1239,8 +1247,17 @@
+         uint8_t *dm = (uint8_t *)fDM;
+         ALOG("  delivering display_mode_will_change/did_change (nest %u, pipes %u)",
+              *(const volatile uint32_t *)(dm + 0x10c), *(const volatile uint32_t *)(dm + 0x108));
+-        fDM->display_mode_will_change(0);
+-        fDM->display_mode_did_change(0);
++        // X3b (extdisp-extend, hardware 12-15 18:53): the family's mode change takes a PIPE index and activates only
++        // that pipe.  Delivering it for pipe 0 alone left the external display's pipe 1 inactive (GATES: pipe 1
++        // active(+0x298) = 0), so WindowServer listed the display but never sent it a transaction (pipe_perform ==
++        // head-4 flips, iop_ok_h5 0) and the monitor stayed black.  Deliver it to every pipe; with one pipe (no X3)
++        // this is exactly the old (0, 0) pair.
++        uint32_t n = *(const volatile uint32_t *)(dm + 0x108);
++        if (n == 0 || n > 8) n = 1;
++        for (uint32_t i = 0; i < n; i++) {
++            fDM->display_mode_will_change(i);
++            fDM->display_mode_did_change(i);
++        }
+         reportPipeGates("after deliverModeChange");
+     }
+     void reportPipeGates(const char *when) {
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.2</string>
+-	<key>CFBundleVersion</key><string>0.1.2</string>
++	<key>CFBundleShortVersionString</key><string>0.1.3</string>
++	<key>CFBundleVersion</key><string>0.1.3</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

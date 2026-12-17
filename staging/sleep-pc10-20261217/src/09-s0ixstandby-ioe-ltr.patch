@@ -1,0 +1,177 @@
+--- a/S0ixStandby/S0ixStandby.hpp
++++ b/S0ixStandby/S0ixStandby.hpp
+@@ -426,6 +426,16 @@
+ 	uint32_t ltrIgnoreMask {0}, ltrIgnoreSaved {0}, ltrIgnoreHalt {0};
+ 	bool ltrIgnoreSet {false}, ltrIgnoreDone {false};
+ 	IOMemoryMap *ltrWMap {nullptr};
++	// HP patch 09: IOE PMC LTR (read at the halt with -s0ixpcidump) and opt-in s0ixioeltrignore=N (IOE LTR_IGNORE |= N for the halt)
++	uint32_t ioeLtrAtHalt[(0x1C10 - 0x1B00) / 4] {};
++	bool ioeLtrHaltValid {false}, ioeLtrSet {false};
++	uint32_t ioeLtrMask {0}, ioeLtrSaved {0}, ioeLtrHalt {0}, ioeLtrSleeps {0};
++	IOMemoryMap *ioeLtrWMap {nullptr};
++	void ioeLtrSetup();
++	void ioeLtrSleep();
++	void ioeLtrWake();
++	void ioeLtrCaptureHalt();
++	void ioeLtrPublish();
+ 	bool ltrPageOk() const;
+ 	void ltrCaptureHalt();
+ 	// -s0ixpcidump: read-only AHCI link state (S0ixSata.cpp, #30)
+--- a/S0ixStandby/S0ixStandby.cpp
++++ b/S0ixStandby/S0ixStandby.cpp
+@@ -470,6 +470,7 @@
+ 	l12Enabled = bootArg("-s0ixl12");
+ 	l12ClkPM = l12Enabled && bootArg("-s0ixclkpm");
+ 	{ uint32_t m = 0; if (PE_parse_boot_argn("s0ixltrignore", &m, sizeof(m))) ltrIgnoreMask = m; }
++	{ uint32_t m = 0; if (PE_parse_boot_argn("s0ixioeltrignore", &m, sizeof(m))) ioeLtrMask = m & 0xFFFFFFu; }   // IOE: 24 IPs (Linux ADL_NUM_IP_IGN_ALLOWED 23)
+ 	{ uint32_t d = 0; if (PE_parse_boot_argn("s0ixishdelay", &d, sizeof(d)) && d <= 3600) ishDelayS = d; }
+ 	if (!solPM) setProperty("SOL PCI PM", "off (-s0ixnosold3)");
+ 	{ uint32_t m = 0; if (PE_parse_boot_argn("s0ixhdacg", &m, sizeof(m))) hdaCgMask = m; }
+@@ -532,7 +533,7 @@
+ 	setProperty("CPU model", (unsigned long long)model, 32);
+ 	setupBlockerReport(model);
+ 	if (isArrowLake(model))
+-		setProperty("HP patches", "01 ARL C-state meter, 02 ARL two-PMC blocker report (S0ixArl.cpp, set up 30 s after start; -s0ixnoarl = off), 03 ARL boot-core CC7 + raw CPUID leaf 5 (-s0ixnoarlcc7 = off), 04 live report 60 s + timer leeway (-s0ixfasttimers = off), 05 Deep Idle other CPUs halt->off (opt-in -s0ixidleoff), 06 SSRAM 00:14.2 MSE for ARL requirement masks + IOE PMC (opt-in -s0ixssramen), 07+08 TCSS D3cold around the halt via SSDT-TCSSD3 PEPD.TCSO/TCSN (opt-in -s0ixtcssd3, direct IOM TD3C with -s0ixtcssiom)");
++		setProperty("HP patches", "01 ARL C-state meter, 02 ARL two-PMC blocker report (S0ixArl.cpp, set up 30 s after start; -s0ixnoarl = off), 03 ARL boot-core CC7 + raw CPUID leaf 5 (-s0ixnoarlcc7 = off), 04 live report 60 s + timer leeway (-s0ixfasttimers = off), 05 Deep Idle other CPUs halt->off (opt-in -s0ixidleoff), 06 SSRAM 00:14.2 MSE for ARL requirement masks + IOE PMC (opt-in -s0ixssramen), 07+08 TCSS D3cold around the halt via SSDT-TCSSD3 PEPD.TCSO/TCSN (opt-in -s0ixtcssd3, direct IOM TD3C with -s0ixtcssiom), 09 IOE PMC LTR at halt + opt-in s0ixioeltrignore=N");
+ 	// kext-audit 04: the awake-only live report ran every 10 s forever; 60 s with 25 % leeway lets the
+ 	// kernel coalesce it with other wakeups. -s0ixfasttimers restores 10 s without leeway.
+ 	if (bootArg("-s0ixfasttimers")) { liveMs = 10000; timerLeeway = false; }
+@@ -2078,6 +2079,7 @@
+ 			}
+ 			ltrCaptureHalt();
+ 			if (arlOn) { arlCapture(arlHalt, false); arlHaltValid = true; }
++			if (arlOn && pciDump) ioeLtrCaptureHalt();
+ 			if (pciDump) sataHalt();
+ 			return kIOReturnSuccess;
+ 		}
+@@ -2750,6 +2752,7 @@
+ 	if (lastSleepType == kSleepTypeDeepIdle) lanSleep(); else lanSleepValid = false;
+ 	if (lastSleepType == kSleepTypeDeepIdle) lpssSleep(); else lpssSleepValid = false;
+ 	if (lastSleepType == kSleepTypeDeepIdle) ltrIgnoreSleep();
++	if (lastSleepType == kSleepTypeDeepIdle) ioeLtrSleep();
+ 	if (lastSleepType == kSleepTypeDeepIdle && l12Enabled) l12Apply(); else l12Ran = false;
+ 	if (pciDump) pciSleep();
+ 	if (lastSleepType == kSleepTypeDeepIdle) sataSlumberSleep();
+@@ -2806,6 +2809,7 @@
+ 		rtcBlockCount++;
+ 	}
+ 	ltrIgnoreWake();
++	ioeLtrWake();
+ 	if (l12Enabled) l12Restore();
+ 	// Leave the EC GPE enable set: it is the EC's runtime GPE, which ACPI keeps
+ 	// enabled while awake anyway. Clearing it here (0.5.4 before this fix) could
+@@ -3030,6 +3034,7 @@
+ 		publishPci("PCIe link PM (awake)", false);
+ 	}
+ 	publishLtr();
++	ioeLtrPublish();
+ 	if (pciDump) publishSata();
+ 	if (l12Enabled && l12Ran) {
+ 		char lb[192];
+--- a/S0ixStandby/S0ixArl.cpp
++++ b/S0ixStandby/S0ixArl.cpp
+@@ -293,6 +293,7 @@
+ 		}
+ 	}
+ 	arlOn = true;
++	ioeLtrSetup();
+ }
+ 
+ // Interrupts may be off: MMIO reads only.
+@@ -468,8 +469,96 @@
+ void S0ixStandby::arlFree()
+ {
+ 	arlOn = false;
++	ioeLtrSet = false;
++	OSSafeReleaseNULL(ioeLtrWMap);
+ 	for (uint32_t i = 0; i < kArlPmcs; i++) {
+ 		arl[i].page = nullptr;
+ 		OSSafeReleaseNULL(arl[i].map);
++	}
++}
++
++// ---------------------------------------------------------------------------
++// HP patch 09: IOE PMC LTR. Same register layout as the SoC PMC (Linux mtl_ioep_ltr_show_map,
++// ltr_ignore_offset 0x1B0C, ltr_ignore_max 23). Linux pmc_core ignores every LTR on every PMC
++// during s2idle by default (ltr_ignore_all_suspend = true); this does the same for the IOE PMC,
++// opt-in, only across the Deep Idle halt, restored at the wake action.
++// ---------------------------------------------------------------------------
++static const char *const kIoeLtrName[24] = {
++	"SOUTHPORT_A", "SOUTHPORT_B", "SATA", "GIGABIT_ETHERNET", "XHCI", "SOUTHPORT_F", "ME", "SATA1",
++	"SOUTHPORT_C", "HD_AUDIO", "CNV", "LPSS", "SOUTHPORT_D", "SOUTHPORT_E", "SATA2", "ESPI",
++	"SCC", "Reserved", "UFSX2", "EMMC", "WIGIG", "THC0", "THC1", "SOUTHPORT_G" };
++static const uint16_t kIoeLtrOff[24] = {
++	0x1B60, 0x1B64, 0x1B68, 0x1B6C, 0x1B70, 0x1C00, 0x1B78, 0x1B7C,
++	0x1B80, 0x1B84, 0x1BF0, 0x1B8C, 0x1B94, 0x1B98, 0x1B90, 0x1B9C,
++	0x1BA0, 0x1BA4, 0x1BF8, 0x1BF4, 0x1BFC, 0x1C04, 0x1C08, 0x1B74 };
++
++void S0ixStandby::ioeLtrSetup()
++{
++	if (!ioeLtrMask) return;
++	if (!arl[1].present || !arl[1].pwrm) { setProperty("IOE LTR ignore", "s0ixioeltrignore set, but no IOE PMC (needs -s0ixssramen)"); ioeLtrMask = 0; return; }
++	if (IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(arl[1].pwrm + 0x1000, 0x1000, kIODirectionInOut)) {
++		ioeLtrWMap = md->map(kIOMapInhibitCache);
++		md->release();
+ 	}
++	char b[96];
++	snprintf(b, sizeof(b), ioeLtrWMap ? "0x%06x for the Deep Idle halt" : "0x%06x: IOE PMC page not mappable", ioeLtrMask);
++	if (!ioeLtrWMap) ioeLtrMask = 0;
++	setProperty("IOE LTR ignore", b);
+ }
++
++void S0ixStandby::ioeLtrSleep()
++{
++	ioeLtrSet = false;
++	if (!ioeLtrMask || !ioeLtrWMap) return;
++	volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(ioeLtrWMap->getVirtualAddress() + 0xB0C);
++	ioeLtrSaved = *r;
++	*r = ioeLtrSaved | ioeLtrMask;
++	ioeLtrHalt = *r;
++	ioeLtrSet = true;
++	ioeLtrSleeps++;
++}
++
++void S0ixStandby::ioeLtrWake()
++{
++	if (!ioeLtrSet || !ioeLtrWMap) return;
++	volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(ioeLtrWMap->getVirtualAddress() + 0xB0C);
++	*r = ioeLtrSaved;
++	ioeLtrSet = false;
++}
++
++// Quiesce action (interrupts off): MMIO reads only.
++void S0ixStandby::ioeLtrCaptureHalt()
++{
++	ioeLtrHaltValid = false;
++	if (!arl[1].present || !arl[1].page) return;
++	for (uint32_t i = 0; i < (0x1C10 - 0x1B00) / 4; i++) ioeLtrAtHalt[i] = arl[1].page[(0x1B00 - 0x1000) / 4 + i];
++	ioeLtrHaltValid = true;
++}
++
++void S0ixStandby::ioeLtrPublish()
++{
++	if (ioeLtrSleeps) {
++		char b[128];
++		snprintf(b, sizeof(b), "sleep: IOE LTR_IGNORE 0x%08x -> 0x%08x, restored at wake; %u sleeps", ioeLtrSaved, ioeLtrHalt, ioeLtrSleeps);
++		if (OSString *s = OSString::withCString(b)) { setProperty("IOE LTR ignore last sleep", s); s->release(); }
++	}
++	if (!ioeLtrHaltValid) return;
++	OSArray *arr = OSArray::withCapacity(26);
++	if (!arr) return;
++	auto at = [this](uint32_t off) { return ioeLtrAtHalt[(off - 0x1B00) / 4]; };
++	char line[160];
++	const uint32_t ign = at(0x1B0C);
++	snprintf(line, sizeof(line), "LTR_IGNORE 0x%08x, CURRENT_PLATFORM 0x%08x, AGGREGATED_SYSTEM 0x%08x (raw)", ign, at(0x1B50), at(0x1B54));
++	if (OSString *s = OSString::withCString(line)) { arr->setObject(s); s->release(); }
++	for (uint32_t i = 0; i < 24; i++) {
++		const uint32_t v = at(kIoeLtrOff[i]);
++		if (!(v & 0x80008000u)) continue;   // only IPs with an active requirement
++		auto ns = [](uint32_t h) { uint64_t n = h & 0x3FF; for (uint32_t k = 0, s = (h >> 10) & 7; k < s && k < 6; k++) n *= 32; return n; };
++		snprintf(line, sizeof(line), "%u %s 0x%08x: snoop %llu ns%s, no-snoop %llu ns%s%s", i, kIoeLtrName[i], v,
++		         ns(v & 0xFFFF), (v & 0x8000) ? " req" : "", ns(v >> 16), (v & 0x80000000u) ? " req" : "",
++		         (ign >> i) & 1 ? " (ignored)" : "");
++		if (OSString *s = OSString::withCString(line)) { arr->setObject(s); s->release(); }
++	}
++	setProperty("IOE PMC LTR at halt (IPs with a requirement)", arr);
++	arr->release();
++}
