@@ -1,0 +1,60 @@
+--- wifi-perf5l-bagap/ForbiddenItlwm/AirportItlwmV2.cpp	2026-12-17 01:40:56
++++ wifi-perf5m-adpause/ForbiddenItlwm/AirportItlwmV2.cpp	2026-12-17 20:16:36
+@@ -213,6 +213,8 @@
+ // multicast; bytes are scaled by the unicast share of packets.
+ static uint64_t itlInfraLastMcIn, itlInfraLastMcOut, itlInfraSumMcIn, itlInfraSumMcOut;
+ static uint32_t itlInfraTicks, itlInfraStatFails;
++// wifiperf5m: ticks the feed was held back because an AWDL peer had data (see reportInfraTraffic).
++static uint32_t itlInfraPausedTicks;
+ // Unicast TX per access category (ItlInfraReport.hpp, D2), counted as packets are queued for the card (on the
+ // command gate) and read by reportInfraTraffic (on the watchdog's work loop).
+ static uint64_t itlInfraTxPk[4], itlInfraTxBy[4];
+@@ -2665,7 +2667,22 @@
+     itlInfraSumMcIn += mcIn;
+     itlInfraSumMcOut += mcOut;
+     auto netif = static_cast<IO80211SkywalkInterface *>(fNetIf);
+-    if (fHalService->get80211Controller()->ic_state == IEEE80211_S_RUN) {
++    // wifiperf5m: while an AWDL peer has data (AirDrop HELLO/ASK/transfer) and for 10 s after, the station's traffic is
++    // not fed. With it fed, ~70 background packets/s put macOS's AWDL scheduler in Infra Priority (threshold 50,
++    // currentInfraTrafficType), AWDL got 22-34% of the air, the iPhone's ASK after HELLO was lost and IO80211 uncached
++    // the peer "Due to Inactivity" 3 s later (12-17 19:54 first-attempt failure). Discovery-only peers don't count.
++    constexpr uint64_t kAwdlDataHoldUS = 10000000;
++    bool awdlData = false;
++    {
++        ItlAWDL::DataPeer dp[ItlAWDL::PeerCacheRequests::kPeers];
++        uint64_t dnow = 0;
++        const unsigned dn = itlAWDLDataPeers(dp, ItlAWDL::PeerCacheRequests::kPeers, kAwdlDataHoldUS, &dnow);
++        for (unsigned i = 0; i < dn && !awdlData; ++i)
++            awdlData = ItlAWDL::recentData(dp[i].rxUS, dp[i].txUS, dnow, kAwdlDataHoldUS);
++    }
++    if (awdlData)
++        ++itlInfraPausedTicks;
++    else if (fHalService->get80211Controller()->ic_state == IEEE80211_S_RUN) {
+         if (pkIn > 0)
+             itlRecordInputPacket(netif, pkIn, byIn);
+         for (int ac = 0; ac < 4; ++ac) {
+@@ -2685,10 +2702,10 @@
+     nowUS /= 1000;
+     if (nowUS - itlInfraPublishedUS >= 5000000) {   // every 5 s, however often it's fed
+         itlInfraPublishedUS = nowUS;
+-        char s[320];
+-        snprintf(s, sizeof(s), "feeds %u (at AW start %u, watchdog %u) fails %u; reported (unicast) in %llu pkts %llu bytes, "
++        char s[360];
++        snprintf(s, sizeof(s), "feeds %u (at AW start %u, watchdog %u) fails %u paused-for-awdl %u; reported (unicast) in %llu pkts %llu bytes, "
+                  "out %llu pkts %llu bytes (BE %llu BK %llu VI %llu VO %llu); left out multicast/broadcast in %llu out %llu",
+-                 itlInfraTicks, itlInfraFeedsAw, itlInfraFeedsWatchdog, itlInfraStatFails,
++                 itlInfraTicks, itlInfraFeedsAw, itlInfraFeedsWatchdog, itlInfraStatFails, itlInfraPausedTicks,
+                  (unsigned long long)itlInfraSumPkIn, (unsigned long long)itlInfraSumByIn,
+                  (unsigned long long)itlInfraSumPkOut, (unsigned long long)itlInfraSumByOut,
+                  (unsigned long long)itlInfraSumTxPk[0], (unsigned long long)itlInfraSumTxPk[1],
+--- wifi-perf5l-bagap/tools/build.py	2026-12-17 19:29:49
++++ wifi-perf5m-adpause/tools/build.py	2026-12-17 20:16:36
+@@ -13,7 +13,7 @@
+ NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.0'
+ # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
+ TARGETS={
+-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf5l',skip=('macOS15','macOS14','macOS13')),
++    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf5m',skip=('macOS15','macOS14','macOS13')),
+     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.7.0-beta.4-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
+     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.7.0-beta.4-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),

@@ -205,7 +205,7 @@ Rollback: `zsh install.sh var 9`; `zsh rollback.sh installed-backup-<ts>`.
 | 1 | BEACON_TEMPLATE v13 word 6 = 4 ("tim_size") | In v10-v14 that word is a union `tim_size`/**`btwt_offset`**. iwlmld writes `btwt_offset` = offset of an S1G TWT element (none = 0). We told the firmware a TWT element sits at byte 4 of the beacon, inside the MAC header. This is the prime suspect for assert 1. |
 | 2 | Template sent before the activating LINK_CONFIG, before any station | Order: activate link → start_ap → template (BSS_CHANGED_BEACON, after both stations) |
 | 3 | The GO link's beacon interval/DTIM was never applied: no LINK_CONFIG ever had `BEACON_TIMING` (bit 4) in `modify_mask`. The activation used ACTIVE \| RATES \| QOS. | start_ap sends `LINK_CONFIG MODIFY` with `MODIFY_ALL & ~(ACTIVE \| EHT)`, minus HE_PARAMS for non-HE = RATES \| PROTECT \| QOS \| BEACON_TIMING \| BSS_COLOR_DISABLE. An active AP link with bi 0 is a plausible LINK_CONFIG assert. |
-| 4 | No multicast station | `iwl_mld_add_mcast_sta`: STATION_TYPE_MCAST, address <mac>, TID-0 queue, **before** the broadcast station. Stop order: bcast, then mcast, before the link goes. |
+| 4 | No multicast station | `iwl_mld_add_mcast_sta`: STATION_TYPE_MCAST, address 03:00:00:00:00:00, TID-0 queue, **before** the broadcast station. Stop order: bcast, then mcast, before the link goes. |
 | 5 | Fallback ran on the next 1 s tick, so the restart re-added the **GO again** twice (asserts 2-3) | v5h switches to var 9 inside `itlFwNoteRestart`, before the restart re-adds anything. At most one assert per boot. |
 
 Not changed:
@@ -687,7 +687,7 @@ Speculative: that fw 92 accepts a P2P_DISC ROC for a BCAST_MGMT station and then
 ## Why AirDrop needs Ethernet today (proven, live readout and earlier stages)
 
 - Stage 70 has `-itlawdlnopromisc`, which strips PROMISC **and** CONTROL_AND_MGMT. The listener's MAC_CONFIG filter is `0x4` (GRP only). Live `ITLAWDLRxSummary`: `listener MAC type 2 filter 0x4`, peer AWDL action frames 0, `ITLAWDLCoexAwdlAction 0`.
-- AWDL action frames are management frames with AWDL's BSSID (<mac>), which no link has. GRP alone does not pass them. Stage 39 (nopromisc) showed this: "rx-peer action 0".
+- AWDL action frames are management frames with AWDL's BSSID (00:25:00:ff:94:73), which no link has. GRP alone does not pass them. Stage 39 (nopromisc) showed this: "rx-peer action 0".
 - Every stage that received them used PROMISC (40, 43, 71, 75). PROMISC kills the infra station under traffic (stages 61/62/64/75).
 - The combination **CONTROL_AND_MGMT | GRP | BEACON without PROMISC** was never run here: stage 41 (`itlawdlfilter=6`) was staged and then replaced by stage 43 before any boot (HP-NOTES 12-15 19:1x).
 
@@ -1310,3 +1310,32 @@ Speculative:
 - Whether the router uses A-MSDU 11454.
 - That `-itlfixdfs2nowin` leaves AirDrop over Ethernet unaffected. Reasoning: awdl0 and the IO80211 AWDL emulation stay, and the listener heard no AirDrop in stage 70 anyway. Not tested on hardware.
 - 0x80 has not run on hardware.
+
+# 12-17 19:3x: v5l = v5k + BA gap-timeout crash fix (installed OC + OCXE)
+- Panic 12-17 19:24 (boot 16:38, ~24 min uptime, at auto-sleep entry): page fault CR2=0 in `ieee80211_input_ba_gap_timeout+0x57`
+  (`cmpq $0,(%rdx,%rdi,8)`, rdx = ba->ba_buf = NULL, ba_gapwait != 0). `splnet()` is a no-op, so the RX path (workloop) can arm
+  ba_gap_to after a DELBA/teardown on another thread freed ba_buf; the stale timer then dereferences NULL.
+- Fix: the handler drops the timeout when ba_ni/ba_buf is NULL or the session is not AGREED; every ba_buf free clears ba_gapwait.
+  Nothing else changed (AirDrop/GO path identical). Patch: `wifiperf5l-on-wifiperf5k.patch`. Source `~/hackintosh/src/wifi-perf5l-bagap`.
+- `v5l/ForbiddenItlwm.kext` sha256 2a09842d83d52b5e…, marker `forbidden-0.7.0-beta.4-wifiperf5l`. Untouched v5k tree rebuilt to 5cb17a21 (toolchain reproducible);
+  same 3 warnings; `nm -u` identical to v5k. Backup of v5k: `installed-backup-20261217-193041`. Rollback: copy that kext back into OC and OCXE.
+
+# 12-17 20:1x: v5m = v5l + infra-feed pause while AWDL data flows (installed OC + OCXE)
+- First-attempt AirDrop failure (iPhone -> Mac, 19:54): HELLO over awdl0 answered, ASK never arrived, connection died 11 s later.
+  IO80211 uncached the iPhone "Due to Inactivity" 3 s after HELLO (monitorCachedPeerActivity; driver activity feed was working).
+- Cause found in IO80211 (26.7.3 Boot KC, disassembled): IO80211AWDLPeerManager::currentInfraTrafficType marks Wi-Fi traffic real-time
+  at >= 50 packets/check. Our -itlinfrastats feed (itlawdlcfg bit 0x1) reports ~69 unicast pkts/s of background traffic, so
+  infraRT:Yes 241/250 samples and the schedule stays Infra Priority / InfraRealTimeNoCachedPeers (AWDL 22-34%).
+- HasActAirDrop in monitorAWDLState = activeSockets() (Skywalk port bitmap on p2p IF) is log-only; not the cause.
+- v5m: reportInfraTraffic skips the feed while any AWDL peer had DATA (not discovery) within 10 s. ITLInfraStats shows paused-for-awdl N.
+  sha256 63a1c29f11341f30…, marker wifiperf5m, same 3 warnings, nm -u identical to v5l. Patch wifiperf5m-on-wifiperf5l.patch.
+- Rollback: installed-backup copy (v5l 2a09842d) into OC and OCXE.
+
+# 12-17 22:4x: v5n = v5m + Block Ack teardown on the RX gate (root fix of the 19:24 panic; v5l guard removed)
+- Root cause: the RX interrupt source and every CTimeout run on the main work loop gate (_fWorkloop/_fCommandGate, the same
+  objects the HAL was initialised with), but task threads (taskq_thread calls t_func ungated: iwx_ba_task, newstate) run the
+  BA teardown: ieee80211_delba_request (recipient), ieee80211_node_leave_ht, ieee80211_addba_req_refuse. They freed ba_buf
+  while RX used it / re-armed ba_gap_to -> NULL deref in ieee80211_input_ba_gap_timeout.
+- Fix: ieee80211_gated(fn,arg) in timeout.c (inGate -> direct, else _fCommandGate->runAction); the three teardowns run
+  through it. v5l's NULL/state guard in the gap timeout is removed (ba_gapwait resets kept).
+- v5n/ForbiddenItlwm.kext sha256 7d947270a9588970..., same 3 warnings, nm -u = v5m. Backup of v5m: installed-backup-20261217-222539.

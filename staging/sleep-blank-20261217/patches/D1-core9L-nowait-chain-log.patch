@@ -1,0 +1,60 @@
+--- a/gpu/xegfx/shim/src/fbsd/xg_mem.c	2026-12-15 05:10:49
++++ b/gpu/xegfx/shim/src/fbsd/xg_mem.c	2026-12-17 21:47:22
+@@ -40,6 +40,48 @@
+ static xg_call_t xg_nw_call;
+ static volatile u_int xg_nw_state;	/* 0 cold, 1 starting, 2 up */
+ static volatile u_int xg_nw_pending, xg_nw_misses;
++/*
++ * core9L (diagnostic, behaviour identical to core9): each new call chain of an M_NOWAIT request that missed the reserve
++ * (and so went to IOMalloc, which may block under the caller's spinlock) is logged once:
++ * "XEGFX nowait miss size N chain a b c d e f" as offsets from malloc (map with nm on this build).
++ */
++#define XG_CHAIN_FRAMES	6
++#define XG_CHAIN_SLOTS	128
++static uintptr_t xg_chain_seen[XG_CHAIN_SLOTS];
++static volatile u_int xg_chain_lock;
++void *(malloc)(size_t size, struct malloc_type *type, int flags);
++
++static void
++xg_nowait_note(size_t size)
++{
++	uintptr_t f[XG_CHAIN_FRAMES] = { 0 };
++	uintptr_t *fp = (uintptr_t *)__builtin_frame_address(0);
++	uintptr_t key = 0;
++
++	for (int i = 0; i < XG_CHAIN_FRAMES && fp != NULL; i++) {
++		uintptr_t *next = (uintptr_t *)fp[0];
++		f[i] = fp[1];
++		key = key * 31 + f[i];
++		if (next <= fp || (uintptr_t)next - (uintptr_t)fp > 64 * 1024)
++			break;
++		fp = next;
++	}
++	bool fresh = false;
++	while (!atomic_cmpset_acq_int(&xg_chain_lock, 0, 1))
++		cpu_spinwait();
++	for (int i = 0; i < XG_CHAIN_SLOTS; i++) {
++		if (xg_chain_seen[i] == key)
++			break;
++		if (xg_chain_seen[i] == 0) { xg_chain_seen[i] = key; fresh = true; break; }
++	}
++	atomic_store_rel_int(&xg_chain_lock, 0);
++	if (!fresh)
++		return;
++	const intptr_t b = (intptr_t)(uintptr_t)(malloc);
++	printf("XEGFX nowait miss size %zu chain %lx %lx %lx %lx %lx %lx\n", size,
++	    (long)((intptr_t)f[0] - b), (long)((intptr_t)f[1] - b), (long)((intptr_t)f[2] - b),
++	    (long)((intptr_t)f[3] - b), (long)((intptr_t)f[4] - b), (long)((intptr_t)f[5] - b));
++}
+ static volatile u_int xg_contig_fails;	/* contigmalloc (so kmalloc above a page) found no contiguous block */
+ static volatile u_long xg_contig_fail_max;
+ 
+@@ -214,6 +256,8 @@
+ 		if ((flags & M_NOWAIT) == 0 && xg_nw_state == 0)
+ 			xg_nw_start();
+ 		/* still IOMalloc for M_NOWAIT before the reserve exists and above 4 KiB */
++		if (flags & M_NOWAIT)
++			xg_nowait_note(size);
+ 		h = (flags & M_ZERO) ? IOMallocZero(size + XG_HDR) : IOMalloc(size + XG_HDR);
+ 		if (h == NULL) {
+ 			if ((flags & M_WAITOK) && size <= 1024 * 1024)

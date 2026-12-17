@@ -182,6 +182,14 @@
 				<key>Path</key>
 				<string>SSDT-CNVWSTA.aml</string>
 			</dict>
+			<dict>
+				<key>Comment</key>
+				<string>HP fan RPM via AML for SMCSuperIO (fan0-acpi XFRM)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>Path</key>
+				<string>SSDT-HPFANRD.aml</string>
+			</dict>
 		</array>
 		<key>Delete</key>
 		<array>
@@ -1476,6 +1484,10 @@
 				<data>
 				AQAAAA==
 				</data>
+				<key>fan0-acpi</key>
+				<data>
+				WEZSTQ==
+				</data>
 				<key>fan0-addr</key>
 				<data>
 				LgAAAA==
@@ -2631,7 +2643,7 @@
 				AAAAAAAAAAAAAAAAAAA=
 				</data>
 				<key>boot-args</key>
-				<string>keepsyms=1 -amfipassbeta amfi_get_out_of_my_way=0x1 amfi=0x80 ipc_control_port_options=0 itlwm_cc=VN voodoo-layout-id=97 -ibtcompatbeta -cpufbeta -cputsbeta ctra2=unifypset ctra2_hwp=auto xegfxaccelboot=1 nmxintel itlwm_he=1 -vi2c-force-polling -s0ixd3 -s0ixnogpureset -s0ixwifipm xegfx.irqoff_check=0 -btleadv -btlfxa2dpcheck -itlfwcrashrec -itlawdlnocoexmulti hphwp_pl1=1024 hphwp_pl2=1024 arlhwp_epp=32 hphwp_dc_pl4=120 vhda-lateprobe=2 itlfixdfs2rocucast=2 itlawdlrx153mac=1 itlawdlsuibump=2000 itlawdlmcastrep=3 itlawdlfilter=5 itlawdlboost=160 itlawdlcfg=0x3e33dffffff xegfxx11=1 launchd_shutdown_report_timeout=0 itlaudit=0x2a87 itlnekovar=12</string>
+				<string>keepsyms=1 -amfipassbeta amfi_get_out_of_my_way=0x1 amfi=0x80 ipc_control_port_options=0 itlwm_cc=VN voodoo-layout-id=97 -ibtcompatbeta -cpufbeta -cputsbeta ctra2=unifypset ctra2_hwp=auto xegfxaccelboot=1 nmxintel itlwm_he=1 -vi2c-force-polling -s0ixd3 -s0ixnogpureset -s0ixwifipm xegfx.irqoff_check=0 -btleadv -btlfxa2dpcheck -itlfwcrashrec -itlawdlnocoexmulti hphwp_pl1=1024 hphwp_pl2=1024 arlhwp_epp=32 hphwp_dc_pl4=120 vhda-lateprobe=2 itlfixdfs2rocucast=2 itlawdlrx153mac=1 itlawdlsuibump=2000 itlawdlmcastrep=3 itlawdlfilter=5 itlawdlboost=160 itlawdlcfg=0x3e33dffffff xegfxx11=1 launchd_shutdown_report_timeout=0 itlaudit=0x2a87 itlnekovar=12 -cputsclock</string>
 				<key>csr-active-config</key>
 				<data>
 				QwoAAA==

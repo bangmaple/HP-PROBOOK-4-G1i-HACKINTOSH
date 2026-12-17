@@ -1,0 +1,207 @@
+diff -ru wifi-perf5m-adpause/itl80211/openbsd/net80211/ieee80211_input.c wifi-perf5n-bagate/itl80211/openbsd/net80211/ieee80211_input.c
+--- wifi-perf5m-adpause/itl80211/openbsd/net80211/ieee80211_input.c	2026-12-17 19:29:49
++++ wifi-perf5n-bagate/itl80211/openbsd/net80211/ieee80211_input.c	2026-12-17 22:25:01
+@@ -1046,17 +1046,10 @@
+ {
+     struct ieee80211_rx_ba *ba = (struct ieee80211_rx_ba *)arg;
+     struct ieee80211_node *ni = ba->ba_ni;
+-    struct ieee80211com *ic;
++    struct ieee80211com *ic = ni->ni_ic;
+     int s, skipped;
+     
+-    // wifiperf5l: splnet() is a no-op here, so the RX path can arm this timer after a DELBA/teardown on another
+-    // thread freed ba_buf (panic 12-17 19:24, NULL ba_buf at sleep entry). Drop such a stale timeout.
+-    // shortcut: guards the timer only; RX vs teardown is still unserialized, fix properly if UAF shows up elsewhere.
+-    if (ni == NULL || ba->ba_buf == NULL || ba->ba_state != IEEE80211_BA_AGREED) {
+-        ba->ba_gapwait = 0;
+-        return;
+-    }
+-    ic = ni->ni_ic;
++    /* wifiperf5n: no guard needed; BA teardown now runs on the same gate as this timer and the RX path */
+     ic->ic_stats.is_ht_rx_ba_window_gap_timeout++;
+     
+     s = splnet();
+@@ -3363,16 +3356,25 @@
+                           IEEE80211_STATUS_SUCCESS << 16 | ba->ba_token << 8 | tid);
+ }
+ 
+-void
+-ieee80211_addba_req_refuse(struct ieee80211com *ic, struct ieee80211_node *ni,
+-                           uint8_t tid)
++/* wifiperf5n: the reordering buffer of a refused agreement, freed on the RX gate */
++static void
++ieee80211_addba_refuse_free(void *arg)
+ {
+-    struct ieee80211_rx_ba *ba = &ni->ni_rx_ba[tid];
++    struct ieee80211_rx_ba *ba = (struct ieee80211_rx_ba *)arg;
+     
+     ba->ba_gapwait = 0;
+     free(ba->ba_buf);
+     ba->ba_buf = NULL;
+     ba->ba_state = IEEE80211_BA_INIT;
++}
++
++void
++ieee80211_addba_req_refuse(struct ieee80211com *ic, struct ieee80211_node *ni,
++                           uint8_t tid)
++{
++    struct ieee80211_rx_ba *ba = &ni->ni_rx_ba[tid];
++    
++    ieee80211_gated(ieee80211_addba_refuse_free, ba);   /* wifiperf5n: on the RX gate */
+     
+     /* MLME-ADDBA.response */
+     IEEE80211_SEND_ACTION(ic, ni, IEEE80211_CATEG_BA,
+diff -ru wifi-perf5m-adpause/itl80211/openbsd/net80211/ieee80211_node.c wifi-perf5n-bagate/itl80211/openbsd/net80211/ieee80211_node.c
+--- wifi-perf5m-adpause/itl80211/openbsd/net80211/ieee80211_node.c	2026-12-17 19:29:49
++++ wifi-perf5n-bagate/itl80211/openbsd/net80211/ieee80211_node.c	2026-12-17 22:25:01
+@@ -3357,9 +3357,11 @@
+ /*
+  * Handle an HT STA leaving an HT network.
+  */
+-void
+-ieee80211_node_leave_ht(struct ieee80211com *ic, struct ieee80211_node *ni)
++/* wifiperf5n: Block Ack records freed on the RX gate (ieee80211_gated); node leave runs on task threads too */
++static void
++ieee80211_node_free_ba(void *arg)
+ {
++    struct ieee80211_node *ni = (struct ieee80211_node *)arg;
+     struct ieee80211_rx_ba *ba;
+     u_int8_t tid;
+     int i;
+@@ -3377,7 +3379,12 @@
+             ba->ba_buf = NULL;
+         }
+     }
+-    
++}
++
++void
++ieee80211_node_leave_ht(struct ieee80211com *ic, struct ieee80211_node *ni)
++{
++    ieee80211_gated(ieee80211_node_free_ba, ni);
+     ieee80211_clear_htcaps(ni);
+ }
+ 
+diff -ru wifi-perf5m-adpause/itl80211/openbsd/net80211/ieee80211_proto.c wifi-perf5n-bagate/itl80211/openbsd/net80211/ieee80211_proto.c
+--- wifi-perf5m-adpause/itl80211/openbsd/net80211/ieee80211_proto.c	2026-12-17 19:29:49
++++ wifi-perf5n-bagate/itl80211/openbsd/net80211/ieee80211_proto.c	2026-12-17 22:24:41
+@@ -1230,6 +1230,35 @@
+ /*
+  * Request the deletion of Block Ack with a peer and notify driver.
+  */
++struct ieee80211_delba_rx_args { struct ieee80211com *ic; struct ieee80211_node *ni; uint8_t tid; };
++
++/* wifiperf5n: the recipient half of ieee80211_delba_request, run on the RX gate */
++static void
++ieee80211_delba_rx_teardown(void *arg)
++{
++	struct ieee80211_delba_rx_args *a = (struct ieee80211_delba_rx_args *)arg;
++	struct ieee80211_rx_ba *ba = &a->ni->ni_rx_ba[a->tid];
++	int i;
++
++	if (a->ic->ic_ampdu_rx_stop != NULL)
++		a->ic->ic_ampdu_rx_stop(a->ic, a->ni, a->tid);
++
++	ba->ba_state = IEEE80211_BA_INIT;
++	/* stop Block Ack inactivity timer */
++	timeout_del(&ba->ba_to);
++	timeout_del(&ba->ba_gap_to);
++	ba->ba_gapwait = 0;
++
++	if (ba->ba_buf != NULL) {
++		/* free all MSDUs stored in reordering buffer */
++		for (i = 0; i < IEEE80211_BA_MAX_WINSZ; i++)
++			mbuf_freem(ba->ba_buf[i].m);
++		/* free reordering buffer */
++		free(ba->ba_buf);
++		ba->ba_buf = NULL;
++	}
++}
++
+ void
+ ieee80211_delba_request(struct ieee80211com *ic, struct ieee80211_node *ni,
+     u_int16_t reason, u_int8_t dir, u_int8_t tid)
+@@ -1252,27 +1281,9 @@
+ 		/* stop Block Ack inactivity timer */
+ 		timeout_del(&ba->ba_to);
+ 	} else {
+-		/* MLME-DELBA.confirm(Recipient) */
+-		struct ieee80211_rx_ba *ba = &ni->ni_rx_ba[tid];
+-		int i;
+-
+-		if (ic->ic_ampdu_rx_stop != NULL)
+-			ic->ic_ampdu_rx_stop(ic, ni, tid);
+-
+-		ba->ba_state = IEEE80211_BA_INIT;
+-		/* stop Block Ack inactivity timer */
+-		timeout_del(&ba->ba_to);
+-		timeout_del(&ba->ba_gap_to);
+-		ba->ba_gapwait = 0;
+-
+-		if (ba->ba_buf != NULL) {
+-			/* free all MSDUs stored in reordering buffer */
+-			for (i = 0; i < IEEE80211_BA_MAX_WINSZ; i++)
+-				mbuf_freem(ba->ba_buf[i].m);
+-			/* free reordering buffer */
+-			free(ba->ba_buf);
+-			ba->ba_buf = NULL;
+-		}
++		/* MLME-DELBA.confirm(Recipient), on the RX gate (wifiperf5n, see ieee80211_gated) */
++		struct ieee80211_delba_rx_args a = { ic, ni, tid };
++		ieee80211_gated(ieee80211_delba_rx_teardown, &a);
+ 	}
+ }
+ 
+diff -ru wifi-perf5m-adpause/itl80211/openbsd/net80211/timeout.c wifi-perf5n-bagate/itl80211/openbsd/net80211/timeout.c
+--- wifi-perf5m-adpause/itl80211/openbsd/net80211/timeout.c	2026-12-14 14:56:36
++++ wifi-perf5n-bagate/itl80211/openbsd/net80211/timeout.c	2026-12-17 22:24:41
+@@ -58,6 +58,27 @@
+     return timeout_add_msec(to, (int) usecs / 1000);
+ }
+ 
++/*
++ * wifiperf5n: run fn(arg) on the driver's main work loop gate, where the RX interrupt source and every CTimeout callback
++ * already run. Block Ack teardown is called from task threads (iwx_ba_task, newstate), which are not gated; freeing
++ * ba_buf there raced the RX path, which then armed ba_gap_to on a freed buffer (12-17 19:24 NULL deref in
++ * ieee80211_input_ba_gap_timeout). Already in the gate (RX path, timers) -> direct call.
++ */
++static IOReturn ieee80211_gated_tramp(OSObject *, void *a0, void *a1, void *, void *)
++{
++    ((void (*)(void *))a0)(a1);
++    return kIOReturnSuccess;
++}
++
++void ieee80211_gated(void (*fn)(void *), void *arg)
++{
++    if (_fWorkloop == NULL || _fCommandGate == NULL || _fWorkloop->inGate()) {
++        fn(arg);
++        return;
++    }
++    _fCommandGate->runAction(ieee80211_gated_tramp, (void *)fn, arg);
++}
++
+ int timeout_del(CTimeout **to)
+ {
+     //    IOLog("timeout_del\n");
+diff -ru wifi-perf5m-adpause/itl80211/openbsd/sys/timeout.h wifi-perf5n-bagate/itl80211/openbsd/sys/timeout.h
+--- wifi-perf5m-adpause/itl80211/openbsd/sys/timeout.h	2026-12-14 14:56:36
++++ wifi-perf5n-bagate/itl80211/openbsd/sys/timeout.h	2026-12-17 22:24:41
+@@ -65,6 +65,7 @@
+ int timeout_add_sec(CTimeout **to, int secs);
+ int timeout_add_usec(CTimeout **to, int usecs);
+ int timeout_del(CTimeout **to);
++void ieee80211_gated(void (*fn)(void *), void *arg);
+ int timeout_pending(CTimeout **to);
+ int timeout_free(CTimeout **to);
+ 
+--- wifi-perf5m-adpause/tools/build.py	2026-12-17 20:16:36
++++ wifi-perf5n-bagate/tools/build.py	2026-12-17 22:25:01
+@@ -13,7 +13,7 @@
+ NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.0'
+ # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
+ TARGETS={
+-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf5m',skip=('macOS15','macOS14','macOS13')),
++    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf5n',skip=('macOS15','macOS14','macOS13')),
+     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.7.0-beta.4-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
+     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.7.0-beta.4-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),

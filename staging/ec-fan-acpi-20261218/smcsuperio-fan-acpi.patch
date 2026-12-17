@@ -1,0 +1,68 @@
+diff --git a/Sensors/SMCSuperIO/ECDeviceGeneric.cpp b/Sensors/SMCSuperIO/ECDeviceGeneric.cpp
+index 5c1c1d1..786fcd6 100644
+--- a/Sensors/SMCSuperIO/ECDeviceGeneric.cpp
++++ b/Sensors/SMCSuperIO/ECDeviceGeneric.cpp
+@@ -18,6 +18,25 @@ namespace EC {
+ 
+ 	uint16_t ECDeviceGeneric::updateTachometer(uint8_t index) {
+ 		auto &t = tachometers[index];
++		if (t.method[0] != '\0') {
++			if (ec == nullptr) {
++				auto m = IOService::nameMatching("PNP0C09");
++				if (m != nullptr) {
++					auto it = IOService::getMatchingServices(m);
++					m->release();
++					if (it != nullptr) {
++						ec = OSDynamicCast(IOACPIPlatformDevice, it->getNextObject());
++						if (ec != nullptr)
++							ec->retain();
++						it->release();
++					}
++				}
++				if (ec == nullptr)
++					return 0;
++			}
++			UInt32 rpm = 0;
++			return ec->evaluateInteger(t.method, &rpm) == kIOReturnSuccess ? static_cast<uint16_t>(rpm) : 0;
++		}
+ 		auto val = readValue(t.addr, t.size == sizeof(uint16_t), t.bigEndian);
+ 		if (t.inverse)
+ 			val = (t.size == sizeof(uint16_t) ? 0xFFFF : 0xFF) - val;
+@@ -87,6 +106,11 @@ namespace EC {
+ 			snprintf(name, sizeof(name), "fan%u-dividend", i);
+ 			WIOKit::getOSDataValue(lpc, name, tachometers[i].dividend);
+ 
++			snprintf(name, sizeof(name), "fan%u-acpi", i);
++			auto method = OSDynamicCast(OSData, lpc->getProperty(name));
++			if (method != nullptr && method->getLength() >= 4)
++				memcpy(tachometers[i].method, method->getBytesNoCopy(), 4);
++
+ 			DBGLOG("ssio", "added tach%u at 0x%04X (%d bytes, %s)", i, tachometers[i].addr, tachometers[i].size,
+ 				   tachometers[i].bigEndian ? "big" : "little");
+ 		}
+diff --git a/Sensors/SMCSuperIO/ECDeviceGeneric.hpp b/Sensors/SMCSuperIO/ECDeviceGeneric.hpp
+index 98a7995..96e6612 100644
+--- a/Sensors/SMCSuperIO/ECDeviceGeneric.hpp
++++ b/Sensors/SMCSuperIO/ECDeviceGeneric.hpp
+@@ -10,6 +10,7 @@
+ 
+ #include "SuperIODevice.hpp"
+ #include "ECDevice.hpp"
++#include <IOKit/acpi/IOACPIPlatformDevice.h>
+ 
+ namespace EC {
+ 
+@@ -30,8 +31,13 @@ namespace EC {
+ 			uint8_t size {sizeof(uint8_t)};
+ 			bool bigEndian {false};
+ 			bool inverse {false};
++			// fanN-acpi: 4-char method on the EC's ACPI device that returns RPM. Reading through AML keeps
++			// AppleACPIEC's serialisation; raw port I/O races it ("EC OBF=1 poll timed out").
++			char method[5] {};
+ 		};
+ 
++		IOACPIPlatformDevice *ec {nullptr};
++
+ 		Tachometer tachometers[MaxTachometerCount] {};
+ 
+ 	protected:
