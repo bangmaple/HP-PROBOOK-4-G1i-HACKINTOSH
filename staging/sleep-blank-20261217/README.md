@@ -93,3 +93,35 @@ Other checks:
 * **The enable bit stays on,** to avoid i915's full backlight disable/enable sequencing outside a modeset. Only the duty goes to 0. The panel power itself still goes off at i915 suspend, as before.
 * **If macOS never sends a power-path "on" after a display-off without a wake,** the panel would stay dark until the next brightness key. Expected macOS behaviour is that a display wake always sends "on". The log will show it.
 * **What relit the panel at +70 ms is unknown.** If it is a power-path `brightness` > 1 (display "on"), B3 follows it and the panel relights, as before; the next log will tell. In that case the fix is to hold dark from "sleep reason" until the wake or until sleep is cancelled.
+
+## 12-17 21:0x: core10 0ccf195f = core9 + patch 57 (M_NOWAIT never blocks)
+- Panic 12-17 20:54 (WindowServer): "thread_invoke: preemption_level 1 ... blocking while holding a spinlock",
+  i915_gem_execbuffer2 -> eb_submit -> i915_active_add_request -> uma_zalloc_arg -> malloc -> IOMalloc -> kalloc slept.
+- The N-237 M_NOWAIT reserve fell through to IOMalloc on a miss: debug.xegfx_mem showed 17132 misses in 6 min.
+- Patch 57 (patches/57-xegfx-core-nowait-noblock.patch, shim xg_mem.c only): M_NOWAIT miss or >4 KiB uses OSMalloc_noblock
+  (kpi.libkern, never sleeps; freed with OSFree, header pool 0xffff) or returns NULL; reserve 1024 cap / 384 low.
+  debug.xegfx_mem now also shows "noblock N, failed N".
+- Build: tree ~/hackintosh/src/sleep-blank/tree10 (cp of tree9 + 57), build-idrfix-x6b.sh twice -> identical 0ccf195f;
+  gate: tree9 still rebuilds 3f5d9820. Imports = core9 + _OSMalloc_Tagalloc/_OSMalloc_noblock/_OSFree (resolve to kpi.libkern).
+- Install (user): sudo bash install-core10.sh install ; rollback: sudo bash install-core10.sh rollback.
+- Final core10 0ccf195f: also xg_mem_init() in shim stage 1 (reserve + noblock tag before any driver code), so M_NOWAIT never
+  reaches IOMalloc at all (reserve -> OSMalloc_noblock -> NULL, the GFP_ATOMIC contract). xg_init.c recompiled. Built twice, identical.
+
+## 12-17 21:2x: core11 6234cba0 = core10 + patch 58 (root cause of the 20:54 panic)
+- core10 alone traded the panic for failures: noblock failed 16x -> execbuf -ENOMEM -> WindowServer CoreDisplay assert
+  (RunGPUDisplayPipe) 3x after login (21:16:49/51/52), back to the login screen twice.
+- Root cause: drm-kmod i915_active.c active_instance() allocates its node with GFP_ATOMIC *under* spin_lock_irq(tree_lock)
+  ("XXX: We should preallocate this ... but we cannot call into fs_reclaim() anyway"). Callers hold the timeline mutex, so the
+  context may sleep; GFP_ATOMIC was only a Linux reclaim-recursion workaround. Patch 58 (overlay gpu/xkpi/src/i915/i915_active.c,
+  exclude.txt entry) allocates with GFP_KERNEL before taking tree_lock and frees it if another thread inserted the node.
+- Built twice identical 6234cba0, imports = core10. Install: sudo bash install-core11.sh install (accepts core9 or core10 installed).
+- core9L 22c0b470 (diag): core9 + 'XEGFX nowait miss size N chain ...' once per call chain (offsets from malloc). sudo bash install-core9L.sh install ; rollback -> core9.
+
+## 12-17 21:5x: core13 48f31909 = core9 + patch 58 + patch 59 (replaces core10/core11)
+- core9L chain log (19 chains in 5 min): only i915_active_add_request allocates M_NOWAIT under a spinlock (fixed by 58).
+  All other misses come from the shim VM layer (xg_vm_run_alloc, vm_page_alloc_noobj_contig_domain, xg_vm_alloc_obj,
+  kmem_alloc_contig, get_user_pages_fast) under sleepable locks (shim mtx/sx/rw sleep via assert_wait; only MTX_SPIN spins).
+  core10/11 made those fail (NULL) -> GEM -ENOMEM -> WindowServer CoreDisplay aborts; that is why core10/11 broke the desktop.
+- Patch 59: on a reserve miss, M_NOWAIT uses IOMalloc when preemption_enabled() && !ml_at_interrupt_context() (thread may
+  sleep), else OSMalloc_noblock (never sleeps), NULL only if that is empty. Reserve sizes back to core9 (512/128).
+- Built twice identical; tree9 still rebuilds 3f5d9820. Install: sudo bash install-core13.sh install (accepts core9/core9L).

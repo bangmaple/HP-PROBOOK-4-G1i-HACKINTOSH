@@ -198,6 +198,14 @@
 				<key>Path</key>
 				<string>SSDT-KBDLT.aml</string>
 			</dict>
+			<dict>
+				<key>Comment</key>
+				<string>HP fan RPM via AML for SMCSuperIO (fan0-acpi XFRM)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>Path</key>
+				<string>SSDT-HPFANRD.aml</string>
+			</dict>
 		</array>
 		<key>Delete</key>
 		<array>
@@ -1492,6 +1500,10 @@
 				<data>
 				AQAAAA==
 				</data>
+				<key>fan0-acpi</key>
+				<data>
+				WEZSTQ==
+				</data>
 				<key>fan0-addr</key>
 				<data>
 				LgAAAA==
@@ -2701,7 +2713,7 @@
 				AAAAAAAAAAAAAAAAAAA=
 				</data>
 				<key>boot-args</key>
-				<string>keepsyms=1 -vgpioguard -amfipassbeta amfi_get_out_of_my_way=0x1 amfi=0x80 ipc_control_port_options=0 itlwm_cc=VN voodoo-layout-id=97 -ibtcompatbeta -cpufbeta -cputsbeta ctra2=unifypset ctra2_hwp=auto xegfxaccelboot=1 nmxintel itlwm_he=1 -s0ixd3 -s0ixnogpureset -s0ixwifipm xegfx.irqoff_check=0 -btleadv -btlfxa2dpcheck -itlfwcrashrec -itlawdlnocoexmulti hphwp_pl1=1024 hphwp_pl2=1024 arlhwp_epp=32 hphwp_dc_pl4=120 ctrsmt=off vhda-lateprobe=2 itlfixdfs2rocucast=2 itlawdlrx153mac=1 itlawdlsuibump=2000 itlawdlmcastrep=3 itlawdlfilter=5 itlawdlboost=160 itlawdlcfg=0x3e33dffffff -s0ixpcidump smchpfan=1 xegfxx11=1 smchpfanprobe=1 -s0ixssramen -s0ixtcssd3 xegfxpcipm=3 -s0ixecfilter s0ixecignore=09 hbfx-ahbm=65 xegfxfastboot=3 launchd_shutdown_report_timeout=0 slto_us=2000000 -itlwmwpa3 ipiprobe=1000 cstates=330 itlaudit=0x2a87 -rtlsleepl12 itlnekovar=12 -s0ixl12 -s0ixkbdprobe -s0ixdispoffearly</string>
+				<string>keepsyms=1 -vgpioguard -amfipassbeta amfi_get_out_of_my_way=0x1 amfi=0x80 ipc_control_port_options=0 itlwm_cc=VN voodoo-layout-id=97 -ibtcompatbeta -cpufbeta -cputsbeta ctra2=unifypset ctra2_hwp=auto xegfxaccelboot=1 nmxintel itlwm_he=1 -s0ixd3 -s0ixnogpureset -s0ixwifipm xegfx.irqoff_check=0 -btleadv -btlfxa2dpcheck -itlfwcrashrec -itlawdlnocoexmulti hphwp_pl1=1024 hphwp_pl2=1024 arlhwp_epp=32 hphwp_dc_pl4=120 ctrsmt=off vhda-lateprobe=2 itlfixdfs2rocucast=2 itlawdlrx153mac=1 itlawdlsuibump=2000 itlawdlmcastrep=3 itlawdlfilter=5 itlawdlboost=160 itlawdlcfg=0x3e33dffffff -s0ixpcidump smchpfan=1 xegfxx11=1 smchpfanprobe=1 -s0ixssramen -s0ixtcssd3 xegfxpcipm=3 -s0ixecfilter s0ixecignore=09 hbfx-ahbm=65 xegfxfastboot=3 launchd_shutdown_report_timeout=0 slto_us=2000000 -itlwmwpa3 ipiprobe=1000 cstates=330 itlaudit=0x2a87 -rtlsleepl12 itlnekovar=12 -s0ixl12 -s0ixkbdprobe -s0ixdispoffearly -cputsclock xegfxs2idlerc6=1</string>
 				<key>csr-active-config</key>
 				<data>
 				QwoAAA==

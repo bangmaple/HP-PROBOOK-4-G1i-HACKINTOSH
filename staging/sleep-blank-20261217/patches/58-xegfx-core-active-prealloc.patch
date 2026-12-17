@@ -1,0 +1,52 @@
+--- a/drivers/gpu/drm/i915/i915_active.c
++++ b/gpu/xkpi/src/i915/i915_active.c
+@@ -288,12 +288,22 @@
+ static struct i915_active_fence *
+ active_instance(struct i915_active *ref, u64 idx)
+ {
+-	struct active_node *node;
++	struct active_node *node, *prealloc;
+ 	struct rb_node **p, *parent;
+ 
+ 	node = __active_lookup(ref, idx);
+ 	if (likely(node))
+ 		return &node->base;
++
++	/*
++	 * XeGfx (patch 58): allocate the node before tree_lock, as the XXX below asks for. Linux used GFP_ATOMIC under
++	 * the spinlock only to keep out of fs_reclaim; callers hold the timeline mutex, so this context may sleep. On XNU
++	 * an allocation under spin_lock_irq panicked ("thread_invoke: preemption_level 1", 12-17 20:54) and a non-blocking
++	 * one fails under load (core10: 16 NULLs -> execbuf -ENOMEM -> WindowServer CoreDisplay abort, 12-17 21:16).
++	 */
++	prealloc = kmem_cache_alloc(slab_cache, GFP_KERNEL);
++	if (!prealloc)
++		return NULL;
+ 
+ 	spin_lock_irq(&ref->tree_lock);
+ 	GEM_BUG_ON(i915_active_is_idle(ref));
+@@ -313,13 +323,8 @@
+ 			p = &parent->rb_left;
+ 	}
+ 
+-	/*
+-	 * XXX: We should preallocate this before i915_active_ref() is ever
+-	 *  called, but we cannot call into fs_reclaim() anyway, so use GFP_ATOMIC.
+-	 */
+-	node = kmem_cache_alloc(slab_cache, GFP_ATOMIC);
+-	if (!node)
+-		goto out;
++	node = prealloc;
++	prealloc = NULL;
+ 
+ 	__i915_active_fence_init(&node->base, NULL, node_retire);
+ 	node->ref = ref;
+@@ -332,6 +337,9 @@
+ 	WRITE_ONCE(ref->cache, node);
+ 	spin_unlock_irq(&ref->tree_lock);
+ 
++	if (prealloc)	/* another thread inserted this timeline meanwhile */
++		kmem_cache_free(slab_cache, prealloc);
++
+ 	return &node->base;
+ }
+ 

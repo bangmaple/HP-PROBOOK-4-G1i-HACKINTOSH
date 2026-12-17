@@ -1,0 +1,63 @@
+diff -ru wifi-perf5k-gomc1/itl80211/openbsd/net80211/ieee80211_input.c wifi-perf5l-bagap/itl80211/openbsd/net80211/ieee80211_input.c
+--- wifi-perf5k-gomc1/itl80211/openbsd/net80211/ieee80211_input.c	2026-12-16 22:02:01
++++ wifi-perf5l-bagap/itl80211/openbsd/net80211/ieee80211_input.c	2026-12-17 19:29:49
+@@ -1046,9 +1046,17 @@
+ {
+     struct ieee80211_rx_ba *ba = (struct ieee80211_rx_ba *)arg;
+     struct ieee80211_node *ni = ba->ba_ni;
+-    struct ieee80211com *ic = ni->ni_ic;
++    struct ieee80211com *ic;
+     int s, skipped;
+     
++    // wifiperf5l: splnet() is a no-op here, so the RX path can arm this timer after a DELBA/teardown on another
++    // thread freed ba_buf (panic 12-17 19:24, NULL ba_buf at sleep entry). Drop such a stale timeout.
++    // shortcut: guards the timer only; RX vs teardown is still unserialized, fix properly if UAF shows up elsewhere.
++    if (ni == NULL || ba->ba_buf == NULL || ba->ba_state != IEEE80211_BA_AGREED) {
++        ba->ba_gapwait = 0;
++        return;
++    }
++    ic = ni->ni_ic;
+     ic->ic_stats.is_ht_rx_ba_window_gap_timeout++;
+     
+     s = splnet();
+@@ -3361,6 +3369,7 @@
+ {
+     struct ieee80211_rx_ba *ba = &ni->ni_rx_ba[tid];
+     
++    ba->ba_gapwait = 0;
+     free(ba->ba_buf);
+     ba->ba_buf = NULL;
+     ba->ba_state = IEEE80211_BA_INIT;
+diff -ru wifi-perf5k-gomc1/itl80211/openbsd/net80211/ieee80211_node.c wifi-perf5l-bagap/itl80211/openbsd/net80211/ieee80211_node.c
+--- wifi-perf5k-gomc1/itl80211/openbsd/net80211/ieee80211_node.c	2026-12-16 22:13:00
++++ wifi-perf5l-bagap/itl80211/openbsd/net80211/ieee80211_node.c	2026-12-17 19:29:49
+@@ -3369,6 +3369,7 @@
+     ieee80211_ba_free(ni);
+     for (tid = 0; tid < IEEE80211_NUM_TID; tid++) {
+         ba = &ni->ni_rx_ba[tid];
++        ba->ba_gapwait = 0;
+         if (ba->ba_buf != NULL) {
+             for (i = 0; i < IEEE80211_BA_MAX_WINSZ; i++)
+                 mbuf_freem(ba->ba_buf[i].m);
+diff -ru wifi-perf5k-gomc1/itl80211/openbsd/net80211/ieee80211_proto.c wifi-perf5l-bagap/itl80211/openbsd/net80211/ieee80211_proto.c
+--- wifi-perf5k-gomc1/itl80211/openbsd/net80211/ieee80211_proto.c	2026-12-15 14:38:23
++++ wifi-perf5l-bagap/itl80211/openbsd/net80211/ieee80211_proto.c	2026-12-17 19:29:49
+@@ -1263,6 +1263,7 @@
+ 		/* stop Block Ack inactivity timer */
+ 		timeout_del(&ba->ba_to);
+ 		timeout_del(&ba->ba_gap_to);
++		ba->ba_gapwait = 0;
+ 
+ 		if (ba->ba_buf != NULL) {
+ 			/* free all MSDUs stored in reordering buffer */
+--- wifi-perf5k-gomc1/tools/build.py	2026-12-17 05:15:44
++++ wifi-perf5l-bagap/tools/build.py	2026-12-17 19:29:49
+@@ -13,7 +13,7 @@
+ NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.0'
+ # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
+ TARGETS={
+-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf5k',skip=('macOS15','macOS14','macOS13')),
++    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf5l',skip=('macOS15','macOS14','macOS13')),
+     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.7.0-beta.4-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
+     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.7.0-beta.4-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),
