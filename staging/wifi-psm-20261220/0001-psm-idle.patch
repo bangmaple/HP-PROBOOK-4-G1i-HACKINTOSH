@@ -1,0 +1,149 @@
+--- a/itlwm/hal_iwx/ItlIwx.cpp	2026-12-20 22:39:17
++++ b/itlwm/hal_iwx/ItlIwx.cpp	2026-12-20 23:05:19
+@@ -897,7 +897,7 @@
+     kItlAuditPsmAwdl = 0x10, kItlAuditAspm = 0x20, kItlAuditSleepPg = 0x40, kItlAuditAmsduRx = 0x80,
+     kItlAuditEthWin = 0x100, kItlAuditRoam = 0x200, kItlAuditDemandWin = 0x400, kItlAuditNekoRx = 0x800,
+     kItlAuditNekoBssid = 0x1000, kItlAuditNekoRoc = 0x2000, kItlAuditPsmDcm = 0x4000, kItlAuditAwOwn = 0x8000,
+-    kItlAuditHybrid = 0x10000,
++    kItlAuditHybrid = 0x10000, kItlAuditPsmIdle = 0x20000,
+     kItlAuditDefault = kItlAuditSleepGuard | kItlAuditPollFix | kItlAuditRxTrim,
+ };
+ static uint32_t itlAudit = kItlAuditDefault;
+@@ -1091,7 +1091,58 @@
+ extern uint32_t itlBandChecks, itlBandSteers;   // ieee80211_node.c, wifi-btcoex
+ extern uint32_t itlForeignTaRefused;   // ieee80211_node.c, wifi-btcoex2
+ extern int itlRoamLast[4];
++#endif
++// itlaudit 0x20000 (psmidle, wifi-psm-20261220): MAC power save is allowed with the AWDL listener present while no
++// GO runs and nothing used awdl0 for itlPsmQuietS seconds (Linux iwl_mvm_power_set_pm never counts a P2P device, only an
++// active GO/AP on the same channel). Runtime sysctls (registered only with the bit set), defaults = old behaviour:
++//   debug.itl_psm_quiet_s (1..300, default 10), debug.itl_idle_tick_ms (0 = off, else 113..1000: coex tick while quiet),
++//   debug.itl_lqm_int_s (0..60, WCL link-quality post interval; 0 = every update, boot default 10 with this bit).
++static uint32_t itlPsmQuietS = 10, itlIdleTickMS, itlPsmIdleGrants;
++static uint32_t itlPcieLnkCap, itlPcieLnkCtl;
++static bool itlPsmSysctlDone;
++#ifdef AIRPORT_WCL
++extern uint32_t itlLqmMinIntervalSec;   // WCL.cpp
++#else
++static uint32_t itlLqmMinIntervalSec;
+ #endif
++static int itlPsmU32Handler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++{
++    uint32_t *var = (uint32_t *)arg1;
++    int val = int(__atomic_load_n(var, __ATOMIC_RELAXED));
++    int err = sysctl_handle_int(oidp, &val, 0, req);
++    if (err == 0 && req->newptr != USER_ADDR_NULL) {
++        const bool ok = arg2 == 0 ? (val >= 1 && val <= 300) : arg2 == 1 ? (val == 0 || (val >= 113 && val <= 1000))
++                                                                          : (val >= 0 && val <= 60);
++        if (!ok)
++            return EINVAL;
++        __atomic_store_n(var, uint32_t(val), __ATOMIC_RELAXED);
++    }
++    return err;
++}
++SYSCTL_PROC(_debug, OID_AUTO, itl_psm_quiet_s, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &itlPsmQuietS, 0,
++            itlPsmU32Handler, "I", "seconds without AWDL use before power save is allowed with the listener (1..300)");
++SYSCTL_PROC(_debug, OID_AUTO, itl_idle_tick_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &itlIdleTickMS, 1,
++            itlPsmU32Handler, "I", "coex tick period while quiet, ms (0 = 113 as before, else 113..1000)");
++SYSCTL_PROC(_debug, OID_AUTO, itl_lqm_int_s, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &itlLqmMinIntervalSec, 2,
++            itlPsmU32Handler, "I", "link-quality post interval to WCL, s (0 = every update)");
++static void itlPsmSysctlRegister()
++{
++    if (itlPsmSysctlDone)
++        return;
++    itlPsmSysctlDone = true;
++    sysctl_register_oid(&sysctl__debug_itl_psm_quiet_s);
++    sysctl_register_oid(&sysctl__debug_itl_idle_tick_ms);
++    sysctl_register_oid(&sysctl__debug_itl_lqm_int_s);
++}
++static void itlPsmSysctlUnregister()
++{
++    if (!itlPsmSysctlDone)
++        return;
++    itlPsmSysctlDone = false;
++    sysctl_unregister_oid(&sysctl__debug_itl_psm_quiet_s);
++    sysctl_unregister_oid(&sysctl__debug_itl_idle_tick_ms);
++    sysctl_unregister_oid(&sysctl__debug_itl_lqm_int_s);
++}
+ static bool itlAuditSerialize(void *, void *, OSSerialize *serializer)
+ {
+     char text[2400];   // wifi-btcoex: the roam part grew
+@@ -1115,6 +1166,7 @@
+              "nekobssid %d: sessions %d, now %d (sets %u, clears %u, errors %u), ucast rx %u"
+              "; nekogo %d (offs %u, last %s, readds %u; last add: mac type %u on ch %u; start_ap %u err 0x%x mcast q %d)"
+              "; dcmps %d (PM sends %u last %d); awown %d (own-clock AW starts %u)"
++             "; psmidle %d (quiet %us, grants %u, tick %ums, lqm %us); pcie lnkcap 0x%x lnkctl 0x%x"
+              ,
+              itlAudit, !!(itlAudit & kItlAuditSleepGuard), !!(itlAudit & kItlAuditPollFix), !!(itlAudit & kItlAuditRxTrim),
+              !!(itlAudit & kItlAuditPsm), !!(itlAudit & kItlAuditPsmAwdl), !!(itlAudit & kItlAuditAspm),
+@@ -1148,6 +1200,8 @@
+              itlNekoGoStarts, itlNekoGoStartErr, itlNekoGoMcastQueue
+              , !!(itlAudit & kItlAuditPsmDcm), itlAuditPsmSends, itlAuditPsmLast
+              , !!(itlAudit & kItlAuditAwOwn), itlAuditAwOwnPosts
++             , !!(itlAudit & kItlAuditPsmIdle), itlPsmQuietS, itlPsmIdleGrants, itlIdleTickMS, itlLqmMinIntervalSec,
++             itlPcieLnkCap, itlPcieLnkCtl
+              );
+     OSString *str = OSString::withCString(text);
+     if (!str)
+@@ -2211,6 +2265,7 @@
+         itlSchedSpSysctlDone = false;
+         sysctl_unregister_oid(&sysctl__debug_itl_schedsp_conf);
+     }
++    itlPsmSysctlUnregister();   // wifi-psm
+     super::free();
+ }
+ 
+@@ -5210,6 +5265,13 @@
+         lctl &= ~PCI_PCIE_LCSR_ASPM_L1;
+     pci_conf_write(sc->sc_pct, sc->sc_pcitag, sc->sc_cap_off + PCI_PCIE_LCSR, lctl);
+     lctl = pci_conf_read(sc->sc_pct, sc->sc_pcitag, sc->sc_cap_off + PCI_PCIE_LCSR);
++    itlPcieLnkCtl = lctl & 0xffff;   // wifi-psm: shown in ITLAudit (bit 1 = L1 enabled)
++    itlPcieLnkCap = pci_conf_read(sc->sc_pct, sc->sc_pcitag, sc->sc_cap_off + PCI_PCIE_LCAP);
++    if (itlAuditBits() & kItlAuditPsmIdle) {
++        itlPsmSysctlRegister();
++        if (!itlLqmMinIntervalSec)
++            itlLqmMinIntervalSec = 10;   // unless itlwm_lqmint (parsed later) overrides
++    }
+     
+     cap = pci_conf_read(sc->sc_pct, sc->sc_pcitag,
+                         sc->sc_cap_off + PCI_PCIE_DCSR2);
+@@ -9215,6 +9277,13 @@
+ static uint32_t awdlCoexDataRx, awdlCoexDataRxDelivered, awdlCoexDataRxMalformed, awdlCoexDataTx,
+     awdlCoexDataTxErrors, awdlCoexDataOK, awdlCoexDataFailed, awdlCoexDataPumps;
+ static uint64_t awdlCoexLastDataUS, awdlCoexLastSyncUS;
++static inline bool itlPsmQuiet(uint64_t nowUS)
++{
++    const uint64_t quietUS = uint64_t(itlPsmQuietS) * 1000000ULL;
++    const uint64_t d = itlHybridDemandUS;
++    return nowUS - d >= quietUS && (!awdlCoexLastDataUS || nowUS - awdlCoexLastDataUS >= quietUS);
++}
++
+ static uint8_t awdlCoexDataBuf[2304 + 4];
+ static CTimeout *awdlCoexTxTimer;
+ static struct task awdlCoexTxTaskEntry;
+@@ -13486,6 +13555,10 @@
+                 nextMS = 1;
+             }
+         }
++        // wifi-psm 0x20000: nothing in use, nothing else shortened the period: look less often (default 0 = as before).
++        if (nextMS == kAwdlCoexTxPeriodMS && itlIdleTickMS && (itlAuditBits() & kItlAuditPsmIdle) && itlHybrid &&
++            !itlNekoGo && itlPsmQuiet(timerNowUS))
++            nextMS = itlIdleTickMS;
+         timeout_add_msec(&awdlCoexTxTimer, nextMS);
+     }
+ }
+@@ -21778,8 +21851,12 @@
+     }
+     if (!(bits & kItlAuditPsm))
+         return false;
+-    if (awdlCoexAdded && !(bits & kItlAuditPsmAwdl))
+-        return false;
++    if (awdlCoexAdded && !(bits & kItlAuditPsmAwdl)) {
++        // 0x20000: the listener alone does not block. A GO, or awdl0 use in the last itlPsmQuietS s, does.
++        if (!(bits & kItlAuditPsmIdle) || !itlHybrid || itlNekoGo || !itlPsmQuiet(awdlUptimeUS()))
++            return false;
++        ++itlPsmIdleGrants;
++    }
+     return true;
+ }
+ 

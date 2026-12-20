@@ -1,0 +1,13 @@
+com.apple.AppleUserHIDDrivers.dext personality AppleUserHIDEventDriver (IOClass AppleUserHIDEventService)
+{'DeviceUsage': 1, 'DeviceUsagePage': 1} 
+{'DeviceUsage': 2, 'DeviceUsagePage': 1} 
+{'DeviceUsage': 5, 'DeviceUsagePage': 1} 
+{'DeviceUsage': 4, 'DeviceUsagePage': 1} 
+{'DeviceUsage': 1, 'DeviceUsagePage': 11} 
+{'DeviceUsage': 3, 'DeviceUsagePage': 65292} <-- ff0c, no Transport/VendorID keys
+{'DeviceUsagePage': 11} 
+{'DeviceUsagePage': 12} 
+{'DeviceUsagePage': 13} 
+{'DeviceUsagePage': 16} 
+{'DeviceUsagePage': 144} 
+Transport/VendorID in personality: False False

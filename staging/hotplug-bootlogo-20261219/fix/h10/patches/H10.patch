@@ -1,0 +1,150 @@
+--- ../../../../src/hotplug-bootlogo/h9/XeGfxDisplay/src/XeGfxExtDisplay.cpp	2026-12-20 19:35:52
++++ ../../../../src/hotplug-bootlogo/h10/XeGfxDisplay/src/XeGfxExtDisplay.cpp	2026-12-20 20:04:26
+@@ -19,6 +19,7 @@
+ #include <string.h>
+ #include <pexpert/pexpert.h>          /* PE_parse_boot_argn */
+ 
++extern int gH10RotRasters;           /* hotplug-h10: debug.xegfxdisplay_rot_rasters (XeGfxDisplay.cpp) */
+ extern int gH3RotModes;               /* hotplug-h3: debug.xegfxdisplay_rot_modes (XeGfxDisplay.cpp) */
+ 
+ /* IOFramebuffer keeps a detailed timing's mode id in the first reserved word (as XeGfxDisplay.cpp names it) */
+@@ -31,7 +32,7 @@
+ #define H7_NOISY(sel) ((sel) == 'hdcs' || (sel) == 'hdcp' || (sel) == 'sHDC' || (sel) == 'crsr' || (sel) == 'mirr')
+ static bool gH7Probed, gH7InfoLogged;
+ #define H7(fmt, ...) do { if (gH5Trace && gH5Budget > 0) { gH5Budget--; \
+-    IOLog(XEGFX_DISPLAY_LOG_PREFIX "hotplug-h9: ext%s up %llu ms edid %u online %d " fmt "\n", fIdx >= 2 ? "/2" : "", \
++    IOLog(XEGFX_DISPLAY_LOG_PREFIX "hotplug-h10: ext%s up %llu ms edid %u online %d " fmt "\n", fIdx >= 2 ? "/2" : "", \
+           (unsigned long long)h7Ms(), (unsigned)fEdidLen, fOnline ? 1 : 0, ##__VA_ARGS__); } } while (0)
+ #define H7_PROBE() do { if (!gH7Probed) { gH7Probed = true; H7("FIRST IOGraphics call"); } } while (0)
+ 
+@@ -978,6 +979,31 @@
+     return -1;
+ }
+ 
++/*
++ * hotplug-h10 (root cause, proven in MonitorPanel): -[MPDisplayMgr _updateDisplaysList] 0x7FFA1CF0E08E/0x7FFA1CF0E093 drops a display whose
++ * defaultMode is nil, and -[MPDisplay refreshModes] only sets it from a mode with kDisplayModeDefaultFlag.  IOGraphicsLib
++ * (IOFBLookDefaultDisplayMode IOGraphicsLib.c:3113, IOFBGetDisplayModeInformation :4124) hands out Default only to a mode that is not
++ * mirror-only (kDisplayModeValidForMirroring/AirPlay).  Rotated, the only timings we accepted were the swapped raster, which IOGraphicsLib
++ * installs from its mirror-only scale-resolutions entries (flags 0x1300003), so no mode could ever be the default.  Its ordinary scaled
++ * desktops (IOFBInstallScaledModes :3658) were rejected.  Accept a scaled desktop when the monitor has a raster of exactly that size
++ * (swapped for 90/270): the mode then scans out that raster 1:1 and the accelerator only rotates, no scaling is needed.
++ */
++int
++XeGfxExtFramebuffer::rasterForDesktop(const IODetailedTimingInformationV2 *dt, int base, bool swap) const
++{
++    if (!gH10RotRasters || base < 0)
++        return -1;
++    const uint32_t w = swap ? dt->verticalScaled : dt->horizontalScaled, h = swap ? dt->horizontalScaled : dt->verticalScaled;
++    int best = -1; uint32_t bestd = 0xffffffffu;
++    for (uint32_t i = 0; i < fModeCount; i++) {
++        if (fModes[i].x.hdisplay != w || fModes[i].x.vdisplay != h) continue;
++        const uint32_t a = fModes[i].x.refreshMHz, c = fModes[base].x.refreshMHz;
++        const uint32_t d = a > c ? a - c : c - a;
++        if (d < bestd) { bestd = d; best = (int)i; }
++    }
++    return best;
++}
++
+ bool
+ XeGfxExtFramebuffer::rotTimingOk(const IODetailedTimingInformationV2 *dt, int *base, uint32_t *rot, const char **why) const
+ {
+@@ -991,7 +1017,14 @@
+     else if (dt->horizontalScaledInset || dt->verticalScaledInset) w = "inset";
+     else if (dt->horizontalBorderLeft | dt->horizontalBorderRight | dt->verticalBorderTop | dt->verticalBorderBottom) w = "borders";
+     else if (r & kIOScaleSwapAxes) {
+-        if (dt->horizontalScaled != dt->verticalActive || dt->verticalScaled != dt->horizontalActive) w = "rotated size is not the swapped raster";
++        if (dt->horizontalScaled != dt->verticalActive || dt->verticalScaled != dt->horizontalActive) {
++            const int j = rasterForDesktop(dt, b, true);
++            if (j >= 0) b = j; else w = "rotated size is not the swapped raster";
++        }
++    } else if (r && gH10RotRasters && (dt->horizontalScaled || dt->verticalScaled) &&
++               (dt->horizontalScaled != dt->horizontalActive || dt->verticalScaled != dt->verticalActive)) {
++        const int j = rasterForDesktop(dt, b, false);
++        if (j >= 0) b = j; else w = "rotated size is not a monitor raster";
+     } else if ((dt->horizontalScaled || dt->verticalScaled) &&
+                (dt->horizontalScaled != dt->horizontalActive || dt->verticalScaled != dt->verticalActive))
+         w = "scaling (only rotation is offered)";
+--- ../../../../src/hotplug-bootlogo/h9/XeGfxDisplay/src/XeGfxDisplay.cpp	2026-12-20 19:35:52
++++ ../../../../src/hotplug-bootlogo/h10/XeGfxDisplay/src/XeGfxDisplay.cpp	2026-12-20 20:04:26
+@@ -72,13 +72,13 @@
+ /* H1: debug.xegfxdisplay_conn_enable (root only, default 1): the built-in panel answers kConnectionEnable /
+  * kConnectionCheckEnable with 1, as the external framebuffer already answers its own state.  0 = the old answer (the
+  * base class's), for A/B tests.  Registered once, at the first framebuffer start. */
+-/* hotplug-h9: debug.xegfxdisplay_trace_attr (root writes, default 1): log the first 300 IOGraphics attribute calls on the
++/* hotplug-h10: debug.xegfxdisplay_trace_attr (root writes, default 1): log the first 300 IOGraphics attribute calls on the
+  * built-in framebuffer (selector as four characters, 'G'et/'S'et, whether per connection), to show who asks what while the
+  * external is plugged.  Logging only; 0 = silent. */
+ int gH5Trace = 1;
+ int gH5Budget = 300;
+ static unsigned gH5InfoCalls;
+-/* hotplug-h9: CoreDisplay (MappedDisplay build_mode_list_if_needed, 0x7FF8053E403B) clears kDisplayModeValidFlag on every mode >= 1440x900
++/* hotplug-h10: CoreDisplay (MappedDisplay build_mode_list_if_needed, 0x7FF8053E403B) clears kDisplayModeValidFlag on every mode >= 1440x900
+  * that lacks kDisplayModeValidForHiResFlag whenever its HiDPI gate is off; Apple's FB drivers and our XeGfxIntelFB/NVRMFB set it. */
+ static int gHiresFlag = 1;
+ SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_hires_flag, CTLFLAG_RW | CTLFLAG_LOCKED, &gHiresFlag, 0,
+@@ -90,13 +90,13 @@
+            "calls the hotplug-h9 trace may still log; write 300 to re-arm before a replug");
+ #define H5_EVT(fmt, ...) do { \
+     if (gH5Trace && (fConn.caps & XEGFX_CONN_CAP_INTERNAL) && gH5Budget > 0) { gH5Budget--; \
+-        XLOG("hotplug-h9: internal event " fmt, ##__VA_ARGS__); } } while (0)
++        XLOG("hotplug-h10: internal event " fmt, ##__VA_ARGS__); } } while (0)
+ SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_trace_attr, CTLFLAG_RW | CTLFLAG_LOCKED, &gH5Trace, 0,
+            "1 = trace IOGraphics attribute calls on the built-in framebuffer (hotplug-h5); 0 = off");
+ #define H5_NOISY(sel) ((sel) == 'hdcs' || (sel) == 'hdcp' || (sel) == 'sHDC' || (sel) == 'crsr' || (sel) == 'mirr')
+ #define H5_TRACE(kind, conn, sel, val) do { \
+     if (gH5Trace && !H5_NOISY((unsigned)(sel)) && (fConn.caps & XEGFX_CONN_CAP_INTERNAL) && gH5Budget > 0) { gH5Budget--; \
+-        XLOG("hotplug-h9: internal %c%s '%c%c%c%c' val 0x%lx", (kind), (conn) ? "C" : "", \
++        XLOG("hotplug-h10: internal %c%s '%c%c%c%c' val 0x%lx", (kind), (conn) ? "C" : "", \
+              (char)((sel) >> 24), (char)((sel) >> 16), (char)((sel) >> 8), (char)(sel), (unsigned long)(val)); } } while (0)
+ static int gH2ConnChanged = 1;   /* hotplug-h2: debug.xegfxdisplay_conn_changed */
+ SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_conn_changed, CTLFLAG_RW | CTLFLAG_LOCKED, &gH2ConnChanged, 0,
+@@ -106,6 +106,11 @@
+ int gH3RotModes = 1;
+ SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_rot_modes, CTLFLAG_RW | CTLFLAG_LOCKED, &gH3RotModes, 0,
+            "1 = rotated external keeps every raster as a rotated mode (hotplug-h3); 0 = old list (unsupported)");
++/* hotplug-h10: debug.xegfxdisplay_rot_rasters (root writes, default 1): a rotated external accepts IOGraphicsLib's scaled desktops that equal
++ * one of the monitor's rasters (XeGfxExtDisplay.cpp rasterForDesktop).  0 = H9 validator. */
++int gH10RotRasters = 1;
++SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_rot_rasters, CTLFLAG_RW | CTLFLAG_LOCKED, &gH10RotRasters, 0,
++           "1 = rotated external lists scaled desktops that match a monitor raster (hotplug-h10); 0 = H9 list");
+ static int gH1ConnEnable = 1;
+ SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_conn_enable, CTLFLAG_RW | CTLFLAG_LOCKED, &gH1ConnEnable, 0,
+            "H1: built-in panel answers kConnectionEnable/CheckEnable = 1 (0 = old behaviour)");
+@@ -669,7 +674,7 @@
+         H5_EVT("getDisplayModes returns %u ids: first 0x%x, native 0x%x, fDT[0] 0x%x, fDT[last] 0x%x", (unsigned)n, (unsigned)allDisplayModes[0],
+                (unsigned)fMeasuredModes[0].modeId, fNDT ? (unsigned)fDT[0].detailedTimingModeID : 0u, fNDT ? (unsigned)fDT[fNDT - 1].detailedTimingModeID : 0u);
+         if (gH5Trace && (fConn.caps & XEGFX_CONN_CAP_INTERNAL) && gH8Dump > 0) {
+-            /* hotplug-h9: what we answer for every id, compact: id:flags:WxH (flags are IODisplayModeInformation.flags) */
++            /* hotplug-h10: what we answer for every id, compact: id:flags:WxH (flags are IODisplayModeInformation.flags) */
+             static unsigned gen;
+             char buf[240]; unsigned len = 0, per = 0;
+             gen++;
+@@ -681,7 +686,7 @@
+                                 (unsigned)mi.nominalWidth, (unsigned)mi.nominalHeight, rr ? "!" : "");
+                 if (++per == 8 || k + 1 == n) {
+                     gH8Dump--;
+-                    XLOG("hotplug-h9: dump#%u [%u..%u]%s", gen, (unsigned)(k + 1 - per), (unsigned)k, buf);
++                    XLOG("hotplug-h10: dump#%u [%u..%u]%s", gen, (unsigned)(k + 1 - per), (unsigned)k, buf);
+                     len = 0; per = 0; buf[0] = 0;
+                 }
+             }
+@@ -3859,7 +3864,7 @@
+ XeGfxFramebuffer::start(IOService *provider)
+ {
+     XLOG("starting (provider %s)", provider ? provider->getName() : "(none)");
+-    { static bool h1Reg; if (!h1Reg) { h1Reg = true; sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_enable); sysctl_register_oid(&sysctl__debug_xegfxdisplay_trace_attr); sysctl_register_oid(&sysctl__debug_xegfxdisplay_trace_budget); sysctl_register_oid(&sysctl__debug_xegfxdisplay_trace_dump); sysctl_register_oid(&sysctl__debug_xegfxdisplay_hires_flag); sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_changed); sysctl_register_oid(&sysctl__debug_xegfxdisplay_rot_modes); } }
++    { static bool h1Reg; if (!h1Reg) { h1Reg = true; sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_enable); sysctl_register_oid(&sysctl__debug_xegfxdisplay_trace_attr); sysctl_register_oid(&sysctl__debug_xegfxdisplay_trace_budget); sysctl_register_oid(&sysctl__debug_xegfxdisplay_trace_dump); sysctl_register_oid(&sysctl__debug_xegfxdisplay_hires_flag); sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_changed); sysctl_register_oid(&sysctl__debug_xegfxdisplay_rot_modes); sysctl_register_oid(&sysctl__debug_xegfxdisplay_rot_rasters); } }
+ 
+     /*
+      * Switch 1: master gate, default OFF.  probe() normally rejects the match
+--- ../../../../src/hotplug-bootlogo/h9/XeGfxDisplay/src/XeGfxExtDisplay.h	2026-12-20 19:35:52
++++ ../../../../src/hotplug-bootlogo/h10/XeGfxDisplay/src/XeGfxExtDisplay.h	2026-12-20 20:04:26
+@@ -172,6 +172,7 @@
+     bool     fConnOn = false;
+     void     checkLink();
+     int      baseForTiming(const IODetailedTimingInformationV2 *dt) const;
++    int      rasterForDesktop(const IODetailedTimingInformationV2 *dt, int base, bool swap) const;
+     bool     rotTimingOk(const IODetailedTimingInformationV2 *dt, int *base, uint32_t *rot, const char **why) const;
+     int      rotIndex(IODisplayModeID id) const;
+     void     publishScalerCaps();

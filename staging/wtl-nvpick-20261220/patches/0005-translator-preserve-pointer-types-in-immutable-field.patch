@@ -1,0 +1,52 @@
+From 27c460897af6871b1578058b45cb46572453a46e Mon Sep 17 00:00:00 2001
+From: bangmaple <9635615+bangmaple@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:06:39 +0700
+Subject: [PATCH] translator: preserve pointer types in immutable field
+ forwarding
+
+---
+ translator/translator/src/native/inline.rs            |  8 ++++++++
+ .../tests/immutable_local_pointer_fields.rs           | 11 +++++++++++
+ 2 files changed, 19 insertions(+)
+
+diff --git a/translator/translator/src/native/inline.rs b/translator/translator/src/native/inline.rs
+index 2ca678b5..1b6b939c 100644
+--- a/translator/translator/src/native/inline.rs
++++ b/translator/translator/src/native/inline.rs
+@@ -2458,6 +2458,14 @@ fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, sup
+         }
+         if *at >= first_label && (nonentry_unsafe.contains(&key.0)
+             || field_paths.get(addr).and_then(|path| canonical_stores.get(path)) != Some(&1)
++            // A memory slot can reinterpret pointer address spaces. Replacing
++            // its load by the stored SSA value requires the same pointer type.
++            || !super::parse::parse_type_prefix(
++                f.body[*at].trim().strip_prefix("store ").unwrap_or("")
++            ).ok().is_some_and(|stored| {
++                matches!(stored, super::ir::LlType::Ptr(_))
++                    && super::parse::parse_type(&rest[..pos]).ok() == Some(stored)
++            })
+             || !flow.as_ref().is_some_and(|(positions, dominance)| {
+                 let from = positions[*at]; let to = positions[i];
+                 dominance[from].is_some() && dominance[to].is_some()
+diff --git a/translator/translator/tests/immutable_local_pointer_fields.rs b/translator/translator/tests/immutable_local_pointer_fields.rs
+index 81264020..d55f9b17 100644
+--- a/translator/translator/tests/immutable_local_pointer_fields.rs
++++ b/translator/translator/tests/immutable_local_pointer_fields.rs
+@@ -68,6 +68,17 @@ fn a_volatile_pointer_load_remains_observable() {
+     assert_keeps_pointer_load(&input, "%first = load volatile ptr");
+ }
+ 
++#[test]
++fn a_pointer_load_in_another_address_space_is_not_the_stored_ssa_value() {
++    let input = DOMINATING
++        .replace("%Capture = type { i32, ptr }", "%Capture = type { i32, ptr addrspace(2) }")
++        .replace("load ptr, ptr %field", "load ptr addrspace(2), ptr %field")
++        .replace("phi ptr [", "phi ptr addrspace(2) [")
++        .replace("load i32, ptr %p", "load i32, ptr addrspace(2) %p");
++    assert_keeps_pointer_load(&input, "%first = load ptr addrspace(2)");
++    assert_keeps_pointer_load(&input, "%later = load ptr addrspace(2)");
++}
++
+ #[test]
+ fn quoted_address_or_block_names_decline_the_new_alias_proof() {
+     let input = DOMINATING.replace("%field", "%\"field\"")

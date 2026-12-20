@@ -1,0 +1,48 @@
+diff -ru pre/src/XeGfxDisplay.cpp XeGfxDisplay/src/XeGfxDisplay.cpp
+--- pre/src/XeGfxDisplay.cpp	2026-12-17 11:41:21
++++ XeGfxDisplay/src/XeGfxDisplay.cpp	2026-12-20 16:51:00
+@@ -31,6 +31,7 @@
+ #include <string.h>                   /* memcpy/strlen/strlcpy (kernel)    */
+ #include <mach/kmod.h>                /* kmod_info_t / _kmod_info symbol   */
+ #include <libkern/c++/OSIterator.h>
++#include <sys/sysctl.h>                /* H1: debug.xegfxdisplay_conn_enable */
+ #include <libkern/c++/OSSymbol.h>
+ #include <IOKit/graphics/IODisplay.h>   /* B1: IODisplayParameterHandler, brightness keys */
+ #include <IOKit/pwr_mgt/RootDomain.h>    /* B3: registerPrioritySleepWakeInterest */
+@@ -68,6 +69,13 @@
+ extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
+ extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
+ 
++/* H1: debug.xegfxdisplay_conn_enable (root only, default 1): the built-in panel answers kConnectionEnable /
++ * kConnectionCheckEnable with 1, as the external framebuffer already answers its own state.  0 = the old answer (the
++ * base class's), for A/B tests.  Registered once, at the first framebuffer start. */
++static int gH1ConnEnable = 1;
++SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_conn_enable, CTLFLAG_RW | CTLFLAG_LOCKED, &gH1ConnEnable, 0,
++           "H1: built-in panel answers kConnectionEnable/CheckEnable = 1 (0 = old behaviour)");
++
+ #define XLOG(fmt, ...) \
+     IOLog(XEGFX_DISPLAY_LOG_PREFIX fmt "\n", ##__VA_ARGS__)
+ 
+@@ -3178,6 +3186,14 @@
+         if (value)
+             *value = (fConn.caps & XEGFX_CONN_CAP_INTERNAL) ? kIOConnectionBuiltIn : 0;
+         return kIOReturnSuccess;
++    case kConnectionEnable:             /* H1: the built-in panel is always connected (see the external fb) */
++    case kConnectionCheckEnable:
++        if (gH1ConnEnable && (fConn.caps & XEGFX_CONN_CAP_INTERNAL)) {
++            if (value)
++                *value = 1;
++            return kIOReturnSuccess;
++        }
++        return IOFramebuffer::getAttributeForConnection(connectIndex, attribute, value);
+     case kConnectionSupportsHLDDCSense:
+         if (value)
+             *value = 1;
+@@ -3741,6 +3757,7 @@
+ XeGfxFramebuffer::start(IOService *provider)
+ {
+     XLOG("starting (provider %s)", provider ? provider->getName() : "(none)");
++    { static bool h1Reg; if (!h1Reg) { h1Reg = true; sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_enable); } }
+ 
+     /*
+      * Switch 1: master gate, default OFF.  probe() normally rejects the match

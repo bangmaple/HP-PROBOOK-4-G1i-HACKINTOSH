@@ -1,0 +1,149 @@
+== gddv_0_L2389.bin (sha 0c44778b)
+  158 U15_Safety_Release                            0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  184 H28_UMA_Safety_Release                        0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  185 H28_DIS_Safety_Release                        0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  157 U15_Safety mode                               0x00400008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=1 FOFF=0
+  182 H28_UMA_Safety mode                           0x0048000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=1 SFTY=1 FOFF=0
+  183 H28_DIS_Safety mode                           0x00402858 PNVN PSPS=0 MAXG=5 MING=5 NGM2=0 FANS=0 SFTY=1 FOFF=0
+  198 H28_UMA_Adapter_OVER_65W_ACONLY               0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  199 H28_UMA_Adapter_45-64W                        0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  147 H28_UMA_AC                                    0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  186 H28_UMA_DC_Maxperf_off                        0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  187 H28_UMA_DC_Maxperf_on                         0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  188 U15_AC                                        0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  189 U15_DC_Maxperf_off                            0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  190 U15_DC_above20_Maxperf_on                     0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  191 U15_DC_under20_Maxperf_on                     0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  192 H28_DIS_AC_Heavy                              0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  194 H28_DIS_AC_Regular                            0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  195 H28_DIS_AC_Light                              0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  196 H28_DIS_DC_Maxperf_off                        0x00001028 PNVN PSPS=0 MAXG=2 MING=2 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  197 H28_DIS_DC_Maxperf_on                         0x00001028 PNVN PSPS=0 MAXG=2 MING=2 NGM2=0 FANS=0 SFTY=0 FOFF=0
+== gddv_1_L2730.bin (sha 99538cfb)
+  158 U15_Safety_Release                            0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  184 H28_UMA_Safety_Release                        0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  185 H28_DIS_Safety_Release                        0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  157 U15_Safety mode                               0x00400008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=1 FOFF=0
+  182 H28_UMA_Safety mode                           0x0048000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=1 SFTY=1 FOFF=0
+  183 H28_DIS_Safety mode                           0x00402858 PNVN PSPS=0 MAXG=5 MING=5 NGM2=0 FANS=0 SFTY=1 FOFF=0
+  198 H28_UMA_Adapter_OVER_65W_ACONLY               0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  199 H28_UMA_Adapter_45-64W                        0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  147 H28_UMA_AC                                    0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  200 H28_UMA_AC_Performance                        0x00080009 PNVN PSPS=1 MAXG=0 MING=0 NGM2=0 FANS=1 SFTY=0 FOFF=0
+  186 H28_UMA_DC_Maxperf_off                        0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  187 H28_UMA_DC_Maxperf_on                         0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  188 U15_AC                                        0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  189 U15_DC_Maxperf_off                            0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  190 U15_DC_above20_Maxperf_on                     0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  191 U15_DC_under20_Maxperf_on                     0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  192 H28_DIS_AC_Heavy                              0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  194 H28_DIS_AC_Regular                            0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  195 H28_DIS_AC_Light                              0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  196 H28_DIS_DC_Maxperf_off                        0x00001028 PNVN PSPS=0 MAXG=2 MING=2 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  197 H28_DIS_DC_Maxperf_on                         0x00001028 PNVN PSPS=0 MAXG=2 MING=2 NGM2=0 FANS=0 SFTY=0 FOFF=0
+== gddv_2_L3081.bin (sha 0c44778b)
+  158 U15_Safety_Release                            0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  184 H28_UMA_Safety_Release                        0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  185 H28_DIS_Safety_Release                        0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  157 U15_Safety mode                               0x00400008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=1 FOFF=0
+  182 H28_UMA_Safety mode                           0x0048000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=1 SFTY=1 FOFF=0
+  183 H28_DIS_Safety mode                           0x00402858 PNVN PSPS=0 MAXG=5 MING=5 NGM2=0 FANS=0 SFTY=1 FOFF=0
+  198 H28_UMA_Adapter_OVER_65W_ACONLY               0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  199 H28_UMA_Adapter_45-64W                        0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  147 H28_UMA_AC                                    0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  186 H28_UMA_DC_Maxperf_off                        0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  187 H28_UMA_DC_Maxperf_on                         0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  188 U15_AC                                        0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  189 U15_DC_Maxperf_off                            0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  190 U15_DC_above20_Maxperf_on                     0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  191 U15_DC_under20_Maxperf_on                     0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  192 H28_DIS_AC_Heavy                              0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  194 H28_DIS_AC_Regular                            0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  195 H28_DIS_AC_Light                              0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  196 H28_DIS_DC_Maxperf_off                        0x00001028 PNVN PSPS=0 MAXG=2 MING=2 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  197 H28_DIS_DC_Maxperf_on                         0x00001028 PNVN PSPS=0 MAXG=2 MING=2 NGM2=0 FANS=0 SFTY=0 FOFF=0
+== gddv_3_L3427.bin (sha c29afa7d)
+  158 U15_Safety_Release                            0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  184 H28_UMA_Safety_Release                        0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  185 H28_DIS_Safety_Release                        0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  157 U15_Safety mode                               0x00400008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=1 FOFF=0
+  182 H28_UMA_Safety mode                           0x0048000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=1 SFTY=1 FOFF=0
+  183 H28_DIS_Safety mode                           0x00402858 PNVN PSPS=0 MAXG=5 MING=5 NGM2=0 FANS=0 SFTY=1 FOFF=0
+  198 H28_UMA_Adapter_OVER_65W_ACONLY               0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  199 H28_UMA_Adapter_45-64W                        0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  147 H28_UMA_AC                                    0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  186 H28_UMA_DC_Maxperf_off                        0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  187 H28_UMA_DC_Maxperf_on                         0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  188 U15_AC                                        0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  189 U15_DC_Maxperf_off                            0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  190 U15_DC_above20_Maxperf_on                     0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  191 U15_DC_under20_Maxperf_on                     0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  192 H28_DIS_AC_Heavy                              0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  194 H28_DIS_AC_Regular                            0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  195 H28_DIS_AC_Light                              0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  196 H28_DIS_DC_Maxperf_off                        0x00001028 PNVN PSPS=0 MAXG=2 MING=2 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  197 H28_DIS_DC_Maxperf_on                         0x00001028 PNVN PSPS=0 MAXG=2 MING=2 NGM2=0 FANS=0 SFTY=0 FOFF=0
+== gddv_4_L3768.bin (sha 599fcc4b)
+  158 U15_Safety_Release                            0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  184 H28_UMA_Safety_Release                        0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  185 H28_DIS_Safety_Release                        0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  157 U15_Safety mode                               0x00400008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=1 FOFF=0
+  182 H28_UMA_Safety mode                           0x0048000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=1 SFTY=1 FOFF=0
+  183 H28_DIS_Safety mode                           0x00402858 PNVN PSPS=0 MAXG=5 MING=5 NGM2=0 FANS=0 SFTY=1 FOFF=0
+  198 H28_UMA_Adapter_OVER_65W_ACONLY               0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  199 H28_UMA_Adapter_45-64W                        0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  147 H28_UMA_AC                                    0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  200 H28_UMA_AC_Performance                        0x00080009 PNVN PSPS=1 MAXG=0 MING=0 NGM2=0 FANS=1 SFTY=0 FOFF=0
+  186 H28_UMA_DC_Maxperf_off                        0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  187 H28_UMA_DC_Maxperf_on                         0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  188 U15_AC                                        0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  189 U15_DC_Maxperf_off                            0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  190 U15_DC_above20_Maxperf_on                     0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  191 U15_DC_under20_Maxperf_on                     0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  192 H28_DIS_AC_Heavy                              0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  194 H28_DIS_AC_Regular                            0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  195 H28_DIS_AC_Light                              0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  196 H28_DIS_DC_Maxperf_off                        0x00001028 PNVN PSPS=0 MAXG=2 MING=2 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  197 H28_DIS_DC_Maxperf_on                         0x00001028 PNVN PSPS=0 MAXG=2 MING=2 NGM2=0 FANS=0 SFTY=0 FOFF=0
+== gddv_5_L4118.bin (sha c29afa7d)
+  158 U15_Safety_Release                            0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  184 H28_UMA_Safety_Release                        0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  185 H28_DIS_Safety_Release                        0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  157 U15_Safety mode                               0x00400008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=1 FOFF=0
+  182 H28_UMA_Safety mode                           0x0048000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=1 SFTY=1 FOFF=0
+  183 H28_DIS_Safety mode                           0x00402858 PNVN PSPS=0 MAXG=5 MING=5 NGM2=0 FANS=0 SFTY=1 FOFF=0
+  198 H28_UMA_Adapter_OVER_65W_ACONLY               0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  199 H28_UMA_Adapter_45-64W                        0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  147 H28_UMA_AC                                    0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  186 H28_UMA_DC_Maxperf_off                        0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  187 H28_UMA_DC_Maxperf_on                         0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  188 U15_AC                                        0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  189 U15_DC_Maxperf_off                            0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  190 U15_DC_above20_Maxperf_on                     0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  191 U15_DC_under20_Maxperf_on                     0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  192 H28_DIS_AC_Heavy                              0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  194 H28_DIS_AC_Regular                            0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  195 H28_DIS_AC_Light                              0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  196 H28_DIS_DC_Maxperf_off                        0x00001028 PNVN PSPS=0 MAXG=2 MING=2 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  197 H28_DIS_DC_Maxperf_on                         0x00001028 PNVN PSPS=0 MAXG=2 MING=2 NGM2=0 FANS=0 SFTY=0 FOFF=0
+== gddv_6_L4460.bin (sha 0c44778b)
+  158 U15_Safety_Release                            0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  184 H28_UMA_Safety_Release                        0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  185 H28_DIS_Safety_Release                        0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  157 U15_Safety mode                               0x00400008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=1 FOFF=0
+  182 H28_UMA_Safety mode                           0x0048000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=1 SFTY=1 FOFF=0
+  183 H28_DIS_Safety mode                           0x00402858 PNVN PSPS=0 MAXG=5 MING=5 NGM2=0 FANS=0 SFTY=1 FOFF=0
+  198 H28_UMA_Adapter_OVER_65W_ACONLY               0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  199 H28_UMA_Adapter_45-64W                        0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  147 H28_UMA_AC                                    0x0000000a PNVN PSPS=2 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  186 H28_UMA_DC_Maxperf_off                        0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  187 H28_UMA_DC_Maxperf_on                         0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  188 U15_AC                                        0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  189 U15_DC_Maxperf_off                            0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  190 U15_DC_above20_Maxperf_on                     0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  191 U15_DC_under20_Maxperf_on                     0x00000008 PNVN PSPS=0 MAXG=0 MING=0 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  192 H28_DIS_AC_Heavy                              0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  194 H28_DIS_AC_Regular                            0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  195 H28_DIS_AC_Light                              0x00000818 PNVN PSPS=0 MAXG=1 MING=1 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  196 H28_DIS_DC_Maxperf_off                        0x00001028 PNVN PSPS=0 MAXG=2 MING=2 NGM2=0 FANS=0 SFTY=0 FOFF=0
+  197 H28_DIS_DC_Maxperf_on                         0x00001028 PNVN PSPS=0 MAXG=2 MING=2 NGM2=0 FANS=0 SFTY=0 FOFF=0

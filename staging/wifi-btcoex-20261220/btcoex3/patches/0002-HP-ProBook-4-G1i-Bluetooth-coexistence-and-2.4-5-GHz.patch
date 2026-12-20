@@ -1,0 +1,645 @@
+From cd955b553766fccf06a7dc97e0f5976ce24fac50 Mon Sep 17 00:00:00 2001
+From: bangmaple <9635615+bangmaple@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 04:44:34 +0700
+Subject: [PATCH 2/7] HP ProBook 4 G1i: Bluetooth coexistence and 2.4 -> 5 GHz
+ band steer (btcoex1)
+
+AirPods A2DP drop-outs while the station sat on 2.4 GHz. The firmware's
+BT_PROFILE_NOTIFICATION (0xce) was dropped as unhandled; Linux iwlmvm acts
+on it. This commit, ported from Linux mvm/coex.c:
+
+- stores the notification and publishes it as ITLBtCoex
+  (include/ItlBtCoex.hpp, host test tests/bt_coex.cpp);
+- applies SMPS per iwl_mvm_bt_notif_per_link on a 2.4 GHz HT station
+  (static for very high BT traffic, dynamic for low/high), with the HT SM
+  Power Save action frame in mac80211's order;
+- sends host-rated 2.4 GHz frames on the non-shared antenna B while BT
+  traffic is high (iwl_mvm_get_tx_ant);
+- roam bit 0x200: returns to a 5/6 GHz node of the same network when it
+  is >= ~-65 dBm, with exponential back-off 2..32 min
+  (include/ItlBandSteer.h, tests/band_steer.cpp).
+---
+ ForbiddenItlwm/WCL/WCL.cpp                  |   1 +
+ include/ItlBandSteer.h                      |  45 ++++++
+ include/ItlBtCoex.hpp                       |  90 +++++++++++
+ itl80211/openbsd/net80211/ieee80211_input.c |  14 +-
+ itl80211/openbsd/net80211/ieee80211_node.c  |  15 +-
+ itl80211/openbsd/net80211/ieee80211_var.h   |   2 +
+ itlwm/hal_iwx/ItlIwx.cpp                    | 161 +++++++++++++++++++-
+ itlwm/hal_iwx/if_iwxreg.h                   |   1 +
+ tests/band_steer.cpp                        |  25 +++
+ tests/bt_coex.cpp                           |  45 ++++++
+ 10 files changed, 393 insertions(+), 6 deletions(-)
+ create mode 100644 include/ItlBandSteer.h
+ create mode 100644 include/ItlBtCoex.hpp
+ create mode 100644 tests/band_steer.cpp
+ create mode 100644 tests/bt_coex.cpp
+
+diff --git a/ForbiddenItlwm/WCL/WCL.cpp b/ForbiddenItlwm/WCL/WCL.cpp
+index 8117297..0da7a43 100644
+--- a/ForbiddenItlwm/WCL/WCL.cpp
++++ b/ForbiddenItlwm/WCL/WCL.cpp
+@@ -937,6 +937,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
+     ic->ic_flags |= IEEE80211_F_DESBSSID;
+     ic->ic_wcl_join_requested = true;
+     ic->ic_wcl_scan_requested = false;
++    ic->ic_band_steer_ms = 0;   // wifi-btcoex: a new association starts its 2.4 GHz band checks at 2 min
+     current_authtype_lower = join.lowerAuth;
+     current_authtype_upper = join.upperAuth;
+     explicit_bzero(&join, sizeof(join));
+diff --git a/include/ItlBandSteer.h b/include/ItlBandSteer.h
+new file mode 100644
+index 0000000..41cdcb5
+--- /dev/null
++++ b/include/ItlBandSteer.h
+@@ -0,0 +1,45 @@
++/*
++ * wifi-btcoex-20261220, itlaudit 0x200 "roam": the way back to 5 GHz.
++ * The 0x200 roam leaves a node only when its RSSI is below net80211's threshold, so after a weak 5 GHz node made it
++ * leave for the same network's 2.4 GHz node (12-20 01:28: 5 GHz -77 dBm, 2.4 GHz -53 dBm), a strong 2.4 GHz link
++ * never scanned again and stayed on 2.4 GHz for good, sharing the air and an antenna with Bluetooth audio. macOS
++ * asks the driver for a dual-band roam profile with a 5 GHz boost (ROAM_PROFILE_CONFIG), which this driver cannot
++ * apply (0xe00002c7), so the driver does the band check itself: while associated on 2.4 GHz with a good signal it
++ * runs a roam scan every 2 minutes, doubling up to 32 minutes while no 5 GHz node qualifies, and leaves for a
++ * 5 GHz/6 GHz node of the same network that is at least 12 points of net80211's RSSI ratio above its 5 GHz
++ * threshold (40 % + 12 = 52 % of IWX's 67 dB span: about -65 dBm, Apple's ROAM_PROF_RSSI_BOOST_THRESH_5G region).
++ * The 8-point gap to the weak-node roam (-73 dBm) keeps the two directions from ping-ponging.
++ * Plain C (net80211 is C), host-tested in tests/band_steer.cpp.
++ */
++#ifndef ItlBandSteer_h
++#define ItlBandSteer_h
++
++#include <stdint.h>
++
++#define ITL_STEER_FIRST_MS   120000u     /* first band check 2 min after the 2.4 GHz association */
++#define ITL_STEER_MAX_MS     1920000u    /* back-off cap: 32 min */
++#define ITL_STEER_5GHZ_MARGIN_PCT 12u    /* above net80211's 5 GHz RSSI ratio threshold */
++
++/* Next interval after a band check that found no qualifying 5 GHz node (0 = never checked yet). */
++static inline uint32_t itl_steer_next_ms(uint32_t cur)
++{
++    if (cur < ITL_STEER_FIRST_MS)
++        return 2 * ITL_STEER_FIRST_MS;
++    return cur >= ITL_STEER_MAX_MS / 2 ? ITL_STEER_MAX_MS : 2 * cur;
++}
++
++/* Interval to arm now. */
++static inline uint32_t itl_steer_arm_ms(uint32_t cur)
++{
++    return cur < ITL_STEER_FIRST_MS ? ITL_STEER_FIRST_MS : (cur > ITL_STEER_MAX_MS ? ITL_STEER_MAX_MS : cur);
++}
++
++/* Leave the 2.4 GHz node for this candidate? rssi/maxRssi in net80211 units; thresholdPct = 5 GHz ratio threshold. */
++static inline int itl_steer_to_5ghz(int cur24, int cand5, unsigned candRssi, unsigned maxRssi, unsigned thresholdPct)
++{
++    if (!cur24 || !cand5 || !maxRssi)
++        return 0;
++    return candRssi * 100u / maxRssi >= thresholdPct + ITL_STEER_5GHZ_MARGIN_PCT;
++}
++
++#endif
+diff --git a/include/ItlBtCoex.hpp b/include/ItlBtCoex.hpp
+new file mode 100644
+index 0000000..dbf35b8
+--- /dev/null
++++ b/include/ItlBtCoex.hpp
+@@ -0,0 +1,90 @@
++// wifi-btcoex-20261220: Bluetooth coexistence per link, as Linux iwlmvm does it for AX210-family firmware
++// (drivers/net/wireless/intel/iwlwifi/mvm/coex.c iwl_mvm_rx_bt_coex_old_notif / iwl_mvm_bt_notif_per_link,
++// mvm/tx.c iwl_mvm_get_tx_ant, cfg/rf-gf.c .non_shared_ant = ANT_B).
++// The firmware reports Bluetooth activity in BT_PROFILE_NOTIFICATION (0xce). Until this build the driver dropped it
++// ("unhandled firmware response 0xce"), so on 2.4 GHz the station kept both receive chains busy (no SMPS) and sent
++// its host-rated frames on antenna A, the antenna it shares with Bluetooth, while AirPods A2DP was streaming.
++// Pure logic, host-tested (tests/bt_coex.cpp).
++#ifndef ItlBtCoex_hpp
++#define ItlBtCoex_hpp
++
++#include <stddef.h>
++#include <stdint.h>
++
++namespace ItlBtCoex {
++
++// enum iwl_bt_activity_grading (fw/api/coex.h)
++enum : uint32_t { kOff = 0, kOnNoConnection = 1, kLowTraffic = 2, kHighTraffic = 3, kVeryHighTraffic = 4 };
++
++// struct iwl_bt_coex_prof_old_notif, BT_COEX_PROFILE_NTFY_API_S_VER_4/5 (little endian).
++struct Notif {
++    uint32_t mboxMsg[4];
++    uint32_t msgIdx;
++    uint32_t ciCompliance;
++    uint32_t primaryChLut;
++    uint32_t secondaryChLut;
++    uint32_t activityGrading;
++    uint8_t ttcStatus;
++    uint8_t rrcStatus;
++    uint8_t wifiLossLowRssi;
++    uint8_t wifiLossMidHighRssi;
++} __attribute__((packed));
++static_assert(sizeof(Notif) == 40, "BT_COEX_PROFILE_NTFY layout");
++
++// Our receive-side spatial multiplexing power save, as signalled to the AP.
++enum class Smps : uint8_t { Off = 0, Dynamic = 1, Static = 2 };
++
++// iwl_mvm_bt_notif_per_link for a station link: SMPS only on 2.4 GHz while associated; static from very high
++// Bluetooth traffic with Coex Schema 2 firmware (high traffic without it), dynamic from low traffic; off when the
++// firmware runs RRC on the link's PHY.
++inline Smps smpsFor(bool station24, bool associated, uint32_t grading, bool schema2, bool rrcOnPhy)
++{
++    if (!station24 || !associated || rrcOnPhy)
++        return Smps::Off;
++    if (grading >= (schema2 ? kVeryHighTraffic : kHighTraffic))
++        return Smps::Static;
++    if (grading >= kLowTraffic)
++        return Smps::Dynamic;
++    return Smps::Off;
++}
++
++// mac80211's receive chains for an SMPS mode (ieee80211_recalc_smps_chanctx): off = as given, dynamic = one idle
++// chain, all chains for MIMO, static = one chain. Under static the firmware may not widen one chain back to two for
++// diversity (iwl_mvm_rx_diversity_allowed is false while Bluetooth coex asks for static SMPS).
++inline void chainsFor(Smps s, uint8_t &chainsStatic, uint8_t &chainsDynamic, bool &diversityAllowed)
++{
++    diversityAllowed = s != Smps::Static;
++    if (s == Smps::Off)
++        return;
++    chainsStatic = 1;
++    if (s == Smps::Static)
++        chainsDynamic = 1;
++}
++
++// iwl_mvm_get_tx_ant: on 2.4 GHz, while Bluetooth traffic is high, host-rated frames go out on the antenna Wi-Fi
++// does not share with Bluetooth. Returns the antenna mask to use, or 0 to keep the usual (toggling) choice.
++inline uint8_t txAntFor(bool band24, uint32_t grading, uint8_t validTxAnt, uint8_t nonSharedAnt)
++{
++    return band24 && grading >= kHighTraffic && (validTxAnt & nonSharedAnt) ? nonSharedAnt : 0;
++}
++
++// HT action frame body (after the 24-byte header): category HT (7), action SM Power Save (1), SM Power Control
++// field (802.11-2020 9.4.1.23): B0 SM power save enabled, B1 SM mode (1 dynamic, 0 static). Returns 3 or 0.
++inline size_t buildSmpsBody(uint8_t *out, size_t cap, Smps s)
++{
++    if (!out || cap < 3)
++        return 0;
++    out[0] = 7;
++    out[1] = 1;
++    out[2] = s == Smps::Off ? 0x00 : s == Smps::Static ? 0x01 : 0x03;
++    return 3;
++}
++
++inline const char *smpsName(Smps s)
++{
++    return s == Smps::Off ? "off" : s == Smps::Static ? "static" : "dynamic";
++}
++
++}   // namespace ItlBtCoex
++
++#endif
+diff --git a/itl80211/openbsd/net80211/ieee80211_input.c b/itl80211/openbsd/net80211/ieee80211_input.c
+index 4aab71f..1980c35 100644
+--- a/itl80211/openbsd/net80211/ieee80211_input.c
++++ b/itl80211/openbsd/net80211/ieee80211_input.c
+@@ -67,6 +67,7 @@
+ 
+ #include <net80211/ieee80211_var.h>
+ #include <net80211/ieee80211_priv.h>
++#include <ItlBandSteer.h>
+ 
+ mbuf_t ieee80211_input_hwdecrypt(struct ieee80211com *,
+                                  struct ieee80211_node *, mbuf_t,
+@@ -447,9 +448,18 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
+         
+         if (ic->ic_state == IEEE80211_S_RUN && ic->ic_bgscan_start) {
+             /* Cancel or start background scan based on RSSI. */
+-            if ((*ic->ic_node_checkrssi)(ic, ni))
++            if ((*ic->ic_node_checkrssi)(ic, ni)) {
++#ifdef AIRPORT_WCL
++                /* wifi-btcoex 0x200: a good 2.4 GHz link still checks for the network's 5 GHz node now and then. */
++                if (ic->ic_roam_reconnect && (ic->ic_flags & IEEE80211_F_DESBSSID) &&
++                    ni == ic->ic_bss && IEEE80211_IS_CHAN_2GHZ(ni->ni_chan)) {
++                    if (!timeout_pending(&ic->ic_bgscan_timeout) &&
++                        (ic->ic_flags & IEEE80211_F_BGSCAN) == 0)
++                        timeout_add_msec(&ic->ic_bgscan_timeout, itl_steer_arm_ms(ic->ic_band_steer_ms));
++                } else
++#endif
+                 timeout_del(&ic->ic_bgscan_timeout);
+-            else if (!timeout_pending(&ic->ic_bgscan_timeout) &&
++            } else if (!timeout_pending(&ic->ic_bgscan_timeout) &&
+                      (ic->ic_flags & IEEE80211_F_BGSCAN) == 0 &&
+                      ((ic->ic_flags & IEEE80211_F_DESBSSID) == 0
+ #ifdef AIRPORT_WCL
+diff --git a/itl80211/openbsd/net80211/ieee80211_node.c b/itl80211/openbsd/net80211/ieee80211_node.c
+index 27b1dd6..82844c3 100644
+--- a/itl80211/openbsd/net80211/ieee80211_node.c
++++ b/itl80211/openbsd/net80211/ieee80211_node.c
+@@ -53,6 +53,7 @@
+ #include <sys/endian.h>
+ #include <sys/errno.h>
+ #include <sys/sysctl.h>
++#include <ItlBandSteer.h>
+ #include <sys/tree.h>
+ 
+ #include <net/if.h>
+@@ -80,6 +81,7 @@ u_int8_t ieee80211_node_getrssi(struct ieee80211com *,
+ /* wifiperf3 0x200: roam scans that ran with the BSSID pin lifted, leaves for a stronger node, and the last
+  * leave: old/new RSSI (dB above the noise floor scale of ni_rssi) and old/new channel. Read by ITLAudit. */
+ uint32_t itlRoamScans, itlRoamTriggers;
++uint32_t itlBandChecks, itlBandSteers;   /* wifi-btcoex: 2.4 GHz band checks that stayed / left for 5 GHz */
+ int itlRoamLast[4];
+ #define ITL_ROAM_MARGIN_DB 8    /* new node must be this much stronger: no ping-pong between two nodes */
+ #define ITL_ROAM_FAIL_CAP  20   /* weak link: roam scan at least every 10.5 s (500 ms x (fail + 1)), not 180 s */
+@@ -1580,8 +1582,14 @@ ieee80211_end_scan(struct _ifnet *ifp)
+         ic->ic_flags |= IEEE80211_F_DESBSSID;
+         ++itlRoamScans;
+         /* Against the live RSSI of the current BSS: walking away, its beacon may be missing from the scan. */
++        const int cur24 = IEEE80211_IS_CHAN_2GHZ(ic->ic_bss->ni_chan);
++        const int steer5 = selbs && ieee80211_node_cmp(ic->ic_bss, selbs) != 0 &&
++            itl_steer_to_5ghz(cur24, IEEE80211_IS_CHAN_5GHZ(selbs->ni_chan) || IEEE80211_IS_CHAN_6GHZ(selbs->ni_chan),
++                              selbs->ni_rssi, ic->ic_max_rssi, IEEE80211_RSSI_THRES_RATIO_5GHZ);
+         if (selbs && ieee80211_node_cmp(ic->ic_bss, selbs) != 0 &&
+-            selbs->ni_rssi >= ic->ic_bss->ni_rssi + ITL_ROAM_MARGIN_DB) {
++            (steer5 || selbs->ni_rssi >= ic->ic_bss->ni_rssi + ITL_ROAM_MARGIN_DB)) {
++            if (steer5)
++                ++itlBandSteers;
+             itlRoamLast[0] = ic->ic_bss->ni_rssi; itlRoamLast[1] = selbs->ni_rssi;
+             itlRoamLast[2] = ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan);
+             itlRoamLast[3] = ieee80211_chan2ieee(ic, selbs->ni_chan);
+@@ -1595,6 +1603,11 @@ ieee80211_end_scan(struct _ifnet *ifp)
+             ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+             return;
+         }
++        /* wifi-btcoex: a band check that found no 5 GHz node waits twice as long next time (2 -> 32 min). */
++        if (cur24 && (*ic->ic_node_checkrssi)(ic, ic->ic_bss)) {
++            ic->ic_band_steer_ms = itl_steer_next_ms(ic->ic_band_steer_ms);
++            ++itlBandChecks;
++        }
+         selbs = curbs;   /* not clearly better: stay; the branch below backs the next roam scan off */
+     }
+ #endif
+diff --git a/itl80211/openbsd/net80211/ieee80211_var.h b/itl80211/openbsd/net80211/ieee80211_var.h
+index 19f570f..7bc8365 100644
+--- a/itl80211/openbsd/net80211/ieee80211_var.h
++++ b/itl80211/openbsd/net80211/ieee80211_var.h
+@@ -478,6 +478,8 @@ struct ieee80211com {
+     // wifiperf3 itlaudit 0x200 "roam": background-scan while joined to a pinned BSSID, and leave for a
+     // clearly stronger BSS of the same network so macOS's join manager rejoins there (mesh nodes).
+     bool ic_roam_reconnect;
++    // wifi-btcoex-20261220: band check interval while on 2.4 GHz with a good signal (include/ItlBandSteer.h), 0 = not armed yet
++    uint32_t ic_band_steer_ms;
+     bool ic_wcl_scan_requested;
+     bool ic_wcl_scan_active;
+     uint8_t ic_wcl_scan_ssid_length;
+diff --git a/itlwm/hal_iwx/ItlIwx.cpp b/itlwm/hal_iwx/ItlIwx.cpp
+index e9bce50..d9f07cb 100644
+--- a/itlwm/hal_iwx/ItlIwx.cpp
++++ b/itlwm/hal_iwx/ItlIwx.cpp
+@@ -159,6 +159,7 @@ static void iwx_bz_record_pci_irq_mode(struct iwx_softc *sc, bool before_fw)
+ #include <AWDLStallTimeline.hpp>
+ #include <AWDLFrameBuilder.hpp>
+ #include <WCLScanDiag.hpp>
++#include <ItlBtCoex.hpp>
+ #include <AWDLProbePolicy.hpp>
+ #include <AWDLObservation.hpp>
+ #include <AWDLPeerProbe.hpp>
+@@ -1008,14 +1009,77 @@ static inline bool itlGuard() { return (itlAuditBits() & kItlAuditSleepGuard) &&
+ // For AirportItlwmV2.cpp (the AW-start timer lives there).
+ bool itlAuditSleepGuardOn() { return itlAuditBits() & kItlAuditSleepGuard; }
+ void itlAuditNoteGuardIdle() { ++itlAuditGuardIdles; }
++// wifi-btcoex-20261220: Bluetooth coexistence per link, Linux iwlmvm's rules for AX210-family firmware
++// (include/ItlBtCoex.hpp). The firmware's BT_PROFILE_NOTIFICATION (0xce) was dropped as "unhandled"; now its activity
++// grading drives (a) the station's SMPS on 2.4 GHz (HT SM Power Save action frame + PHY receive chains) and (b) the
++// antenna of host-rated 2.4 GHz frames (antenna B, the one not shared with Bluetooth, while Bluetooth traffic is high).
++static ItlBtCoex::Notif itlBtNotif;
++static uint32_t itlBtNotifs, itlBtGradingChanges, itlBtSmpsFrames, itlBtSmpsFrameErrors, itlBtSmpsApplies,
++    itlBtSmpsPhyErrors, itlBtAntB;
++// What the AP was last told and what the station's PHY uses, for this association only (node + association id).
++static ItlBtCoex::Smps itlBtSmpsSent = ItlBtCoex::Smps::Off;
++static const void *itlBtSmpsNode;
++static uint16_t itlBtSmpsAid;
++static bool itlBtNoDiversity;   // set by iwx_phy_ctxt_cmd for the command being built
++
++static bool itlBtSmpsIsCurrent(const struct ieee80211com *ic)
++{
++    const struct ieee80211_node *ni = ic->ic_bss;
++    return ni && ni == itlBtSmpsNode && ni->ni_associd && ni->ni_associd == itlBtSmpsAid;
++}
++
++static ItlBtCoex::Smps itlBtSmpsDesired(struct iwx_softc *sc)
++{
++    struct ieee80211com *ic = &sc->sc_ic;
++    struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
++    if (!in || ic->ic_opmode != IEEE80211_M_STA || ic->ic_state != IEEE80211_S_RUN || !in->in_ni.ni_associd ||
++        !(in->in_ni.ni_flags & IEEE80211_NODE_HT) || in->in_ni.ni_chan == IEEE80211_CHAN_ANYC)
++        return ItlBtCoex::Smps::Off;
++    const bool rrc = in->in_phyctxt && in->in_phyctxt->id < 8 && (itlBtNotif.rrcStatus & (1u << in->in_phyctxt->id));
++    return ItlBtCoex::smpsFor(IEEE80211_IS_CHAN_2GHZ(in->in_ni.ni_chan), true, le32toh(itlBtNotif.activityGrading),
++                              isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_COEX_SCHEMA_2), rrc);
++}
++
++// The SMPS mode the station's PHY context gets: the one the AP was told, for this association only.
++static ItlBtCoex::Smps itlBtSmpsForPhy(struct iwx_softc *sc, const struct iwx_phy_ctxt *ctxt)
++{
++    struct ieee80211com *ic = &sc->sc_ic;
++    if (!ctxt || !ic->ic_bss || ((struct iwx_node *)ic->ic_bss)->in_phyctxt != ctxt || !itlBtSmpsIsCurrent(ic) ||
++        !ctxt->channel || !IEEE80211_IS_CHAN_2GHZ(ctxt->channel))
++        return ItlBtCoex::Smps::Off;
++    return itlBtSmpsSent;
++}
++
++static int itlBtSendSmps(struct ieee80211com *ic, ItlBtCoex::Smps mode);   // after ieee80211_priv.h
++
++static bool itlBtCoexSerialize(void *, void *, OSSerialize *serializer)
++{
++    char text[400];
++    snprintf(text, sizeof(text),
++             "notifs %u (grading changes %u); last: grading %u, lut primary %u secondary %u, ttc 0x%x rrc 0x%x, "
++             "ci %u, wifi loss low/mid-high RSSI %u/%u %%; smps told AP %s (frames %u, errors %u, applies %u, "
++             "phy errors %u); 2.4 GHz host-rated frames on antenna B %u",
++             itlBtNotifs, itlBtGradingChanges, le32toh(itlBtNotif.activityGrading),
++             le32toh(itlBtNotif.primaryChLut), le32toh(itlBtNotif.secondaryChLut), itlBtNotif.ttcStatus,
++             itlBtNotif.rrcStatus, le32toh(itlBtNotif.ciCompliance), itlBtNotif.wifiLossLowRssi,
++             itlBtNotif.wifiLossMidHighRssi, ItlBtCoex::smpsName(itlBtSmpsSent), itlBtSmpsFrames,
++             itlBtSmpsFrameErrors, itlBtSmpsApplies, itlBtSmpsPhyErrors, itlBtAntB);
++    OSString *str = OSString::withCString(text);
++    if (!str)
++        return false;
++    const bool ok = str->serialize(serializer);
++    str->release();
++    return ok;
++}
+ // ITLAudit (registry root, live): what itlaudit selected and what each part did. Read-only.
+ #ifdef AIRPORT_WCL
+ extern uint32_t itlRoamScans, itlRoamTriggers;   // ieee80211_node.c
++extern uint32_t itlBandChecks, itlBandSteers;   // ieee80211_node.c, wifi-btcoex
+ extern int itlRoamLast[4];
+ #endif
+ static bool itlAuditSerialize(void *, void *, OSSerialize *serializer)
+ {
+-    char text[2000];
++    char text[2400];   // wifi-btcoex: the roam part grew
+     snprintf(text, sizeof(text),
+              "itlaudit 0x%x (sleepguard %d pollfix %d rxtrim %d psm %d psmawdl %d aspm %d sleeppg %d amsdurx %d "
+              "ethwin %d); router A-MSDU subframes %u max idx %u; wired link %d (checks %u, changes %u), AWDL windows "
+@@ -1024,6 +1088,7 @@ static bool itlAuditSerialize(void *, void *, OSSerialize *serializer)
+              "sleep-pg runs %u fails %u"
+ #ifdef AIRPORT_WCL
+              "; roam %d: roam scans %u, leaves for a stronger node %u (last: RSSI %d -> %d dB, ch %d -> %d)"
++             ", 2.4 GHz band checks %u, leaves for 5 GHz %u"
+ #endif
+              "; demandwin %d: awdl0 frames %u, peer traffic registrations %u, periods %u, open ticks %u, now %d"
+              "; nekorx %d: filter %s (MAC sends %u, resends %u, router trips %u), phy releases %u restores %u "
+@@ -1045,7 +1110,7 @@ static bool itlAuditSerialize(void *, void *, OSSerialize *serializer)
+              itlAuditSleepPgFails
+ #ifdef AIRPORT_WCL
+              , !!(itlAudit & kItlAuditRoam), itlRoamScans, itlRoamTriggers, itlRoamLast[0], itlRoamLast[1],
+-             itlRoamLast[2], itlRoamLast[3]
++             itlRoamLast[2], itlRoamLast[3], itlBandChecks, itlBandSteers
+ #endif
+              , !!(itlAudit & kItlAuditDemandWin), itlDemandCount[0], itlDemandCount[1], itlDemandStarts,
+              itlDemandOpenTicks, int(itlDemandOpen)
+@@ -7362,8 +7427,36 @@ iwx_chan_ctxt_task(void *arg)
+         return;
+     }
+     
++    // wifi-btcoex: SMPS for Bluetooth (mac80211 order: tell the AP before narrowing our receive chains, widen them
++    // before telling it MIMO is back). iwx_phy_ctxt_cmd takes the chains from itlBtSmpsSent.
++    if (!itlBtSmpsIsCurrent(ic)) {
++        itlBtSmpsSent = ItlBtCoex::Smps::Off;
++        itlBtSmpsNode = ic->ic_bss;
++        itlBtSmpsAid = ic->ic_bss->ni_associd;
++    }
++    const ItlBtCoex::Smps smpsWant = itlBtSmpsDesired(sc);
++    const ItlBtCoex::Smps smpsWas = itlBtSmpsSent;
++    if (smpsWant != smpsWas) {
++        ++itlBtSmpsApplies;
++        if (smpsWant != ItlBtCoex::Smps::Off) {
++            const int serr = itlBtSendSmps(ic, smpsWant);
++            ++(serr ? itlBtSmpsFrameErrors : itlBtSmpsFrames);
++            if (!serr)
++                itlBtSmpsSent = smpsWant;
++        } else {
++            itlBtSmpsSent = smpsWant;   // chains back first; the frame follows the PHY update
++        }
++    }
+     err = that->iwx_phy_ctxt_update(sc, in->in_phyctxt,
+                                     in->in_phyctxt->channel, chains, chains, 0);
++    if (smpsWant != smpsWas) {
++        if (err)
++            ++itlBtSmpsPhyErrors;
++        if (smpsWant == ItlBtCoex::Smps::Off) {
++            const int serr = itlBtSendSmps(ic, smpsWant);
++            ++(serr ? itlBtSmpsFrameErrors : itlBtSmpsFrames);
++        }
++    }
+     if (err) {
+         XYLog("%s: failed to update PHY (error %d)\n",
+               __FUNCTION__, err);
+@@ -19212,7 +19305,7 @@ iwx_phy_ctxt_cmd_v3(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
+      * between the two antennas is sufficiently different to impact
+      * performance.
+      */
+-    if (active_cnt == 1 && iwx_num_of_ant(iwx_fw_valid_rx_ant(sc)) != 1) {
++    if (active_cnt == 1 && iwx_num_of_ant(iwx_fw_valid_rx_ant(sc)) != 1 && !itlBtNoDiversity) {   // wifi-btcoex: not under BT static SMPS
+         idle_cnt = 2;
+         active_cnt = 2;
+     }
+@@ -19503,6 +19596,12 @@ iwx_phy_ctxt_cmd(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
+     if (iwx_mld_api(sc) && iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_PHY_CONTEXT_CMD) == 4)   // Meteor Lake only; BZ fw reports 3..5 and uses the v3 layout
+         return iwx_phy_ctxt_cmd_v4(sc, ctxt, chains_static,
+                                    chains_dynamic, action, apply_time);
++    {   // wifi-btcoex: the station's receive chains follow the SMPS mode the AP was told (Linux/mac80211 smps chains)
++        bool diversity = true;
++        if (action != IWX_FW_CTXT_ACTION_REMOVE)
++            ItlBtCoex::chainsFor(itlBtSmpsForPhy(sc, ctxt), chains_static, chains_dynamic, diversity);
++        itlBtNoDiversity = !diversity;
++    }
+     const uint8_t phy_ver = iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP,
+                                                 IWX_PHY_CONTEXT_CMD);
+     if (phy_ver >= 3 && phy_ver <= 5)
+@@ -19959,6 +20058,16 @@ uint32_t ItlIwx::
+ iwx_get_tx_ant(struct iwx_softc *sc, struct ieee80211_node *ni,
+                                const struct iwx_rate *rinfo, int type, struct ieee80211_frame *wh)
+ {
++    // wifi-btcoex: Linux iwl_mvm_get_tx_ant, non-shared antenna (rf-gf .non_shared_ant = ANT_B) on 2.4 GHz while
++    // Bluetooth traffic is high.
++    if (ni && ni->ni_chan && ni->ni_chan != IEEE80211_CHAN_ANYC) {
++        const uint8_t ant = ItlBtCoex::txAntFor(IEEE80211_IS_CHAN_2GHZ(ni->ni_chan),
++                                                le32toh(itlBtNotif.activityGrading), iwx_fw_valid_tx_ant(sc), IWX_ANT_B);
++        if (ant) {
++            ++itlBtAntB;
++            return uint32_t(ant) << IWX_RATE_MCS_ANT_POS;
++        }
++    }
+     return ((1 << sc->sc_mgmt_last_antenna_idx) << IWX_RATE_MCS_ANT_POS);
+ }
+ 
+@@ -26750,6 +26859,9 @@ iwx_run(struct iwx_softc *sc)
+               DEVNAME(sc), err);
+         return err;
+     }
++    // wifi-btcoex: Bluetooth may already be streaming; the firmware only notifies changes.
++    if (le32toh(itlBtNotif.activityGrading) >= ItlBtCoex::kLowTraffic && IEEE80211_IS_CHAN_2GHZ(in->in_ni.ni_chan))
++        iwx_add_task(sc, systq, &sc->chan_ctxt_task);
+     // Listener restoration follows the RUN commit in iwx_newstate_task: until
+     // then the station transition still excludes the periodic coex cycle task.
+     return 0;
+@@ -30177,6 +30289,29 @@ static int awdlNarrow24SendOmn(struct ieee80211com *ic, uint8_t width, unsigned
+     return err;
+ }
+ 
++// wifi-btcoex: HT SM Power Save action frame to the AP (same path as awdlNarrow24SendOmn).
++static int itlBtSendSmps(struct ieee80211com *ic, ItlBtCoex::Smps mode)
++{
++    struct ieee80211_node *ni = ic->ic_bss;
++    if (!ni)
++        return EINVAL;
++    mbuf_t m = nullptr;
++    if (mbuf_getpacket(MBUF_DONTWAIT, &m) || !m)
++        return ENOMEM;
++    const size_t n = ItlBtCoex::buildSmpsBody(static_cast<uint8_t *>(mbuf_data(m)), mbuf_maxlen(m), mode);
++    if (!n) {
++        mbuf_freem(m);
++        return EINVAL;
++    }
++    mbuf_setlen(m, n);
++    mbuf_pkthdr_setlen(m, n);
++    ieee80211_ref_node(ni);
++    const int err = ieee80211_mgmt_output(IC2IFP(ic), ni, m, IEEE80211_FC0_SUBTYPE_ACTION);
++    if (err)
++        ieee80211_release_node(ic, ni);
++    return err;
++}
++
+ // awdl17: ITLAWDLPktDiag (payload classes, action-frame census) and ITLAWDLOtherDst.
+ static void awdlPktDiag17Publish()
+ {
+@@ -35076,6 +35211,22 @@ sc->sc_uc.uc_lmac_error_event_table[0] = le32toh(
+                 break;
+             }
+                 
++            case IWX_BT_PROFILE_NOTIFICATION: {   // wifi-btcoex: Linux iwl_mvm_rx_bt_coex_old_notif
++                if (!IWX_NOTIF_FITS(pkt, ItlBtCoex::Notif))
++                    break;
++                ItlBtCoex::Notif *notif;
++                SYNC_RESP_STRUCT(notif, pkt, ItlBtCoex::Notif *);
++                if (notif->activityGrading != itlBtNotif.activityGrading)
++                    ++itlBtGradingChanges;
++                memcpy(&itlBtNotif, notif, sizeof(itlBtNotif));
++                ++itlBtNotifs;
++                // iwl_mvm_bt_coex_notif_handle -> iwl_mvm_update_smps: the station PHY task applies it.
++                const bool current = itlBtSmpsIsCurrent(&sc->sc_ic);
++                if (itlBtSmpsDesired(sc) != (current ? itlBtSmpsSent : ItlBtCoex::Smps::Off))
++                    iwx_add_task(sc, systq, &sc->chan_ctxt_task);
++                break;
++            }
++
+             case IWX_DTS_MEASUREMENT_NOTIFICATION:
+             case IWX_WIDE_ID(IWX_PHY_OPS_GROUP,
+                              IWX_DTS_MEASUREMENT_NOTIF_WIDE):
+@@ -38194,6 +38345,10 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
+                 IORegistryEntry::getRegistryRoot()->setProperty("ITLAudit", live);
+                 live->release();
+             }
++            if (OSSerializer *live = OSSerializer::forTarget(nullptr, itlBtCoexSerialize)) {
++                IORegistryEntry::getRegistryRoot()->setProperty("ITLBtCoex", live);
++                live->release();
++            }
+         }
+         itlRxDiag = itlResFlag("-itlrxdiag", 0);
+         awdlAirtime = itlResFlag("-itlawdlairtime", kItlResDiag);
+diff --git a/itlwm/hal_iwx/if_iwxreg.h b/itlwm/hal_iwx/if_iwxreg.h
+index 813c035..022f7e5 100644
+--- a/itlwm/hal_iwx/if_iwxreg.h
++++ b/itlwm/hal_iwx/if_iwxreg.h
+@@ -1422,6 +1422,7 @@ enum iwx_msix_ivar_for_cause {
+ #define IWX_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG    32
+ #define IWX_UCODE_TLV_CAPA_TLC_OFFLOAD                  43
+ #define IWX_UCODE_TLV_CAPA_DYNAMIC_QUOTA                44
++#define IWX_UCODE_TLV_CAPA_COEX_SCHEMA_2                45   /* wifi-btcoex: Linux fw/file.h */
+ #define IWX_UCODE_TLV_CAPA_ULTRA_HB_CHANNELS        48
+ #define IWX_UCODE_TLV_CAPA_CS_MODIFY                49
+ #define IWX_UCODE_TLV_CAPA_SET_LTR_GEN2             50
+diff --git a/tests/band_steer.cpp b/tests/band_steer.cpp
+new file mode 100644
+index 0000000..e3d4185
+--- /dev/null
++++ b/tests/band_steer.cpp
+@@ -0,0 +1,25 @@
++// wifi-btcoex-20261220 (include/ItlBandSteer.h): 0x200 roam back to 5 GHz.
++#include <ItlBandSteer.h>
++#include <assert.h>
++#include <stdio.h>
++
++int main() {
++    // IWX: max_rssi 67 (-33 - -100), rssi = dBm + 100, net80211 5 GHz ratio threshold 40 %
++    assert(!itl_steer_to_5ghz(1, 1, 34, 67, 40));   // -66 dBm: not yet
++    assert(itl_steer_to_5ghz(1, 1, 35, 67, 40));    // -65 dBm: leave
++    assert(itl_steer_to_5ghz(1, 1, 60, 67, 40));
++    assert(!itl_steer_to_5ghz(0, 1, 60, 67, 40));   // already on 5 GHz
++    assert(!itl_steer_to_5ghz(1, 0, 60, 67, 40));   // candidate is 2.4 GHz
++    assert(!itl_steer_to_5ghz(1, 1, 60, 0, 40));
++    // 12-20 01:28 case: 5 GHz node at -77 dBm (23) must not pull us back
++    assert(!itl_steer_to_5ghz(1, 1, 23, 67, 40));
++    // gap to the weak-node roam threshold (27 = -73 dBm) is 8 dB
++    assert(27 + 8 == 35);
++    // intervals
++    assert(itl_steer_arm_ms(0) == ITL_STEER_FIRST_MS);
++    assert(itl_steer_next_ms(0) == 240000u && itl_steer_next_ms(240000u) == 480000u);
++    assert(itl_steer_next_ms(960000u) == ITL_STEER_MAX_MS && itl_steer_next_ms(ITL_STEER_MAX_MS) == ITL_STEER_MAX_MS);
++    assert(itl_steer_arm_ms(5000000u) == ITL_STEER_MAX_MS);
++    puts("band_steer ok");
++    return 0;
++}
+diff --git a/tests/bt_coex.cpp b/tests/bt_coex.cpp
+new file mode 100644
+index 0000000..27add18
+--- /dev/null
++++ b/tests/bt_coex.cpp
+@@ -0,0 +1,45 @@
++// wifi-btcoex-20261220 (include/ItlBtCoex.hpp): Linux iwlmvm BT coex rules for AX210-family firmware.
++#include <ItlBtCoex.hpp>
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++
++using namespace ItlBtCoex;
++
++int main() {
++    // SMPS per iwl_mvm_bt_notif_per_link
++    assert(smpsFor(false, true, kVeryHighTraffic, true, false) == Smps::Off);    // 5 GHz: never
++    assert(smpsFor(true, false, kVeryHighTraffic, true, false) == Smps::Off);    // not associated
++    assert(smpsFor(true, true, kVeryHighTraffic, true, true) == Smps::Off);      // RRC on the PHY
++    assert(smpsFor(true, true, kVeryHighTraffic, true, false) == Smps::Static);
++    assert(smpsFor(true, true, kHighTraffic, true, false) == Smps::Dynamic);     // schema 2: static only at very high
++    assert(smpsFor(true, true, kHighTraffic, false, false) == Smps::Static);     // old schema: static from high
++    assert(smpsFor(true, true, kLowTraffic, true, false) == Smps::Dynamic);
++    assert(smpsFor(true, true, kOnNoConnection, true, false) == Smps::Off);
++    assert(smpsFor(true, true, kOff, true, false) == Smps::Off);
++    // chains
++    uint8_t s = 2, d = 2; bool div = false;
++    chainsFor(Smps::Off, s, d, div); assert(s == 2 && d == 2 && div);
++    s = 2; d = 2; chainsFor(Smps::Dynamic, s, d, div); assert(s == 1 && d == 2 && div);
++    s = 2; d = 2; chainsFor(Smps::Static, s, d, div); assert(s == 1 && d == 1 && !div);
++    // TX antenna (ANT_A 1, ANT_B 2)
++    assert(txAntFor(true, kHighTraffic, 3, 2) == 2);
++    assert(txAntFor(true, kVeryHighTraffic, 3, 2) == 2);
++    assert(txAntFor(true, kLowTraffic, 3, 2) == 0);
++    assert(txAntFor(false, kVeryHighTraffic, 3, 2) == 0);
++    assert(txAntFor(true, kHighTraffic, 1, 2) == 0);   // no antenna B: keep the usual choice
++    // SMPS action body
++    uint8_t b[4];
++    assert(buildSmpsBody(b, 4, Smps::Off) == 3 && b[0] == 7 && b[1] == 1 && b[2] == 0);
++    assert(buildSmpsBody(b, 4, Smps::Static) == 3 && b[2] == 1);
++    assert(buildSmpsBody(b, 4, Smps::Dynamic) == 3 && b[2] == 3);
++    assert(!buildSmpsBody(b, 2, Smps::Off) && !buildSmpsBody(nullptr, 4, Smps::Off));
++    // notification layout: grading at byte 32, ttc/rrc at 36/37
++    uint8_t raw[40] = {};
++    raw[32] = 3; raw[37] = 0x01;
++    Notif n; memcpy(&n, raw, sizeof(n));
++    assert(n.activityGrading == 3 && n.rrcStatus == 1 && n.ttcStatus == 0);
++    assert(!strcmp(smpsName(Smps::Dynamic), "dynamic"));
++    puts("bt_coex ok");
++    return 0;
++}
+-- 
+2.50.1 (Apple Git-155)
+

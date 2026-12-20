@@ -1,0 +1,61 @@
+--- /Users/bangmaple/hackintosh/src/wifi-fatal-20261221/itlwm/hal_iwx/ItlIwx.cpp	2026-12-21 01:07:38
++++ /Users/bangmaple/hackintosh/src/wifi-fatal-20261221b/itlwm/hal_iwx/ItlIwx.cpp	2026-12-21 01:31:39
+@@ -6009,9 +6009,13 @@
+         return -EINVAL;
+     uint64_t epoch = dmaEpoch;
+ #endif
++    // 0.7.7: the GO's multicast station (kItlNekoGoMcastSta) is a queue owner too. fw 92 is not iwx_mld_api() (that is the
++    // api 83 image only), so station 1 fell through this list and its TID 0 queue failed with -EINVAL every GO start
++    // (ioreg "start_ap 1 err 0x40000016 mcast q -1"): a GO multicast station with no queue, which Linux never has
++    // (iwl_mld_add_mcast_sta: add_txq true) and whose link deactivation then asserted the firmware (umac 0x20003215).
+     if (!mldStationQueue &&
+         stationId != IWX_STATION_ID && stationId != IWX_MONITOR_STA_ID && !ItlAWDL::isPeerStation(unsigned(stationId)) &&
+-        stationId != kAwdlCh6TxStaId)
++        stationId != kAwdlCh6TxStaId && stationId != int(kItlNekoGoMcastSta))
+         return -EINVAL;
+     const auto ownerCurrent = [&]() {
+         return !owner || (owner->generation == sc->sc_generation &&
+@@ -6351,6 +6355,21 @@
+             goto fail;
+         }
+     }
++    if (stationId == int(kItlNekoGoMcastSta) && !mldStationQueue) {
++        // the GO's multicast queue: a number no host queue uses (like the channel-6 and listener queues above).
++        bool used = sc->sc_ic.ic_opmode != IEEE80211_M_STA || fwqid <= 0 || fwqid == IWX_DQA_CMD_QUEUE ||
++            fwqid == busyStationQueue || awdlCoexOrphanMatches(sc, fwqid) || awdlCoexQueueMatches(sc, fwqid) ||
++            awdlCh6TxQueueMatches(sc, fwqid) || awdlPeerForTxQueueInGen(sc, fwqid) != nullptr ||
++            (awdlMonitorQueue >= 0 && awdlMonitorGeneration == sc->sc_generation && fwqid == awdlMonitorQueue);
++        for (int t = 0; t < int(nitems(sc->sc_tid_data)); ++t)
++            used |= sc->sc_tid_data[t].qid == fwqid;
++        spareBaSlot = !used;
++        if (used) {
++            failureStage = "go-mcast-queue-owned";
++            err = -EIO;
++            goto fail;
++        }
++    }
+     if ((!mld && fwqid <= busyStationQueue && !spareMonitorAuxSlot && !spareBaSlot) ||
+         sc->txq[fwqid].queued || wr_idx >= (mld ? uint32_t(ring->ring_count) : uint32_t(getTxQueueSize()))) {
+         err = -EIO;
+@@ -32397,10 +32416,12 @@
+         if (gen != sc->sc_generation)
+             return ECANCELED;
+         if (mq < 0) {
++            itlWakeTrace("go mcast sta %u tid 0 queue FAILED %d", unsigned(kItlNekoGoMcastSta), mq);
+             itlNekoGoStartErr = 0x40000000U | uint32_t(-mq);
+             return -mq;   // the station stays; the listener's removal takes it (awdlCoexTxTeardown)
+         }
+         itlNekoGoMcastQueue = mq;
++        itlWakeTrace("go mcast sta %u tid 0 queue %d", unsigned(kItlNekoGoMcastSta), mq);
+     }
+     struct iwx_add_sta_cmd cmd;
+     memset(&cmd, 0, sizeof(cmd));
+@@ -32586,8 +32607,6 @@
+         // queue's TID 0 for iwx_awdl_sta_remove whatever the table says, and trace what it held.
+         if (uint16_t *mt = awdlMldStaQueueMask(gen, int(kItlNekoGoMcastSta))) {
+             const uint16_t had = *mt;
+-            if (itlNekoGoMcastQueue >= 0)
+-                *mt |= 1U;
+             itlWakeTrace("go teardown mcast sta %u queue %d tid mask 0x%x (table had 0x%x)", unsigned(kItlNekoGoMcastSta),
+                          itlNekoGoMcastQueue, unsigned(*mt), unsigned(had));
+         }

@@ -1,0 +1,898 @@
+From 6b3717d68f4809adddb9b5cce0cef5dee3e532cd Mon Sep 17 00:00:00 2001
+From: bangmaple <9635615+bangmaple@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:08:21 +0700
+Subject: [PATCH] Translator: fold the config struct a static initializer fills
+ from
+
+Translator: fold the config struct a static initializer fills from function constants
+
+WindowServer's watchdog (bug_type 409, 75 unique hangs on macOS 26 in the support uploads since 10-31, uptime 93-130 s,
+i.e. the login window after boot) killed it while its main thread was inside nvmtl_translate_fc. QuartzCore's
+fixed_frag uber-shaders copy their 61 function constants into an internal FragmentShaderConfig struct in air.static_init
+and read every field through `select (has_config == 0), @config, %config_buffer`. Only scalar globals were folded, so
+every specialized variant still carried the whole uber-shader: 4,094 blocks and ~700 KB of SPIR-V, 1.6 s of translation
+on the caller's thread (M4; slower on the Intel CPUs in the field), and the first frames ask for dozens of variants.
+
+specialize_air_function_constants now runs the static initializer (following its branches and phis) on the supplied
+constants with a byte-level model of the struct (AIR data layout, packed and padded structs, arrays, vectors), and
+replaces a load in the shader with a literal only where that is exact: the struct is internal and zero-initialized,
+written only by the initializer at constant addresses, every other use of it or of a pointer selected or indexed from it
+is a load, an index or a select, the select's condition is decided by the initializer's values, and the last store that
+touched the loaded bytes wrote exactly those bytes with the same type (no store: the zero initializer). The load stays
+as a dead `or` definition so numbered values keep their order. Anything else leaves the module as it was.
+
+Measured on the 26.7.1 QuartzCore metallib (fixed_frag_lph_cpf, 8 recorded WindowServer constant sets): 12.8 s -> 7.4 s,
+the 5 non-generic sets 1.6 s -> 0.48 s each and 700 KB -> 20-35 KB of SPIR-V (58 blocks for the all-zero set); the 3
+generic sets (config read from the buffer) are byte-identical to before. All outputs pass spirv-val.
+
+Checked against LLVM itself: every replaced load is re-evaluated by opt (the initializer as a constructor, globalopt +
+instcombine): 53 folded variants (5 recorded + 48 random over the three fixed_frag shaders), 44 loads each, all agree;
+a corrupted literal is caught. Five unit tests; the three that fold fail on rel-28, the two that must not fold (a store
+outside the initializer, a select that picks the buffer) pass on both.
+
+(cherry picked from commit 0e7c298b23785c19e2cf2685c7f6fb4ece4cc080)
+
+(picked from WTLNvidiaGfx b2b597bd, translator/ paths only)
+---
+ .../translator/src/fc_air_specialize.rs       | 112 +++
+ translator/translator/src/meta/globals.rs     | 703 ++++++++++++++++++
+ translator/translator/src/meta/mod.rs         |   2 +-
+ 3 files changed, 816 insertions(+), 1 deletion(-)
+
+diff --git a/translator/translator/src/fc_air_specialize.rs b/translator/translator/src/fc_air_specialize.rs
+index b61a65c6..cc18287d 100644
+--- a/translator/translator/src/fc_air_specialize.rs
++++ b/translator/translator/src/fc_air_specialize.rs
+@@ -4,6 +4,19 @@ use std::collections::{BTreeMap, BTreeSet};
+ pub fn specialize_air_function_constants<'a>(
+     air_ll: &'a str,
+     values: &[(u32, Vec<u8>)],
++) -> Result<Cow<'a, str>, String> {
++    let specialized = specialize_air_function_constants_unfolded(air_ll, values)?;
++    // Fields a static initializer copies from the constants just supplied are folded too, so the branches they decide
++    // are gone before translation instead of after it (crate::meta::fold_static_init_struct_fields).
++    Ok(match crate::meta::fold_static_init_struct_fields(&specialized) {
++        Some(folded) => Cow::Owned(folded),
++        None => specialized,
++    })
++}
++
++pub(crate) fn specialize_air_function_constants_unfolded<'a>(
++    air_ll: &'a str,
++    values: &[(u32, Vec<u8>)],
+ ) -> Result<Cow<'a, str>, String> {
+     if values.is_empty() {
+         return Ok(Cow::Borrowed(air_ll));
+@@ -306,6 +319,105 @@ define internal void @_GLOBAL__sub_I_metadata() section "air.static_init" {
+         );
+     }
+ 
++    // Core Animation's shape, shrunk: the static initializer copies function constants into an internal config struct
++    // (one field behind a branch, one inside a packed nested struct), and the shader reads every field through
++    // `select (has_config == 0), @config, %buffer`.
++    const CONFIG_STRUCT: &str = r#"%T = type { [2 x %I], i8, i8 }
++%I = type <{ i8, <2 x i8>, i8 }>
++@fc_generic.MTL_FC_INIT_0_b = internal addrspace(2) externally_initialized constant i8 undef, section "air.fc_initializer", align 1
++@fc_mode.MTL_FC_INIT_1_h = internal addrspace(2) externally_initialized constant i8 undef, section "air.fc_initializer", align 1
++@fc_pair.MTL_FC_INIT_2_Dv2_h = internal addrspace(2) externally_initialized constant <2 x i8> undef, section "air.fc_initializer", align 2
++@has_config = internal unnamed_addr addrspace(2) global i8 0, align 1
++@config = internal unnamed_addr addrspace(2) global %T zeroinitializer, align 4
++define internal void @_GLOBAL__sub_I_t() section "air.static_init" {
++  %g = load i8, ptr addrspace(2) @fc_generic.MTL_FC_INIT_0_b, align 1
++  store i8 %g, ptr addrspace(2) @has_config, align 1
++  %m = load i8, ptr addrspace(2) @fc_mode.MTL_FC_INIT_1_h, align 1
++  %p = load <2 x i8>, ptr addrspace(2) @fc_pair.MTL_FC_INIT_2_Dv2_h, align 2
++  store i8 %m, ptr addrspace(2) @config, align 4
++  store <2 x i8> %p, ptr addrspace(2) getelementptr inbounds (%T, ptr addrspace(2) @config, i64 0, i32 0, i64 1, i32 1), align 1
++  %big = icmp ugt i8 %m, 2
++  br i1 %big, label %hi, label %lo
++hi:
++  store i8 70, ptr addrspace(2) getelementptr inbounds (%T, ptr addrspace(2) @config, i64 0, i32 1), align 1
++  br label %done
++lo:
++  store i8 50, ptr addrspace(2) getelementptr inbounds (%T, ptr addrspace(2) @config, i64 0, i32 1), align 1
++  br label %done
++done:
++  ret void
++}
++define void @main(ptr addrspace(2) %buf) {
++  %h = load i8, ptr addrspace(2) @has_config, align 1
++  %use_fc = icmp eq i8 %h, 0
++  %cfg = select i1 %use_fc, ptr addrspace(2) @config, ptr addrspace(2) %buf
++  %f0 = load i8, ptr addrspace(2) %cfg, align 1
++  %a = getelementptr inbounds %T, ptr addrspace(2) %cfg, i64 0, i32 0, i64 1, i32 1
++  %pair = load <2 x i8>, ptr addrspace(2) %a, align 1
++  %b = getelementptr inbounds %T, ptr addrspace(2) %cfg, i64 0, i32 1
++  %level = load i8, ptr addrspace(2) %b, align 1
++  %c = getelementptr inbounds %T, ptr addrspace(2) %cfg, i64 0, i32 2
++  %never = load i8, ptr addrspace(2) %c, align 1
++  %sum = add i8 %f0, %level
++  %lane = extractelement <2 x i8> %pair, i32 1
++  %all = add i8 %sum, %never
++  ret void
++}
++"#;
++
++    #[test]
++    fn config_struct_fields_fold_into_the_shader() {
++        let out = specialize_air_function_constants(CONFIG_STRUCT, &[(0, vec![0]), (1, vec![3]), (2, vec![7, 5])])
++            .expect("specialize");
++        // the initializer took its `hi` arm (mode 3 > 2); a field it never wrote reads the zero initializer
++        assert!(out.contains("%sum = add i8 3, 70"), "{out}");
++        assert!(out.contains("%lane = extractelement <2 x i8> <i8 7, i8 5>, i32 1"), "{out}");
++        assert!(out.contains("%all = add i8 %sum, 0"), "{out}");
++        assert!(!out.contains("= load i8, ptr addrspace(2) %b"), "{out}");
++        // numbered values keep their definitions, so the module still parses in order
++        assert!(out.contains("%level = or i8 0, 70"), "{out}");
++    }
++
++    #[test]
++    fn config_struct_fold_follows_the_initializers_branches() {
++        let out = specialize_air_function_constants(CONFIG_STRUCT, &[(0, vec![0]), (1, vec![1]), (2, vec![0, 0])])
++            .expect("specialize");
++        assert!(out.contains("%sum = add i8 1, 50"), "the `lo` arm's store, not the last one in the text: {out}");
++    }
++
++    #[test]
++    fn config_struct_is_not_folded_when_the_select_picks_the_buffer() {
++        let out = specialize_air_function_constants(CONFIG_STRUCT, &[(0, vec![1]), (1, vec![3]), (2, vec![7, 5])])
++            .expect("specialize");
++        assert!(out.contains("%f0 = load i8, ptr addrspace(2) %cfg"), "{out}");
++        assert!(out.contains("%sum = add i8 %f0, %level"), "{out}");
++    }
++
++    #[test]
++    fn config_struct_written_outside_the_initializer_is_not_folded() {
++        let ll = CONFIG_STRUCT.replace(
++            "  %sum = add i8 %f0, %level\n",
++            "  store i8 9, ptr addrspace(2) %b, align 1\n  %sum = add i8 %f0, %level\n",
++        );
++        let out = specialize_air_function_constants(&ll, &[(0, vec![0]), (1, vec![3]), (2, vec![7, 5])])
++            .expect("specialize");
++        assert!(out.contains("%sum = add i8 %f0, %level"), "{out}");
++        assert!(out.contains("%level = load i8"), "{out}");
++    }
++
++    #[test]
++    fn config_struct_partial_overwrite_is_not_folded() {
++        // a wider store over the pair's bytes after it was written: the pair's value is no longer one store's
++        let ll = CONFIG_STRUCT.replace(
++            "  %big = icmp ugt i8 %m, 2\n",
++            "  store i16 513, ptr addrspace(2) getelementptr inbounds (%T, ptr addrspace(2) @config, i64 0, i32 0, i64 1, i32 0), align 1\n  %big = icmp ugt i8 %m, 2\n",
++        );
++        let out = specialize_air_function_constants(&ll, &[(0, vec![0]), (1, vec![3]), (2, vec![7, 5])])
++            .expect("specialize");
++        assert!(out.contains("%pair = load <2 x i8>"), "{out}");
++        assert!(out.contains("%sum = add i8 3, 70"), "the untouched fields still fold: {out}");
++    }
++
+     #[test]
+     fn rejects_unknown_and_malformed_values() {
+         let ll = r#"@enabled.MTL_FC_INIT_0_b = internal addrspace(2) externally_initialized constant i8 undef, section "air.fc_initializer", align 1
+diff --git a/translator/translator/src/meta/globals.rs b/translator/translator/src/meta/globals.rs
+index 40e6a544..7e88b98d 100644
+--- a/translator/translator/src/meta/globals.rs
++++ b/translator/translator/src/meta/globals.rs
+@@ -534,6 +534,709 @@ fn value_token(text: &str) -> &str {
+         .trim_end_matches(',')
+ }
+ 
++// Fields of an internal constant-address-space struct that the static initializer fills from function constants.
++//
++// Core Animation's fixed_frag uber-shaders copy their 61 function constants into a FragmentShaderConfig struct in
++// air.static_init and read every field through `select (has_config == 0), @config, %config_buffer`. Only scalar
++// globals were folded, so after specialization each variant still kept the whole uber-shader: 4,094 blocks and 700 KB
++// of SPIR-V, 1.3-2 s of translation on the caller's thread (WindowServer's main thread, which the watchdog kills after
++// 40 s without a check-in: the first frames after a driver update ask for dozens of variants). With these loads folded
++// the same variant is 58 blocks and 20 KB.
++//
++// The static initializer is run, following its branches and phis, on the specialized constants. A field is folded
++// only where this is exact: the struct global is internal, written only by the static initializer through constant
++// field addresses, and every other use of it (or of a pointer selected or indexed from it) is a load, an index or a
++// select; a load is folded only when its address resolves to a stored field of the same type (through a select whose
++// condition the static initializer's values decide). Anything else leaves the module as it was.
++
++#[derive(Clone, Debug)]
++struct FieldStore {
++    offset: u64,
++    size: u64,
++    ty: String,
++    value: Option<StaticValue>,
++}
++
++// (struct global, byte offset of the access); the access type travels beside it
++type FieldKey = (String, u64);
++
++// AIR's data layout (every AIR module states the same one): integer and float widths align to themselves, vectors by
++// the v<bits> table. A type this does not know makes the whole fold give up.
++struct Layouts<'a> {
++    named: HashMap<String, &'a str>,
++}
++
++fn vector_align(bits: u64) -> Option<u64> {
++    Some(match bits {
++        16 => 2,
++        24 | 32 => 4,
++        48 | 64 => 8,
++        96 | 128 => 16,
++        192 | 256 => 32,
++        512 => 64,
++        1024 => 128,
++        _ => return None,
++    })
++}
++
++fn split_top_level(list: &str) -> Vec<&str> {
++    let mut out = Vec::new();
++    let (mut depth, mut start, mut quoted) = (0i32, 0usize, false);
++    for (i, c) in list.char_indices() {
++        match c {
++            '"' => quoted = !quoted,
++            '{' | '[' | '<' | '(' if !quoted => depth += 1,
++            '}' | ']' | '>' | ')' if !quoted => depth -= 1,
++            ',' if !quoted && depth == 0 => {
++                out.push(list[start..i].trim());
++                start = i + 1;
++            }
++            _ => {}
++        }
++    }
++    let last = list[start..].trim();
++    if !last.is_empty() {
++        out.push(last);
++    }
++    out
++}
++
++impl<'a> Layouts<'a> {
++    fn new(ll: &'a str) -> Self {
++        let mut named = HashMap::default();
++        for raw in ll.lines() {
++            let line = raw.trim();
++            if !line.starts_with('%') {
++                continue;
++            }
++            if let Some((name, body)) = line.split_once(" = type ") {
++                named.insert(name.trim().to_string(), body.trim());
++            }
++        }
++        Layouts { named }
++    }
++    // (size, align) in bytes
++    fn size_align(&self, ty: &str, depth: u32) -> Option<(u64, u64)> {
++        let ty = ty.trim();
++        if depth > 32 {
++            return None;
++        }
++        if let Some(body) = self.named.get(ty) {
++            return self.size_align(body, depth + 1);
++        }
++        match ty {
++            "half" => return Some((2, 2)),
++            "float" => return Some((4, 4)),
++            "double" => return Some((8, 8)),
++            "ptr" => return Some((8, 8)),
++            _ => {}
++        }
++        if ty.starts_with("ptr addrspace(") {
++            return Some((8, 8));
++        }
++        if let Some(bits) = ty.strip_prefix('i').and_then(|w| w.parse::<u64>().ok()) {
++            return match bits {
++                1 | 8 => Some((1, 1)),
++                16 => Some((2, 2)),
++                32 => Some((4, 4)),
++                64 => Some((8, 8)),
++                _ => None,
++            };
++        }
++        if let Some(inner) = ty.strip_prefix("<{").and_then(|t| t.strip_suffix("}>")) {
++            let mut size = 0;
++            for field in split_top_level(inner) {
++                size += self.size_align(field, depth + 1)?.0;
++            }
++            return Some((size, 1));
++        }
++        if let Some(inner) = ty.strip_prefix('<').and_then(|t| t.strip_suffix('>')) {
++            let (lanes, element) = inner.split_once(" x ")?;
++            let lanes = lanes.trim().parse::<u64>().ok()?;
++            let (esize, _) = self.size_align(element, depth + 1)?;
++            if element.trim() == "i1" {
++                return None;
++            }
++            let bits = lanes * esize * 8;
++            let align = vector_align(bits)?;
++            return Some((bits / 8 + (align - (bits / 8) % align) % align, align));
++        }
++        if let Some(inner) = ty.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
++            let (count, element) = inner.split_once(" x ")?;
++            let count = count.trim().parse::<u64>().ok()?;
++            let (esize, ealign) = self.size_align(element, depth + 1)?;
++            return Some((count.checked_mul(esize)?, ealign));
++        }
++        if let Some(inner) = ty.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
++            let (mut size, mut align) = (0u64, 1u64);
++            for field in split_top_level(inner) {
++                let (fsize, falign) = self.size_align(field, depth + 1)?;
++                size = size.div_ceil(falign) * falign + fsize;
++                align = align.max(falign);
++            }
++            return Some((size.div_ceil(align) * align, align));
++        }
++        None
++    }
++    // byte offset of a constant-index getelementptr over `src_ty`
++    fn gep_offset(&self, src_ty: &str, path: &[i64]) -> Option<u64> {
++        let (first, rest) = path.split_first()?;
++        if *first != 0 {
++            return None;
++        }
++        let mut offset = 0u64;
++        let mut ty = src_ty.trim().to_string();
++        for &index in rest {
++            let index = u64::try_from(index).ok()?;
++            let body = self.named.get(ty.as_str()).map(|b| b.to_string()).unwrap_or(ty.clone());
++            let body = body.trim();
++            let packed = body.strip_prefix("<{").and_then(|t| t.strip_suffix("}>"));
++            if let Some(inner) = packed.or_else(|| body.strip_prefix('{').and_then(|t| t.strip_suffix('}'))) {
++                let fields = split_top_level(inner);
++                let mut cursor = 0u64;
++                for (k, field) in fields.iter().enumerate() {
++                    let (fsize, falign) = self.size_align(field, 0)?;
++                    if packed.is_none() {
++                        cursor = cursor.div_ceil(falign) * falign;
++                    }
++                    if k as u64 == index {
++                        offset += cursor;
++                        ty = field.to_string();
++                        break;
++                    }
++                    cursor += fsize;
++                    if k + 1 == fields.len() {
++                        return None;
++                    }
++                }
++            } else if let Some(inner) = body.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
++                let (count, element) = inner.split_once(" x ")?;
++                if index >= count.trim().parse::<u64>().ok()? {
++                    return None;
++                }
++                offset += index * self.size_align(element, 0)?.0;
++                ty = element.trim().to_string();
++            } else {
++                return None;
++            }
++        }
++        Some(offset)
++    }
++}
++
++const STATIC_INIT_STEP_LIMIT: usize = 200_000; // chosen: the CA initializer runs ~600 instructions
++
++fn function_bodies(ll: &str) -> Vec<(bool, std::ops::Range<usize>)> {
++    // (is static initializer, line range of the body) for every defined function
++    let lines: Vec<&str> = ll.lines().collect();
++    let mut out = Vec::new();
++    let mut i = 0;
++    while i < lines.len() {
++        let line = lines[i].trim_start();
++        if line.starts_with("define ") {
++            let init = crate::air_static_init::define_line_declares_static_initializer(line.trim());
++            let start = i + 1;
++            let mut end = start;
++            while end < lines.len() && lines[end].trim_end() != "}" {
++                end += 1;
++            }
++            out.push((init, start..end));
++            i = end + 1;
++            continue;
++        }
++        i += 1;
++    }
++    out
++}
++
++// The index list after `ptr addrspace(2) <base>` in a getelementptr, and its source element type.
++fn gep_parts(text: &str) -> Option<(String, String, Vec<i64>)> {
++    let body = text.trim();
++    let body = body.strip_prefix("getelementptr")?.trim_start();
++    let body = body.strip_prefix("inbounds").unwrap_or(body).trim_start();
++    let body = body.strip_prefix('(').unwrap_or(body);
++    let at = body.find(", ptr addrspace(2) ")?;
++    let src_ty = body[..at].trim().to_string();
++    let rest = &body[at + ", ptr addrspace(2) ".len()..];
++    let base_end = rest
++        .find(|c: char| c == ',' || c == ')' || c.is_whitespace())
++        .unwrap_or(rest.len());
++    let base = rest[..base_end].to_string();
++    let mut path = Vec::new();
++    let tail = rest[base_end..].trim_start();
++    let tail = tail.strip_suffix(')').unwrap_or(tail);
++    for part in tail.split(',').map(str::trim).filter(|p| !p.is_empty()) {
++        let (ty, value) = part.split_once(' ')?;
++        if !ty.starts_with('i') {
++            return None;
++        }
++        path.push(value.trim().parse::<i64>().ok()?);
++    }
++    Some((base, src_ty, path))
++}
++
++// `store TY V, ptr addrspace(2) ADDR` -> (TY, V, ADDR)
++fn split_store(rest: &str) -> Option<(String, String, String)> {
++    let at = rest.find(", ptr addrspace(2) ")?;
++    let (value, addr) = (&rest[..at], &rest[at + ", ptr addrspace(2) ".len()..]);
++    let addr = addr.split(", align").next().unwrap_or(addr).trim();
++    let value = value.trim();
++    let space = if value.starts_with('<') { value.find('>')? + 1 } else { value.find(' ')? };
++    Some((value[..space].trim().to_string(), value[space..].trim().to_string(), addr.to_string()))
++}
++
++fn candidate_structs(ll: &str) -> HashSet<String> {
++    ll.lines()
++        .filter_map(|raw| {
++            let line = raw.trim();
++            if !line.starts_with('@') {
++                return None;
++            }
++            let (name, rest) = line.split_once(" = ")?;
++            let ok = rest.starts_with("internal ")
++                && rest.contains(" addrspace(2) global ")
++                && rest.contains(" zeroinitializer")
++                && !rest.contains("externally_initialized")
++                && rest.split(" global ").nth(1).is_some_and(|t| t.starts_with('%') || t.starts_with('{'));
++            ok.then(|| name.trim().to_string())
++        })
++        .collect()
++}
++
++// Runs the static initializer on the specialized constants; None when it cannot be run exactly.
++// The value of an access of `ty` at `offset` of a struct: the last store that touched those bytes, if it wrote exactly
++// them with that type; the zero initializer when none did; None otherwise.
++fn field_value(stores: &[FieldStore], offset: u64, size: u64, ty: &str) -> Option<StaticValue> {
++    match stores.iter().rev().find(|s| s.offset < offset + size && offset < s.offset + s.size) {
++        Some(s) if s.offset == offset && s.size == size && s.ty == ty => s.value.clone(),
++        Some(_) => None,
++        None => zero_value(ty),
++    }
++}
++
++fn zero_value(ty: &str) -> Option<StaticValue> {
++    let ty = ty.trim();
++    if let Some(inner) = ty.strip_prefix('<').and_then(|t| t.strip_suffix('>')) {
++        let (lanes, element) = inner.split_once(" x ")?;
++        integer_result_width_and_mask(element.trim())?;
++        return Some(StaticValue::Vector(vec![0; lanes.trim().parse::<usize>().ok()?]));
++    }
++    integer_result_width_and_mask(ty)?;
++    Some(StaticValue::Int(0))
++}
++
++// bytes an access of `ty` reads or writes (a vector's lanes, not its padded allocation)
++fn access_size(layouts: &Layouts, ty: &str) -> Option<u64> {
++    let ty = ty.trim();
++    if let Some(inner) = ty.strip_prefix('<').and_then(|t| t.strip_suffix('>')).filter(|_| !ty.starts_with("<{")) {
++        let (lanes, element) = inner.split_once(" x ")?;
++        return Some(lanes.trim().parse::<u64>().ok()? * layouts.size_align(element, 0)?.0);
++    }
++    Some(layouts.size_align(ty, 0)?.0)
++}
++
++// (struct, byte offset) of an address: the struct itself, or a constant getelementptr over it
++fn struct_address(layouts: &Layouts, structs: &HashSet<String>, addr: &str) -> Option<(String, u64)> {
++    let addr = addr.trim();
++    if structs.contains(addr) {
++        return Some((addr.to_string(), 0));
++    }
++    let (base, src_ty, path) = gep_parts(addr)?;
++    if !structs.contains(&base) {
++        return None;
++    }
++    Some((base, layouts.gep_offset(&src_ty, &path)?))
++}
++
++fn run_static_init(
++    lines: &[&str],
++    body: std::ops::Range<usize>,
++    structs: &HashSet<String>,
++    globals: &HashMap<String, StaticValue>,
++    layouts: &Layouts,
++) -> Option<HashMap<String, Vec<FieldStore>>> {
++    // blocks: label -> instruction lines (a multi-line switch is joined into one line)
++    let mut order: Vec<String> = Vec::new();
++    let mut blocks: HashMap<String, Vec<String>> = HashMap::default();
++    let mut current = "%0".to_string();
++    let mut pending = String::new();
++    for raw in &lines[body] {
++        let line = raw.split(';').next().unwrap_or(raw).trim();
++        if line.is_empty() {
++            continue;
++        }
++        if !pending.is_empty() {
++            pending.push(' ');
++            pending.push_str(line);
++            if line == "]" {
++                blocks.entry(current.clone()).or_default().push(std::mem::take(&mut pending));
++            }
++            continue;
++        }
++        if let Some(label) = line.strip_suffix(':') {
++            current = format!("%{}", label.trim_matches('"'));
++            continue;
++        }
++        if !order.contains(&current) {
++            order.push(current.clone());
++        }
++        if line.starts_with("switch ") && line.ends_with('[') {
++            pending = line.to_string();
++            continue;
++        }
++        blocks.entry(current.clone()).or_default().push(line.to_string());
++    }
++    let mut env: HashMap<String, StaticValue> = HashMap::default();
++    let mut memory: HashMap<String, StaticValue> = globals.clone();
++    let mut fields: HashMap<String, Vec<FieldStore>> = HashMap::default();
++    let mut block = order.first()?.clone();
++    let mut prev = String::new();
++    let mut steps = 0usize;
++    loop {
++        let insts = blocks.get(&block)?;
++        let mut next: Option<String> = None;
++        for inst in insts {
++            steps += 1;
++            if steps > STATIC_INIT_STEP_LIMIT {
++                return None;
++            }
++            if inst == "ret void" {
++                return Some(fields);
++            }
++            if let Some(rest) = inst.strip_prefix("br ") {
++                if let Some(target) = rest.strip_prefix("label ") {
++                    next = Some(target.trim().to_string());
++                } else {
++                    let parts: Vec<&str> = rest.split(',').collect();
++                    let cond = eval_bool_operand(parts.first()?, &env, &memory)?;
++                    let target = if cond { parts.get(1)? } else { parts.get(2)? };
++                    next = Some(target.trim().strip_prefix("label ")?.trim().to_string());
++                }
++                break;
++            }
++            if let Some(rest) = inst.strip_prefix("switch ") {
++                let (head, cases) = rest.split_once('[')?;
++                let mut head = head.split(',');
++                let selector = eval_int_operand(head.next()?, &env, &memory)?;
++                let default = head.next()?.trim().strip_prefix("label ")?.trim().to_string();
++                let mut chosen = default;
++                let cases = cases.trim().trim_end_matches(']');
++                let tokens: Vec<&str> = cases.split_whitespace().collect();
++                if tokens.len() % 4 != 0 {
++                    return None;
++                }
++                for case in tokens.chunks(4) {
++                    // TY C, label %X
++                    let value = case[1].trim_end_matches(',');
++                    let value = value.parse::<u64>().or_else(|_| value.parse::<i64>().map(|v| v as u64)).ok()?;
++                    let (_, mask) = integer_result_width_and_mask(case[0])?;
++                    if case[2] != "label" {
++                        return None;
++                    }
++                    if value & mask == selector & mask {
++                        chosen = case[3].to_string();
++                        break;
++                    }
++                }
++                next = Some(chosen);
++                break;
++            }
++            if let Some(rest) = inst.strip_prefix("store ") {
++                let (ty, value, addr) = split_store(rest)?;
++                let evaluated = eval_value_token(&value, &env, &memory);
++                if let Some((global, offset)) = struct_address(layouts, structs, &addr) {
++                    let size = access_size(layouts, &ty)?;
++                    fields.entry(global).or_default().push(FieldStore { offset, size, ty, value: evaluated });
++                    continue;
++                }
++                if structs.iter().any(|g| references_symbol(&addr, g)) {
++                    return None; // an address into a struct this cannot place
++                }
++                if addr.starts_with('@') && !addr.contains(' ') {
++                    match &evaluated {
++                        Some(v) => { memory.insert(addr.clone(), v.clone()); }
++                        None => { memory.remove(&addr); }
++                    }
++                    continue;
++                }
++                return None; // a store through a computed pointer
++            }
++            if inst.starts_with("call ") || inst.contains(" = call ") {
++                // a call the evaluator does not know may write memory through a pointer argument
++                if let Some((name, rhs)) = inst.split_once(" = ") {
++                    if let Some(v) = eval_static_rhs(rhs.trim(), &env, &memory) {
++                        env.insert(name.trim().to_string(), v);
++                        continue;
++                    }
++                }
++                if inst.contains("ptr") {
++                    return None;
++                }
++                continue;
++            }
++            let Some((name, rhs)) = inst.split_once(" = ") else { return None };
++            let (name, rhs) = (name.trim().to_string(), rhs.trim());
++            if let Some(rest) = rhs.strip_prefix("phi ") {
++                let mut chosen = None;
++                for arm in rest.split('[').skip(1) {
++                    let arm = arm.split(']').next()?;
++                    let (value, label) = arm.rsplit_once(',')?;
++                    if label.trim() == prev {
++                        chosen = Some(value.trim().to_string());
++                    }
++                }
++                match chosen.and_then(|v| eval_value_token(&v, &env, &memory)) {
++                    Some(v) => { env.insert(name, v); }
++                    None => { env.remove(&name); }
++                }
++                continue;
++            }
++            if let Some(rest) = rhs.strip_prefix("load ") {
++                // a load of a field reads what the initializer stored there so far
++                if let Some(at) = rest.find(", ptr addrspace(2) ") {
++                    let ty = rest[..at].trim();
++                    let addr = rest[at + ", ptr addrspace(2) ".len()..].split(", align").next().unwrap_or("").trim();
++                    if let Some((global, offset)) = struct_address(layouts, structs, addr) {
++                        let size = access_size(layouts, ty)?;
++                        let stores = fields.get(&global).map(Vec::as_slice).unwrap_or(&[]);
++                        match field_value(stores, offset, size, ty) {
++                            Some(v) => { env.insert(name, v); }
++                            None => { env.remove(&name); }
++                        }
++                        continue;
++                    }
++                    if structs.iter().any(|g| references_symbol(addr, g)) {
++                        return None;
++                    }
++                }
++            }
++            match eval_static_rhs(rhs, &env, &memory) {
++                Some(v) => { env.insert(name, v); }
++                None => { env.remove(&name); }
++            }
++        }
++        let target = next?;
++        prev = block;
++        block = target;
++    }
++}
++
++fn literal_for(ty: &str, value: &StaticValue) -> Option<String> {
++    let ty = ty.trim();
++    if let Some(inner) = ty.strip_prefix('<').and_then(|t| t.strip_suffix('>')) {
++        let (lanes, element) = inner.split_once(" x ")?;
++        let lanes = lanes.trim().parse::<usize>().ok()?;
++        let (_, mask) = integer_result_width_and_mask(element.trim())?;
++        let StaticValue::Vector(values) = value else { return None };
++        if values.len() != lanes {
++            return None;
++        }
++        let items = values.iter().map(|v| format!("{} {}", element.trim(), v & mask)).collect::<Vec<_>>();
++        return Some(format!("<{}>", items.join(", ")));
++    }
++    let (width, mask) = integer_result_width_and_mask(ty)?;
++    let int = match value {
++        StaticValue::Bool(b) => u64::from(*b),
++        StaticValue::Int(v) => *v,
++        StaticValue::Vector(_) => return None,
++    };
++    if width == 1 {
++        return Some(if int & 1 == 1 { "true".into() } else { "false".into() });
++    }
++    Some(format!("{}", int & mask))
++}
++
++fn replace_local(text: &str, name: &str, literal: &str) -> String {
++    let mut out = String::with_capacity(text.len());
++    let mut rest = text;
++    while let Some(at) = rest.find(name) {
++        let end = at + name.len();
++        let boundary = rest.as_bytes().get(end).is_none_or(|b| !symbol_byte(*b));
++        out.push_str(&rest[..at]);
++        out.push_str(if boundary { literal } else { name });
++        rest = &rest[end..];
++    }
++    out.push_str(rest);
++    out
++}
++
++pub(crate) fn fold_static_init_struct_fields(ll: &str) -> Option<String> {
++    let structs = candidate_structs(ll);
++    if structs.is_empty() {
++        return None;
++    }
++    let lines: Vec<&str> = ll.lines().collect();
++    let bodies = function_bodies(ll);
++    let inits: Vec<_> = bodies.iter().filter(|(init, _)| *init).collect();
++    if inits.len() != 1 {
++        return None;
++    }
++    let globals = parse_static_global_initializers(ll);
++    let layouts = Layouts::new(ll);
++    let fields = run_static_init(&lines, inits[0].1.clone(), &structs, &globals, &layouts)?;
++    if fields.is_empty() {
++        return None;
++    }
++    // scalar values the initializer leaves behind, for select conditions in the shader's own functions
++    let scalars = {
++        let foldable = static_init_foldable_global_values(ll);
++        let values = static_init_global_values(ll);
++        values.into_iter().filter(|(k, _)| foldable.contains_key(k)).collect::<HashMap<_, _>>()
++    };
++    // every reference to a candidate outside the shader's functions must be its own definition or a used-list
++    let mut safe: HashSet<String> = structs.clone();
++    for raw in &lines {
++        let line = raw.trim();
++        if !line.starts_with('@') {
++            continue;
++        }
++        let defined = line.split(" = ").next().unwrap_or("").trim();
++        if defined == "@llvm.used" || defined == "@llvm.compiler.used" {
++            continue;
++        }
++        for s in &structs {
++            if defined != s && references_symbol(line, s) {
++                safe.remove(s);
++            }
++        }
++    }
++    // per function: the loads that resolve to a stored field; the address of a candidate (or of a pointer selected or
++    // indexed from it) may only be loaded, indexed or selected, anywhere
++    let mut pending: Vec<(std::ops::Range<usize>, Vec<(usize, String, String, FieldKey)>)> = Vec::new();
++    for (init, range) in &bodies {
++        if *init {
++            continue;
++        }
++        let mut derived: HashMap<String, Option<FieldKey>> = HashMap::default();
++        let mut owner_of: HashMap<String, String> = HashMap::default();
++        let mut env: HashMap<String, StaticValue> = HashMap::default();
++        let mut loads: Vec<(usize, String, String, FieldKey)> = Vec::new();
++        for li in range.clone() {
++            let line = lines[li].split(';').next().unwrap_or(lines[li]).trim();
++            let mut owners: Vec<String> = structs.iter().filter(|s| references_symbol(line, s)).cloned().collect();
++            for (d, o) in &owner_of {
++                if references_symbol(line, d) && !owners.contains(o) {
++                    owners.push(o.clone());
++                }
++            }
++            let Some((name, rhs)) = line.split_once(" = ") else {
++                for o in &owners {
++                    safe.remove(o);
++                }
++                continue;
++            };
++            let (name, rhs) = (name.trim().to_string(), rhs.trim());
++            if owners.is_empty() {
++                if let Some(v) = eval_static_rhs(rhs, &env, &scalars) {
++                    env.insert(name, v);
++                }
++                continue;
++            }
++            if let Some(rest) = rhs.strip_prefix("select ") {
++                let parts: Vec<&str> = rest.split(',').collect();
++                if parts.len() == 3 && owners.len() == 1 {
++                    owner_of.insert(name.clone(), owners[0].clone());
++                    // decided by the initializer's values: the pointer is the chosen operand
++                    let chosen = eval_bool_operand(parts[0], &env, &scalars).and_then(|cond| {
++                        let tok = value_token(if cond { parts[1] } else { parts[2] }).to_string();
++                        if structs.contains(&tok) { Some((tok, 0)) } else { derived.get(&tok).cloned().flatten() }
++                    });
++                    derived.insert(name, chosen);
++                    continue;
++                }
++            } else if rhs.starts_with("getelementptr") && owners.len() == 1 {
++                if let Some((base, src_ty, path)) = gep_parts(rhs) {
++                    let base_at = if structs.contains(&base) { Some((base.clone(), 0)) } else { derived.get(&base).cloned().flatten() };
++                    let at = base_at.and_then(|(g, off)| Some((g, off + layouts.gep_offset(&src_ty, &path)?)));
++                    owner_of.insert(name.clone(), owners[0].clone());
++                    derived.insert(name, at);
++                    continue;
++                }
++            } else if let Some(rest) = rhs.strip_prefix("load ") {
++                if let Some(at) = rest.find(", ptr addrspace(2) ") {
++                    let ty = rest[..at].trim().to_string();
++                    let addr = rest[at + ", ptr addrspace(2) ".len()..].split(", align").next().unwrap_or("").trim();
++                    if !ty.contains(' ') || ty.starts_with('<') {
++                        let key = struct_address(&layouts, &structs, addr).or_else(|| derived.get(addr).cloned().flatten());
++                        if let Some(key) = key {
++                            loads.push((li, name, ty, key));
++                        }
++                        continue;
++                    }
++                }
++            }
++            // any other use (a store, a call, a cast, a phi, a dynamic index) lets the address escape
++            for o in &owners {
++                safe.remove(o);
++            }
++        }
++        if !loads.is_empty() {
++            pending.push((range.clone(), loads));
++        }
++    }
++    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
++    for (range, loads) in pending {
++        let mut defs: HashMap<usize, String> = HashMap::default();
++        let mut subs: Vec<(String, String)> = Vec::new();
++        for (li, name, ty, key) in loads {
++            if !safe.contains(&key.0) {
++                continue;
++            }
++            let Some(size) = access_size(&layouts, &ty) else { continue };
++            let stores = fields.get(&key.0).map(Vec::as_slice).unwrap_or(&[]);
++            let Some(value) = field_value(stores, key.1, size, &ty) else { continue };
++            let Some(literal) = literal_for(&ty, &value) else { continue };
++            // the load becomes a dead definition of the same value, so numbered values stay in sequence
++            let zero = if ty.starts_with('<') { "zeroinitializer".to_string() } else if ty == "i1" { "false".to_string() } else { "0".to_string() };
++            let indent = &lines[li][..lines[li].len() - lines[li].trim_start().len()];
++            defs.insert(li, format!("{indent}{name} = or {ty} {zero}, {literal}"));
++            subs.push((name, literal));
++        }
++        if subs.is_empty() {
++            continue;
++        }
++        let mut text = String::new();
++        for li in range.clone() {
++            if let Some(def) = defs.get(&li) {
++                text.push_str(def);
++            } else {
++                let mut line = lines[li].to_string();
++                for (name, literal) in &subs {
++                    if line.contains(name.as_str()) {
++                        line = replace_local(&line, name, literal);
++                    }
++                }
++                text.push_str(&line);
++            }
++            text.push('\n');
++        }
++        edits.push((range, text));
++    }
++    if edits.is_empty() {
++        return None;
++    }
++    let mut out = String::with_capacity(ll.len());
++    let mut li = 0;
++    for (range, text) in edits {
++        while li < range.start {
++            out.push_str(lines[li]);
++            out.push('\n');
++            li += 1;
++        }
++        out.push_str(&text);
++        li = range.end;
++    }
++    while li < lines.len() {
++        out.push_str(lines[li]);
++        out.push('\n');
++        li += 1;
++    }
++    if !ll.ends_with('\n') {
++        out.pop();
++    }
++    Some(out)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/translator/translator/src/meta/mod.rs b/translator/translator/src/meta/mod.rs
+index 76be333e..eac8a87f 100644
+--- a/translator/translator/src/meta/mod.rs
++++ b/translator/translator/src/meta/mod.rs
+@@ -19,7 +19,7 @@ pub use embedded::{
+ pub(crate) use function_constants::function_constants_without_a_supplied_value;
+ pub use function_constants::{parse_function_constants, FunctionConstant};
+ use globals::{location_index_with_static, static_init_int_global_values};
+-pub(crate) use globals::{static_init_foldable_global_values, StaticIntValue};
++pub(crate) use globals::{fold_static_init_struct_fields, static_init_foldable_global_values, StaticIntValue};
+ pub use intersections::{
+     AirIntersectionFamily, AirIntersectionInstancing, AirIntersectionResultField,
+ };

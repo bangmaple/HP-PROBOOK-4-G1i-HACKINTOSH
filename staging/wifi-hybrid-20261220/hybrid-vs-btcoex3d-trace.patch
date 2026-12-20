@@ -1,0 +1,153 @@
+--- wifi-btcoex3d-trace-20261220/itlwm/hal_iwx/ItlIwx.cpp	2026-12-20 22:17:54
++++ wifi-hybrid-20261220/itlwm/hal_iwx/ItlIwx.cpp	2026-12-20 22:35:04
+@@ -863,6 +863,11 @@
+ //        iwl_mvm_power_set_pm: "clients are not stand alone: enable PM if DCM" (a P2P GO/client on another channel).
+ //        Without it the station stays in CAM while the single-LMAC radio (no CDB on fw 92) serves the var-12 GO on
+ //        ch6, so the AP keeps sending while we are away: 12-18 download 10-22 Mbps vs upload 101-112 Mbps (opt-in)
++//   0x10000 hybrid (with 0x800 and itlnekovar=12): var 12's GO is not standing. The boot starts as var 9 (listener
++//        shared on the station's channel, full throughput) and the GO on its own PHY at ch6 is only brought up while macOS
++//        uses awdl0 (a peer traffic registration, or a burst of frames handed to awdl0), held 60 s after the last use, then
++//        torn down again with the existing fixdfs own<->shared switch. A firmware fault or router trip puts the GO off for
++//        10 min (3rd time: for the boot). Registry: ITLHybrid.
+ //   0x8000 wifiperf5v "awown": AW-start/AW-end events (41/43) to IO80211 whenever macOS has AWDL on and the listener
+ //        is added, also while the AirDrop scheduler has no session handle (listener on the station's channel: var 9,
+ //        or var 12 after a firmware fault reverted it to 9 for the boot). Then on our own clock with ourselves as
+@@ -892,6 +897,7 @@
+     kItlAuditPsmAwdl = 0x10, kItlAuditAspm = 0x20, kItlAuditSleepPg = 0x40, kItlAuditAmsduRx = 0x80,
+     kItlAuditEthWin = 0x100, kItlAuditRoam = 0x200, kItlAuditDemandWin = 0x400, kItlAuditNekoRx = 0x800,
+     kItlAuditNekoBssid = 0x1000, kItlAuditNekoRoc = 0x2000, kItlAuditPsmDcm = 0x4000, kItlAuditAwOwn = 0x8000,
++    kItlAuditHybrid = 0x10000,
+     kItlAuditDefault = kItlAuditSleepGuard | kItlAuditPollFix | kItlAuditRxTrim,
+ };
+ static uint32_t itlAudit = kItlAuditDefault;
+@@ -942,6 +948,14 @@
+ static uint32_t itlNekoGoStarts, itlNekoGoStartErr;
+ static int itlNekoGoFilterGen = -1;   // wifiperf5i: the GO got AWDL's receive filter in this generation
+ static const char *itlNekoGoWhy = "-";
++// itlaudit 0x10000 (hybrid): var 12's GO only while macOS uses awdl0.
++static bool itlHybrid;
++static volatile uint64_t itlHybridDemandUS, itlHybridWinUS;
++static volatile uint32_t itlHybridWinN;
++static uint32_t itlHybridUps, itlHybridDowns, itlHybridDemandSrc[2];
++static uint64_t itlHybridPubUS, itlHybridUpUS;
++static constexpr uint64_t kItlHybridHoldUS = 60000000ULL, kItlHybridCoolUS = 600000000ULL, kItlHybridWinUS = 10000000ULL;
++static constexpr uint32_t kItlHybridBurst = 6;   // frames to awdl0 in kItlHybridWinUS that count as use (background mDNS is sparser; unverified)
+ static void itlNekoVarApply(uint32_t v);
+ static uint32_t itlNekoAwdlGroup[2];
+ static uint32_t itlNekoBaidRemoves, itlNekoBaidErrors, itlNekoBaidSkips;   // wifiperf5f: BAID before STA_REMOVE
+@@ -11294,8 +11308,20 @@
+ // Called from the Skywalk transmit path and the AWDL ioctls: a plain 64-bit store, no lock.
+ void itlAwdlNoteDemand(unsigned source)
+ {
+-    if (!(itlAuditBits() & kItlAuditDemandWin) || source > 1)
++    if (source > 1)
+         return;
++    if (itlHybrid) {   // itlaudit 0x10000: a peer registration, or a burst of frames, is real AWDL use
++        const uint64_t now = awdlUptimeUS();
++        if (now - itlHybridWinUS >= kItlHybridWinUS) {
++            itlHybridWinUS = now;
++            itlHybridWinN = 0;
++        }
++        ++itlHybridDemandSrc[source];
++        if (++itlHybridWinN >= kItlHybridBurst || source == 1)
++            itlHybridDemandUS = now;
++    }
++    if (!(itlAuditBits() & kItlAuditDemandWin))
++        return;
+     itlDemandLastUS = awdlUptimeUS();
+     ++itlDemandCount[source];
+ }
+@@ -11854,7 +11880,7 @@
+ 
+ // -itlawdlfixdfs: the channel-only part of awdlCoexChannelEligible's reason (bits 1, 2, 4, 8 and 16) for the
+ // station's channel, without its side effects (no counters, snapshot or publish).
+-static uint32_t awdlFixDfsChannelReason(struct ieee80211com *ic, struct ieee80211_channel *channel)
++static uint32_t awdlFixDfsChannelReasonRaw(struct ieee80211com *ic, struct ieee80211_channel *channel)
+ {
+     const unsigned number = channel && channel != IEEE80211_CHAN_ANYC ? ieee80211_chan2ieee(ic, channel) : 0;
+     if (!number || number > 255)
+@@ -11866,6 +11892,11 @@
+         ((awdlFixDfsApple && number != 6 && number != 44 && number != 149) ? 32U : 0U) |
+         ((itlNekoGo && ItlNeko::goWantsOwn(number)) ? 32U : 0U);   // wifiperf5g: GO on 149 unless the station is there
+ }
++static uint32_t awdlFixDfsChannelReason(struct ieee80211com *ic, struct ieee80211_channel *channel)
++{
++    // itlaudit 0x10000: shared (var 9) means shared on any channel; only the GO state asks for an own channel
++    return itlHybrid && !itlNekoGo ? 0U : awdlFixDfsChannelReasonRaw(ic, channel);
++}
+ 
+ // -itlschedsynctx: the same window for the handle design. In testing,
+ // sync frames submitted at any time waited for the listener's airtime and reached the air 22 ms (mean, max 257 ms)
+@@ -27108,6 +27139,37 @@
+     }
+ }
+ 
++// itlaudit 0x10000: the hybrid controller. 9 (shared) <-> 12 (GO) on macOS's use of awdl0; the listener move itself is
++// awdlFixDfsCheck's (own channel when itlNekoGo, shared otherwise).
++static void itlHybridStep()
++{
++    if (!itlHybrid || (itlNekoVar != 9 && itlNekoVar != 12))   // other variants: a fault reverted it for the boot
++        return;
++    const uint64_t now = awdlUptimeUS();
++    const uint64_t d = itlHybridDemandUS;
++    const bool demand = d && now >= d && now - d < kItlHybridHoldUS;
++    const bool allowed = itlNekoGoOffs < 3 && itlNekoGuard.trips < ItlNeko::Guard::kMaxTrips &&
++        now >= itlNekoGuard.untilUS && (!itlNekoFaultUS || now - itlNekoFaultUS >= kItlHybridCoolUS);
++    if (itlNekoVar == 9 && demand && allowed) {
++        itlNekoVarApply(12);
++        itlNekoGoWhy = "hybrid demand";
++        itlHybridUpUS = now;
++        ++itlHybridUps;
++    } else if (itlNekoVar == 12 && !demand) {
++        itlNekoVarApply(9);
++        itlNekoGoWhy = "hybrid idle";
++        ++itlHybridDowns;
++    } else if (now - itlHybridPubUS < 30000000ULL) {
++        return;
++    }
++    itlHybridPubUS = now;
++    char t[200];
++    snprintf(t, sizeof(t), "hybrid on; var %u go %d; ups %u downs %u; demand: peer %u frames %u, last %lld s ago; go offs %u",
++             itlNekoVar, int(itlNekoGo), itlHybridUps, itlHybridDowns, itlHybridDemandSrc[1], itlHybridDemandSrc[0],
++             d ? (long long)((now - d) / 1000000ULL) : -1LL, itlNekoGoOffs);
++    IORegistryEntry::getRegistryRoot()->setProperty("ITLHybrid", t);
++}
++
+ void ItlIwx::
+ awdlNekoTick(struct iwx_softc *sc)
+ {
+@@ -27140,6 +27202,7 @@
+         itlNekoVarFaultMark = itlFwFaultRestarts;
+         }
+     }
++    itlHybridStep();
+     const int gen = sc->sc_generation;
+     if (!iwx_use_mld_api(sc) || !awdlCoexAdded || awdlCoexGeneration != gen)
+         return;
+@@ -38399,8 +38462,14 @@
+             if ((given || v) && (itlNekoSharedVar(v) || v == 12 ? awdlCoexTx && !awdlFixDfs2 :
+                                  (v <= 3 || v >= 6) ? awdlFixDfs2Roc : awdlFixDfs2)) {
+                 itlNekoVarApply(v);
++                if (v == 12 && (itlAuditBits() & kItlAuditHybrid)) {   // itlaudit 0x10000: shared until macOS uses awdl0
++                    itlHybrid = true;
++                    itlNekoVarApply(9);
++                    itlNekoGoWhy = "hybrid idle";
++                    IORegistryEntry::getRegistryRoot()->setProperty("ITLHybrid", "hybrid on; var 9 (shared) until awdl0 is used");
++                }
+                 itlNekoVarFaultMark = itlFwFaultRestarts;
+-                XYLog("%s: wifi-perf: nekovar %u\n", DEVNAME(sc), v);
++                XYLog("%s: wifi-perf: nekovar %u%s\n", DEVNAME(sc), v, itlHybrid ? " (hybrid)" : "");
+                 awdlFixDfs2RocPublish();
+                 awdlFixDfs2Publish();
+             }
+--- wifi-btcoex3d-trace-20261220/tools/build.py	2026-12-20 22:17:54
++++ wifi-hybrid-20261220/tools/build.py	2026-12-20 22:35:29
+@@ -13,7 +13,7 @@
+ NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.1'
+ # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
+ TARGETS={
+-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.1-btcoex3d-trace',skip=('macOS15','macOS14','macOS13')),
++    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.1-hybrid',skip=('macOS15','macOS14','macOS13')),
+     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.8.0-alpha.1-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
+     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.8.0-alpha.1-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),

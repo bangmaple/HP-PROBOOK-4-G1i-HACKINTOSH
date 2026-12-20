@@ -1,0 +1,39 @@
+--- /Users/bangmaple/hackintosh/src/wifi-fatal-20261221c/itlwm/hal_iwx/ItlIwx.cpp	2026-12-21 01:44:22
++++ /Users/bangmaple/hackintosh/src/wifi-fatal-20261221d/itlwm/hal_iwx/ItlIwx.cpp	2026-12-21 02:49:19
+@@ -26031,11 +26031,17 @@
+         else
+             memset(cmd.ibss_bssid_addr, 0, sizeof(cmd.ibss_bssid_addr));
+     }
+-    if (mac == kAwdlCoexMacId && awdlMacType31 == IWX_FW_MAC_TYPE_GO && action != IWX_FW_CTXT_ACTION_REMOVE) {
++    // 0.7.9: whether the firmware's MAC for this link is a GO is what the MAC_CONFIG last SENT says, not the host's current
++    // variant: the hybrid downswitch (itlHybridStep -> itlNekoVarApply(9)) clears awdlMacType31 and itlNekoGo BEFORE the GO
++    // is torn down, so the teardown's LINK_CONFIG (deactivate) went out without bi/dtim (0 instead of the 100/200 the link
++    // was added with) and with the IBSS BSSID filled in, and the firmware asserted (umac 0x20003215, data1 0x64 = bi 100,
++    // 118 s / 146 s after start, only on downswitch; every GO teardown with the variant still 12 passed).
++    const bool goFw = mac == kAwdlCoexMacId && (awdlMacType31 == IWX_FW_MAC_TYPE_GO || awdlMldMacTypeSent[mac] == IWX_FW_MAC_TYPE_GO);
++    if (goFw && action != IWX_FW_CTXT_ACTION_REMOVE) {
+         // awdl49: a group owner's link (iwlmld link.c: bi, dtim_interval = bi * dtim period, BSSID = own address)
+         cmd.bi = htole32(100);
+         cmd.dtim_interval = htole32(200);
+-        if (itlNekoGo)   // wifiperf5g: as iwlmld (ibss_bssid only for IBSS links)
++        if (itlNekoGo || awdlMldMacTypeSent[mac] == IWX_FW_MAC_TYPE_GO)   // wifiperf5g: as iwlmld (ibss_bssid only for IBSS links)
+             memset(cmd.ibss_bssid_addr, 0, sizeof(cmd.ibss_bssid_addr));
+         else
+             IEEE80211_ADDR_COPY(cmd.ibss_bssid_addr, awdlMldMacAddr[mac]);
+@@ -26055,13 +26061,13 @@
+             }
+         }
+     }
+-    if (mac == kAwdlCoexMacId && awdlMacType31 == IWX_FW_MAC_TYPE_GO && action == IWX_FW_CTXT_ACTION_MODIFY && !active) {
++    if (goFw && action == IWX_FW_CTXT_ACTION_MODIFY && !active) {
+         // 0.7.8: the payload of the GO link's deactivation (the command umac 0x20003215 follows), kept before it is sent.
+         // Words: action link mac phy | modify_mask active | cck ofdm slot prot qos | bi dtim flags | ibss_bssid nonzero
+         // | other links' phy (2,3) | handle session live/await | link2 active.
+         const bool ibss = memcmp(cmd.ibss_bssid_addr, "\0\0\0\0\0\0", 6) != 0;
+-        itlWakeTrace("golink deact a%u l%u m%u p%u mask 0x%x act %u bi %u dtim %u fl 0x%x ibss %d",
+-                     unsigned(le32toh(cmd.action)), unsigned(le32toh(cmd.link_id)), unsigned(le32toh(cmd.mac_id)),
++        itlWakeTrace("golink deact t31 %u a%u l%u m%u p%u mask 0x%x act %u bi %u dtim %u fl 0x%x ibss %d",
++                     unsigned(awdlMacType31), unsigned(le32toh(cmd.action)), unsigned(le32toh(cmd.link_id)), unsigned(le32toh(cmd.mac_id)),
+                      unsigned(le32toh(cmd.phy_id)), unsigned(le32toh(cmd.modify_mask)), unsigned(le32toh(cmd.active)),
+                      unsigned(le32toh(cmd.bi)), unsigned(le32toh(cmd.dtim_interval)), unsigned(le32toh(cmd.flags)), int(ibss));
+         itlWakeTrace("golink deact cck 0x%x ofdm 0x%x slot %u prot 0x%x qos 0x%x phy2 %d phy3 %d sp %d/%d l2 %d",

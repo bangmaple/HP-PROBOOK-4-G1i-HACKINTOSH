@@ -1,0 +1,37 @@
+2026-12-21 00:14:25.084 rrtest[10884:35174] xemtl-barrier-snap-20261220: active
+device Intel(R) Graphics (ARL) (NVMTL over Intel(R) Graphics (ARL))
+half-precision SDF                 ok   inside-bad     0 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+fwidth AA                          ok   inside-bad     0 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+dfdx/dfdy AA                       ok   inside-bad     0 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+flat varying centre/radius         FAIL inside-bad  1676 outside-bad  1762 (square-corner-blue  1694) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+dual-source blend                  ok   inside-bad     0 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+instanced flat (2 inst)            FAIL inside-bad  1676 outside-bad  1762 (square-corner-blue  1694) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+mask R8Unorm sample()              FAIL inside-bad  4628 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,255,255,255
+mask R8Unorm read()                FAIL inside-bad  4628 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,255,255,255
+mask A8Unorm sample()              FAIL inside-bad  4628 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,255,255,255
+mask A8Unorm read()                FAIL inside-bad  4628 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,255,255,255
+mask RG8Unorm sample()             FAIL inside-bad  4628 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,255,255,255
+mask RG8Unorm read()               FAIL inside-bad  4628 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,255,255,255
+mask BGRA8Unorm sample()           FAIL inside-bad  4628 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,255,255,255
+mask BGRA8Unorm read()             FAIL inside-bad  4628 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,255,255,255
+depth-clip D32F LESS               ok   inside-bad     0 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+depth-clip D32F GREATER            FAIL inside-bad  4628 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,255,255,255
+depth-clip D16 LESS                ok   inside-bad     0 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+depth-clip D16 GREATER             FAIL inside-bad  4628 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,255,255,255
+depth-clip D32FS8 LESS             ok   inside-bad     0 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+depth-clip D32FS8 GREATER          FAIL inside-bad  4628 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,255,255,255
+depth-clip D24S8 LESS              ok   inside-bad     0 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+depth-clip D24S8 GREATER           FAIL inside-bad  4628 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,255,255,255
+stencil REPLACE ref1 S8            ok   inside-bad     0 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+stencil INCR_CLAMP ref1 S8         ok   inside-bad     0 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+stencil INCR_WRAP ref1 S8          ok   inside-bad     0 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+stencil INVERT (mask 1) ref255 S8  ok   inside-bad     0 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+stencil REPLACE ref0x80 rmask0x80 S8 ok   inside-bad     0 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+stencil REPLACE ref1 D32FS8        ok   inside-bad     0 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+stencil INCR_CLAMP ref1 D32FS8     ok   inside-bad     0 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+stencil INCR_WRAP ref1 D32FS8      ok   inside-bad     0 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+stencil INVERT (mask 1) ref255 D32FS8 ok   inside-bad     0 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+stencil REPLACE ref0x80 rmask0x80 D32FS8 ok   inside-bad     0 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+sample_mask out 4x                 ok   inside-bad     0 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+half SDF 4x resolve                ok   inside-bad     0 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,  0,  0,255
+TOTAL FAIL cases: 14

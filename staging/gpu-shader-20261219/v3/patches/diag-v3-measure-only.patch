@@ -1,0 +1,193 @@
+diff -ru gpu-shader/rA/mesa/src/intel/vulkan/anv_blorp.c gpu-shader-v3/diag/mesa/src/intel/vulkan/anv_blorp.c
+--- gpu-shader/rA/mesa/src/intel/vulkan/anv_blorp.c	2026-12-19 20:49:34
++++ gpu-shader-v3/diag/mesa/src/intel/vulkan/anv_blorp.c	2026-12-20 00:05:28
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "anv_private.h"
++static void diag_clear(const char *what, const struct anv_image *image, enum isl_aux_usage aux, VkRect2D area, const void *cv);
+ #include "genxml/gen80_pack.h"
+ 
+ static bool
+@@ -1722,6 +1723,7 @@
+                                                          clear_color);
+                }
+             } else {
++               diag_clear("cci", image, surf.aux_usage, clear_rect.rect, clear_color.f32);
+                blorp_clear(&batch, &surf,
+                            src_format.isl_format,
+                            src_format.swizzle, level,
+@@ -2759,6 +2761,21 @@
+    cmd_buffer->state.last_cmd_type = ANV_CMD_TYPE_TRANSFER;
+ }
+ 
++/* DIAG ONLY (gpu-shader): ANV_DIAG_CLEAR=1 logs slow clears with image facts to stderr (first 400). */
++static void
++diag_clear(const char *what, const struct anv_image *image, enum isl_aux_usage aux, VkRect2D area, const void *cv)
++{
++   static int on = -1, n = 0;
++   if (on < 0) on = getenv("ANV_DIAG_CLEAR") != NULL;
++   if (!on || n++ > 20000) return;
++   const float *f = cv;
++   fprintf(stderr, "ANVDIAG %s img %p %ux%u s%u fmt %d usage 0x%x flags 0x%x tiling %d(isl %s) aux_img %d aux_used %d ext 0x%x area %ux%u+%d+%d val %g %g %g %g\n",
++           what, (void *)image, image->vk.extent.width, image->vk.extent.height, image->vk.samples, image->vk.format,
++           (unsigned)image->vk.usage, (unsigned)image->vk.create_flags, image->vk.tiling,
++           isl_tiling_to_name(image->planes[0].primary_surface.isl.tiling), image->planes[0].aux_usage, aux,
++           (unsigned)image->vk.external_handle_types, area.extent.width, area.extent.height, area.offset.x, area.offset.y,
++           f ? f[0] : 0, f ? f[1] : 0, f ? f[2] : 0, f ? f[3] : 0);
++}
+ 
+ void
+ anv_image_clear_color(struct anv_cmd_buffer *cmd_buffer,
+@@ -2775,6 +2792,7 @@
+    /* We don't support planar images with multisampling yet */
+    assert(image->vk.samples == 1 || image->n_planes == 1);
+ 
++   diag_clear("color", image, aux_usage, area, clear_color.f32);
+    struct blorp_batch batch;
+    anv_blorp_batch_init(cmd_buffer, &batch, &(struct anv_blorp_batch_params) {});
+ 
+@@ -2809,6 +2827,8 @@
+    assert(image->vk.aspects & (VK_IMAGE_ASPECT_DEPTH_BIT |
+                                VK_IMAGE_ASPECT_STENCIL_BIT));
+    assert(layer_count > 0);
++   { float v[4] = { clear_value->depth, (float)clear_value->stencil, (float)aspects, 0 };
++     diag_clear("depth", image, depth_aux_usage, area, v); }
+ 
+    struct blorp_batch batch;
+    anv_blorp_batch_init(cmd_buffer, &batch, &(struct anv_blorp_batch_params) {});
+Only in gpu-shader-v3/diag/mesa/src/intel/vulkan: anv_blorp.c.orig
+diff -ru gpu-shader/rA/mesa/src/intel/vulkan/anv_device.c gpu-shader-v3/diag/mesa/src/intel/vulkan/anv_device.c
+--- gpu-shader/rA/mesa/src/intel/vulkan/anv_device.c	2026-12-19 20:49:34
++++ gpu-shader-v3/diag/mesa/src/intel/vulkan/anv_device.c	2026-12-19 23:29:01
+@@ -2597,8 +2597,13 @@
+     * mapping asks for: a write-combining BO is then cached by the CPU while the GPU writes around it, and dirty
+     * lines land on top of GPU results (XeGfx N-238, vkcoh: 20-33% of 64-byte lines lost). The snooping write-back
+     * entry keeps every host-visible BO coherent instead. Nothing scans out from ANV memory on macOS yet. */
+-   if (!anv_physical_device_has_vram(device->physical))
++   if (!anv_physical_device_has_vram(device->physical)) {
++      static int test_wb = -1; /* DIAG ONLY */
++      if (test_wb < 0) test_wb = getenv("ANV_TEST_PAT_WB") != NULL;
++      if (test_wb && !(alloc_flags & (ANV_BO_ALLOC_HOST_CACHED | ANV_BO_ALLOC_MAPPED)))
++         return &device->info->pat.writeback_incoherent;
+       return &device->info->pat.cached_coherent;
++   }
+ #endif
+    if (alloc_flags & (ANV_BO_ALLOC_EXTERNAL | ANV_BO_ALLOC_SCANOUT))
+       return &device->info->pat.scanout;
+diff -ru gpu-shader/rA/mesa/src/intel/vulkan/anv_image.c gpu-shader-v3/diag/mesa/src/intel/vulkan/anv_image.c
+--- gpu-shader/rA/mesa/src/intel/vulkan/anv_image.c	2026-12-19 20:49:34
++++ gpu-shader-v3/diag/mesa/src/intel/vulkan/anv_image.c	2026-12-20 00:07:23
+@@ -2164,7 +2164,18 @@
+    }
+ 
+    if (image->vk.create_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) {
+-      if (!fmt_list || fmt_list->viewFormatCount == 0) {
++      static int tfl = -1; if (tfl < 0) tfl = getenv("ANV_TEST_FMTLIST") ? atoi(getenv("ANV_TEST_FMTLIST")) : 0; /* DIAG ONLY */
++      VkFormat f = image->vk.format, pair = VK_FORMAT_UNDEFINED;
++      if (f == VK_FORMAT_R8G8B8A8_UNORM) pair = VK_FORMAT_R8G8B8A8_SRGB;
++      if (f == VK_FORMAT_R8G8B8A8_SRGB) pair = VK_FORMAT_R8G8B8A8_UNORM;
++      if (f == VK_FORMAT_B8G8R8A8_UNORM) pair = VK_FORMAT_B8G8R8A8_SRGB;
++      if (f == VK_FORMAT_B8G8R8A8_SRGB) pair = VK_FORMAT_B8G8R8A8_UNORM;
++      if (f == VK_FORMAT_R16G16B16A16_SFLOAT) pair = f;
++      if ((!fmt_list || fmt_list->viewFormatCount == 0) && tfl && pair != VK_FORMAT_UNDEFINED &&
++          image->vk.tiling == VK_IMAGE_TILING_OPTIMAL && !image->vk.external_handle_types &&
++          image->vk.array_layers == 1 && (image->vk.samples == 1 || tfl >= 2)) {
++         add_image_view_format(image, anv_get_format_plane(device->physical, pair, 0, image->vk.tiling).isl_format);
++      } else if (!fmt_list || fmt_list->viewFormatCount == 0) {
+          /* Without a format list provided, we must assume all compatible
+           * formats. Instead of adding them all with
+           * vk_image_create_get_format_list(), mark our list as incomplete.
+@@ -2355,6 +2366,18 @@
+          goto fail;
+    }
+ 
++   { static int on = -1, n = 0; /* DIAG ONLY (gpu-shader) */
++     if (on < 0) { on = getenv("ANV_DIAG_IMAGE") != NULL; if (on) fprintf(stderr, "ANVIMG int64 image atomics enabled %d\n", device->vk.enabled_features.shaderImageInt64Atomics); }
++     if (on && n++ < 300 && image->vk.extent.width * image->vk.extent.height >= 65536) {
++        const VkImageFormatListCreateInfo *fl = vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
++        fprintf(stderr, "ANVIMG %ux%u s%u mips %u fmt %d usage 0x%x flags 0x%x tiling %d isl %s aux %d nvf %d inc %d fl %d:",
++                image->vk.extent.width, image->vk.extent.height, image->vk.samples, image->vk.mip_levels, image->vk.format,
++                (unsigned)image->vk.usage, (unsigned)image->vk.create_flags, image->vk.tiling,
++                isl_tiling_to_name(image->planes[0].primary_surface.isl.tiling), image->planes[0].aux_usage,
++                image->num_view_formats, anv_image_view_formats_incomplete(image), fl ? (int)fl->viewFormatCount : -1);
++        for (unsigned i = 0; fl && i < fl->viewFormatCount; i++) fprintf(stderr, " %d", fl->pViewFormats[i]);
++        fprintf(stderr, "\n");
++     } }
+    return VK_SUCCESS;
+ 
+ fail:
+diff -ru gpu-shader/rA/mesa/src/intel/vulkan/anv_private.h gpu-shader-v3/diag/mesa/src/intel/vulkan/anv_private.h
+--- gpu-shader/rA/mesa/src/intel/vulkan/anv_private.h	2026-12-19 20:49:34
++++ gpu-shader-v3/diag/mesa/src/intel/vulkan/anv_private.h	2026-12-20 00:07:23
+@@ -3113,7 +3113,9 @@
+          const struct anv_bo *bo,
+          isl_surf_usage_flags_t usage)
+ {
+-   return isl_mocs(&device->isl_dev, usage, bo && anv_bo_is_external(bo));
++   static int test_int = -1; /* DIAG ONLY */
++   if (test_int < 0) test_int = getenv("ANV_TEST_MOCS_INT") != NULL;
++   return isl_mocs(&device->isl_dev, usage, !test_int && bo && anv_bo_is_external(bo));
+ }
+ 
+ static inline uint32_t
+@@ -6552,7 +6554,8 @@
+     * 0.0f when the depth buffers are part of images with multiple aspects.
+     * Otherwise, they tend to prefer clearing depth buffers to 1.0f.
+     */
+-   if (image->n_planes == 2)
++   static int t1 = -1; if (t1 < 0) t1 = getenv("ANV_TEST_HIZ1") != NULL; /* DIAG ONLY */
++   if (image->n_planes == 2 && !t1)
+       return (union isl_color_value) { .f32 = { 0.0f, } };
+    else
+       return (union isl_color_value) { .f32 = { 1.0f, } };
+diff -ru gpu-shader/rA/mesa/src/intel/vulkan/genX_cmd_buffer.c gpu-shader-v3/diag/mesa/src/intel/vulkan/genX_cmd_buffer.c
+--- gpu-shader/rA/mesa/src/intel/vulkan/genX_cmd_buffer.c	2026-12-19 20:49:34
++++ gpu-shader-v3/diag/mesa/src/intel/vulkan/genX_cmd_buffer.c	2026-12-20 00:07:23
+@@ -6562,6 +6562,11 @@
+       if (iview == NULL)
+          continue;
+       struct anv_image *image = (struct anv_image *)iview->image;
++      { static int dn = 0; if (getenv("ANV_DIAG_LS") && dn++ < 40)
++          fprintf(stderr, "ANVLS flags 0x%x s%u type %d mips %u layers %u planes %u tiling %s layout %d load %d store %d\n",
++                  info->flags, image->vk.samples, image->vk.image_type, image->vk.mip_levels, image->vk.array_layers,
++                  image->n_planes, isl_tiling_to_name(image->planes[0].primary_surface.isl.tiling), a->imageLayout,
++                  a->loadOp, a->storeOp); }
+       if (image->vk.samples != 1 || image->vk.image_type != VK_IMAGE_TYPE_2D ||
+           image->vk.mip_levels != 1 || image->vk.array_layers != 1 ||
+           image->n_planes != 1 ||
+@@ -6574,7 +6579,9 @@
+        * linear memory; drawing into the shadow costs ~1/15 of that. Judge by
+        * the previous pass on this image (none yet: no shadow).
+        */
+-      if (image->lin_last_draws < (a->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ? 4u : 2u))
++      static int lsmin = -2; if (lsmin == -2) lsmin = getenv("ANV_TEST_LS_MIN") ? atoi(getenv("ANV_TEST_LS_MIN")) : -1; /* DIAG ONLY */
++      if (lsmin >= 0 ? image->lin_last_draws < (unsigned)lsmin && a->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD :
++          image->lin_last_draws < (a->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ? 4u : 2u))
+          continue;
+       VkImageView sview = anv_linear_shadow_view(cmd_buffer->device, image, iview->vk.format);
+       if (sview == VK_NULL_HANDLE)
+@@ -6673,6 +6680,23 @@
+ 
+    anv_measure_beginrenderpass(cmd_buffer);
+    trace_intel_begin_render_pass(&cmd_buffer->trace);
++   { static int on = -1, n = 0; /* DIAG ONLY (gpu-shader) */
++     if (on < 0) on = getenv("ANV_DIAG_RP") != NULL;
++     if (on && pRenderingInfo->renderArea.extent.width * pRenderingInfo->renderArea.extent.height >= 1000000 && n++ < 600) {
++        fprintf(stderr, "ANVRP area %ux%u+%d+%d flags 0x%x:", pRenderingInfo->renderArea.extent.width,
++                pRenderingInfo->renderArea.extent.height, pRenderingInfo->renderArea.offset.x,
++                pRenderingInfo->renderArea.offset.y, pRenderingInfo->flags);
++        for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
++           const VkRenderingAttachmentInfo *a = &pRenderingInfo->pColorAttachments[i];
++           ANV_FROM_HANDLE(anv_image_view, v, a->imageView);
++           if (!v) continue;
++           fprintf(stderr, " c%u %ux%u s%u %s load %d store %d res %d", i, v->image->vk.extent.width,
++                   v->image->vk.extent.height, v->image->vk.samples,
++                   isl_tiling_to_name(v->image->planes[0].primary_surface.isl.tiling), a->loadOp, a->storeOp,
++                   a->resolveImageView != VK_NULL_HANDLE);
++        }
++        fprintf(stderr, "\n");
++     } }
+ 
+    gfx->rendering_flags = pRenderingInfo->flags;
+    gfx->view_mask = pRenderingInfo->viewMask;

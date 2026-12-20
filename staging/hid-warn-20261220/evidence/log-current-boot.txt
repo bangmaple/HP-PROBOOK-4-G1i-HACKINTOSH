@@ -1,0 +1,20 @@
+Timestamp               Ty Process[PID:TID]
+2026-12-20 15:29:38.922 E  kernel[0:4df] [com.apple.iohid:default] AppleMultitouchTrackpadHIDEventDriver:0x1000004a2 Invalid digitizer transducer
+2026-12-20 15:29:38.933 E  kernel[0:391] [com.apple.iohid:default] AppleMultitouchTrackpadHIDEventDriver:0x1000004b9 Invalid digitizer transducer
+2026-12-20 15:29:41.887 F  kernel[0:3a1] [com.apple.iohid:default] VoodooI2CHIDDevice:0x100000464 Matching has vendor DeviceUsagePage : ff0c bundleIdentifier com.apple.AppleUserHIDDrivers ioclass AppleUserHIDEventService but trans
+2026-12-20 15:29:41.887 F  kernel[0:3a1] [com.apple.iohid:default] VoodooI2CHIDDevice:0x100000465 Matching has vendor DeviceUsagePage : ff0c bundleIdentifier com.apple.AppleUserHIDDrivers ioclass AppleUserHIDEventService but trans
+2026-12-20 15:29:41.887 F  kernel[0:3a1] [com.apple.iohid:default] VoodooInputSimulatorDevice:0x100000489 Matching has vendor DeviceUsagePage : ff0c bundleIdentifier com.apple.AppleUserHIDDrivers ioclass AppleUserHIDEventService b
+2026-12-20 15:29:41.887 F  kernel[0:3a1] [com.apple.iohid:default] IOHIDPointingEventDevice:0x100000494 Matching has vendor DeviceUsagePage : ff0c bundleIdentifier com.apple.AppleUserHIDDrivers ioclass AppleUserHIDEventService but
+2026-12-20 15:29:41.887 F  kernel[0:3a1] [com.apple.iohid:default] VoodooInputSimulatorDevice:0x10000049e Matching has vendor DeviceUsagePage : ff0c bundleIdentifier com.apple.AppleUserHIDDrivers ioclass AppleUserHIDEventService b
+2026-12-20 15:29:41.887 F  kernel[0:3a1] [com.apple.iohid:default] IOHIDPointingEventDevice:0x1000004b2 Matching has vendor DeviceUsagePage : ff0c bundleIdentifier com.apple.AppleUserHIDDrivers ioclass AppleUserHIDEventService but
+2026-12-20 15:29:42.173 F  kernel[0:85d] [com.apple.iohid:default] VoodooInputSimulatorDevice:0x10000049e Matching has vendor DeviceUsagePage : ff0c bundleIdentifier com.apple.AppleUserHIDDrivers ioclass AppleUserHIDEventService b
+2026-12-20 15:29:42.173 F  kernel[0:85a] [com.apple.iohid:default] VoodooI2CHIDDevice:0x100000464 Matching has vendor DeviceUsagePage : ff0c bundleIdentifier com.apple.AppleUserHIDDrivers ioclass AppleUserHIDEventService but trans
+2026-12-20 15:29:42.173 F  kernel[0:85c] [com.apple.iohid:default] VoodooInputSimulatorDevice:0x100000489 Matching has vendor DeviceUsagePage : ff0c bundleIdentifier com.apple.AppleUserHIDDrivers ioclass AppleUserHIDEventService b
+2026-12-20 15:29:42.173 F  kernel[0:867] [com.apple.iohid:default] IOHIDPointingEventDevice:0x100000494 Matching has vendor DeviceUsagePage : ff0c bundleIdentifier com.apple.AppleUserHIDDrivers ioclass AppleUserHIDEventService but
+2026-12-20 15:29:42.175 F  kernel[0:85b] [com.apple.iohid:default] VoodooI2CHIDDevice:0x100000465 Matching has vendor DeviceUsagePage : ff0c bundleIdentifier com.apple.AppleUserHIDDrivers ioclass AppleUserHIDEventService but trans
+2026-12-20 15:29:42.191 F  kernel[0:868] [com.apple.iohid:default] IOHIDPointingEventDevice:0x1000004b2 Matching has vendor DeviceUsagePage : ff0c bundleIdentifier com.apple.AppleUserHIDDrivers ioclass AppleUserHIDEventService but
+2026-12-20 15:29:42.254 E  kernel[0:868] [com.apple.iohid:default] IOHIDEventDriver:0x10000062a Invalid digitizer transducer
+2026-12-20 15:29:42.254 E  kernel[0:867] [com.apple.iohid:default] IOHIDEventDriver:0x100000622 Invalid digitizer transducer
+2026-12-20 15:29:42.384 F  kernel[0:8d8] [com.apple.iohid:default] AppleUserUSBHostHIDDevice:0x100000630 Matching has vendor DeviceUsagePage : ff0c bundleIdentifier com.apple.AppleUserHIDDrivers ioclass AppleUserHIDEventService bu
+2026-12-20 15:29:42.405 F  kernel[0:8e2] [com.apple.iohid:default] AppleUserUSBHostHIDDevice:0x10000062e Matching has vendor DeviceUsagePage : ff0c bundleIdentifier com.apple.AppleUserHIDDrivers ioclass AppleUserHIDEventService bu
+2026-12-20 15:29:42.405 E  kernel[0:8dd] [com.apple.iohid:default] AppleHIDKeyboardEventDriver:0x100000664 Invalid digitizer transducer

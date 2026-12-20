@@ -1,0 +1,61 @@
+--- /Users/bangmaple/hackintosh/src/hotplug-bootlogo/h3/XeGfxDisplay/src/XeGfxDisplay.cpp	2026-12-20 18:24:19
++++ /Users/bangmaple/hackintosh/src/hotplug-bootlogo/h5/XeGfxDisplay/src/XeGfxDisplay.cpp	2026-12-20 18:38:00
+@@ -72,6 +72,17 @@
+ /* H1: debug.xegfxdisplay_conn_enable (root only, default 1): the built-in panel answers kConnectionEnable /
+  * kConnectionCheckEnable with 1, as the external framebuffer already answers its own state.  0 = the old answer (the
+  * base class's), for A/B tests.  Registered once, at the first framebuffer start. */
++/* hotplug-h5: debug.xegfxdisplay_trace_attr (root writes, default 1): log the first 300 IOGraphics attribute calls on the
++ * built-in framebuffer (selector as four characters, 'G'et/'S'et, whether per connection), to show who asks what while the
++ * external is plugged.  Logging only; 0 = silent. */
++static int gH5Trace = 1;
++static int gH5Budget = 300;
++SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_trace_attr, CTLFLAG_RW | CTLFLAG_LOCKED, &gH5Trace, 0,
++           "1 = trace IOGraphics attribute calls on the built-in framebuffer (hotplug-h5); 0 = off");
++#define H5_TRACE(kind, conn, sel, val) do { \
++    if (gH5Trace && (fConn.caps & XEGFX_CONN_CAP_INTERNAL) && gH5Budget > 0) { gH5Budget--; \
++        XLOG("hotplug-h5: internal %c%s '%c%c%c%c' val 0x%lx", (kind), (conn) ? "C" : "", \
++             (char)((sel) >> 24), (char)((sel) >> 16), (char)((sel) >> 8), (char)(sel), (unsigned long)(val)); } } while (0)
+ static int gH2ConnChanged = 1;   /* hotplug-h2: debug.xegfxdisplay_conn_changed */
+ SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_conn_changed, CTLFLAG_RW | CTLFLAG_LOCKED, &gH2ConnChanged, 0,
+            "1 = the built-in framebuffer answers kConnectionChanged 0 (hotplug-h2); 0 = old answer (unsupported)");
+@@ -3136,6 +3147,7 @@
+ IOReturn
+ XeGfxFramebuffer::getAttribute(IOSelect attribute, uintptr_t *value)
+ {
++    H5_TRACE('G', 0, attribute, 0);
+     /*
+      * NVRMFB forwards almost everything to super::getAttribute and only
+      * answers two selectors itself.  Those two are verified against
+@@ -3160,6 +3172,7 @@
+ IOReturn
+ XeGfxFramebuffer::setAttribute(IOSelect attribute, uintptr_t value)
+ {
++    H5_TRACE('S', 0, attribute, value);
+     switch (attribute) {
+     case kIOPowerStateAttribute:
+         if (fNativePM)
+@@ -3179,6 +3192,7 @@
+ XeGfxFramebuffer::getAttributeForConnection(IOIndex connectIndex,
+                                             IOSelect attribute, uintptr_t *value)
+ {
++    H5_TRACE('G', 1, attribute, connectIndex);
+     if (connectIndex != 0)
+         return kIOReturnBadArgument;
+ 
+@@ -3231,6 +3245,7 @@
+ XeGfxFramebuffer::setAttributeForConnection(IOIndex connectIndex,
+                                             IOSelect attribute, uintptr_t value)
+ {
++    H5_TRACE('S', 1, attribute, value);
+     if (connectIndex != 0)
+         return kIOReturnBadArgument;
+ 
+@@ -3775,7 +3790,7 @@
+ XeGfxFramebuffer::start(IOService *provider)
+ {
+     XLOG("starting (provider %s)", provider ? provider->getName() : "(none)");
+-    { static bool h1Reg; if (!h1Reg) { h1Reg = true; sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_enable); sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_changed); sysctl_register_oid(&sysctl__debug_xegfxdisplay_rot_modes); } }
++    { static bool h1Reg; if (!h1Reg) { h1Reg = true; sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_enable); sysctl_register_oid(&sysctl__debug_xegfxdisplay_trace_attr); sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_changed); sysctl_register_oid(&sysctl__debug_xegfxdisplay_rot_modes); } }
+ 
+     /*
+      * Switch 1: master gate, default OFF.  probe() normally rejects the match

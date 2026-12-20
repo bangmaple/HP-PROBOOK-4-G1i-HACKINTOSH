@@ -1,0 +1,91 @@
+--- core18/gpu/xegfx/kext/Info.plist	2026-12-19 23:30:39
++++ core18b/gpu/xegfx/kext/Info.plist	2026-12-20 01:42:33
+@@ -13,9 +13,9 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>0.0.50</string>
++	<string>0.0.51</string>
+ 	<key>CFBundleVersion</key>
+-	<string>0.0.50</string>
++	<string>0.0.51</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>XeGfxResident</key>
+--- core18/gpu/xegfx/shim/src/fbsd/xg_kern.c	2026-12-19 22:32:06
++++ core18b/gpu/xegfx/shim/src/fbsd/xg_kern.c	2026-12-20 01:42:33
+@@ -32,8 +32,19 @@
+ #define XG_TD_CRIT(td)	(*(xg_lck_spin_t **)((char *)(td) + sizeof(struct thread)))
+ static xg_lck_grp_t *xg_lck_grp;
+ 
+-/* thread shadows: open addressing on the XNU thread pointer, entries are never removed (see xg_thread_reap) */
+-#define XG_TD_BITS 12
++/* thread shadows: open addressing on the XNU thread pointer, entries are never removed (see XG_TD_BITS) */
++/*
++ * gpu-kernel-core18b: 65536 slots (was 4096).  A shadow is never freed: lock words hold td pointers
++ * (owner = curthread) and tdfind() rechecks a td after taking PROC_LOCK, so shadows must stay type-stable, as
++ * FreeBSD's UMA_ZONE_NOFREE thread zone is.  The next XNU thread at the same address finds and reuses it.  XNU's
++ * "threads" zone is ZC_SEQUESTER outside the data submap (xnu-12377 thread.c:266, zalloc.c:3781/6949): its VA is
++ * never returned, so shadows = distinct zone slots that ever ran FreeBSD-side code.  That grows with uptime up to
++ * the zone's peak size (<= thread_max, kern.num_threads = 40960 here), not the live thread count: 1674 of 4096
++ * after 3 h (load 0.41, a hot thread 9-10 probes from home: 213M lookups over 8 probes), and a zone peak over 4096
++ * slots would panic "table full".  65536 > thread_max keeps load <= 0.63 even if every slot of a full zone is
++ * touched, ~0.05 on this desktop (tools/tdchurn.py).  16 bytes a slot: 1 MB of BSS, mapped and wired at load.
++ */
++#define XG_TD_BITS 16
+ #define XG_TD_SLOTS (1u << XG_TD_BITS)
+ /*
+  * gpu-kernel-core17: the home slot is a 64-bit Fibonacci hash of the whole pointer (top XG_TD_BITS bits).  core16c used
+@@ -45,6 +56,8 @@
+  * xg_td_count / xg_td_long / xg_td_long_probes: shadows made, and lookups that needed more than 8 probes.
+  */
+ volatile u_long xg_td_count, xg_td_long, xg_td_long_probes;
++volatile u_int xg_td_max_probes;	/* core18b: longest lookup seen, in probes */
++const u_int xg_td_slots = XG_TD_SLOTS;
+ static struct { void *key; struct thread *td; } xg_td[XG_TD_SLOTS];
+ static volatile u_int xg_td_lock;
+ static lwpid_t xg_next_tid = 100000;
+@@ -85,6 +98,9 @@
+ 				atomic_add_64(&xg_td_long, 1);
+ 				atomic_add_64(&xg_td_long_probes, i + 1);
+ 			}
++			for (u_int m = xg_td_max_probes; i + 1 > m; m = xg_td_max_probes)
++				if (atomic_cmpset_int(&xg_td_max_probes, m, i + 1))
++					break;
+ 			return (xg_td[s].td);
+ 		}
+ 		if (sk == NULL)
+--- core18/gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-19 23:30:39
++++ core18b/gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-20 01:42:33
+@@ -1994,6 +1994,8 @@
+ extern "C" volatile unsigned long long xg_sp_pool_hits, xg_sp_pool_pages, xg_sp_pool_t, xg_sp_pool_zero_t, xg_sp_pool_ins_t,
+     xg_sp_pool_puts, xg_sp_pool_drops, xg_sp_pool_drains;
+ extern "C" volatile unsigned long xg_td_count, xg_td_long, xg_td_long_probes;
++extern "C" volatile unsigned int xg_td_max_probes;
++extern "C" const unsigned int xg_td_slots;
+ SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_pool, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_shmem_pool, 0,
+     "MB of freed shmem runs kept for reuse (drained 1 s after the last use); 0 = every run goes back to IOKit (core16c)");
+ /* gpu-kernel-core18: memory pressure and low-watermark trim for the pool (shim/include/xg_vm_pool.h) */
+@@ -2035,11 +2037,11 @@
+ 		n += snprintf(buf + n, sizeof buf - (size_t)n,
+ 		    "\ncore17 pool: %d MB, holds %lu pages; hits %llu (%llu pages): take %llu us (%llu ns/page), zero %llu us "
+ 		    "(%llu ns/page), insert %llu us (%llu ns/page); puts %llu, drops %llu, drains %llu"
+-		    "\ncore17 thread shadows: %lu, lookups over 8 probes %lu (%lu probes)",
++		    "\ncore17 thread shadows: %lu, lookups over 8 probes %lu (%lu probes); core18b: %u slots, max probe %u",
+ 		    xg_vm_shmem_pool, xg_vm_pool_npages, xg_sp_pool_hits, xg_sp_pool_pages, xg_sp_pool_t / 1000,
+ 		    xg_sp_pool_t / pp, xg_sp_pool_zero_t / 1000, xg_sp_pool_zero_t / pp, xg_sp_pool_ins_t / 1000,
+ 		    xg_sp_pool_ins_t / pp, xg_sp_pool_puts, xg_sp_pool_drops, xg_sp_pool_drains, xg_td_count, xg_td_long,
+-		    xg_td_long_probes);
++		    xg_td_long_probes, xg_td_slots, xg_td_max_probes);
+ 	const unsigned long long now = mach_absolute_time(), cu = xg_vm_pool_cool_until;
+ 	if (n > 0 && n < (int)sizeof buf)
+ 		n += snprintf(buf + n, sizeof buf - (size_t)n,
+@@ -2053,7 +2055,7 @@
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xegfx_shmem_t, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+     xegfx_shmem_t_sysctl, "A", "fresh shmem pages: time per stage (get_pages, grab, IOKit, setup, zero, insert, cond_resched)");
+-static char xg_build_id[] = "core18 gpu-kernel-core18-20261219 (core17 e280bd2b + 65 shmem pool memory pressure, low-watermark trim)";
++static char xg_build_id[] = "core18b gpu-kernel-core18-20261219 (core18 4999b3b2 + 66 thread shadow table 65536 slots)";
+ SYSCTL_STRING(_debug, OID_AUTO, xegfx_build, CTLFLAG_RD | CTLFLAG_LOCKED, xg_build_id, sizeof(xg_build_id), "XeGfx core build");
+ 
+ /* §32.16: per-request queued->ready->done time, WindowServer vs the rest (i915_gem_execbuffer.c overlay) */

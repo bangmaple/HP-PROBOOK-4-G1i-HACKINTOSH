@@ -1,0 +1,44 @@
+5fab8c7|Continuity Camera experiment (0.8.0 material, not tested to working video)
+85a819e|Fix the UMI TX status byte sent to IO80211
+289c217|RTG share on any band and width
+016de16|Confirm peer cache adds at once; add a per-second AWDL timeline
+0d04b7a|AWDLBlockAck: pick highest pending ADDBA TID first (#155)
+fbd8268|ItlLLWInterface: enlarge RX pool/queues and publish RX fail counters (#155)
+c9e0421|ItlIwx: add opt-in -itlawdlrtgate and -itlawdlrtnoch6 for active llw0 streams (#155)
+648c41f|Ventura: answer the AWDL gets, record action-frame RSSI per sender
+20bb64a|AirDrop: per-second data-path timeline, kept around stalls
+e94a171|awdl_timeline.sh: read the boot time's seconds, not its microseconds
+b1f8985|AirDrop timeline: block-ack reports at 80 MHz, frames on air and acknowledged, aggregation queue
+9596331|AirDrop: keep a sync frame in the peer's own slots on the listener's channel
+62461f2|AirDrop: show the firmware's rate and width for the peer in the timeline
+c40c92b|Tahoe 26.7.4 (25G429): build check and BTLEAdvFixup patterns
+18d9199|Meteor Lake AX211 (8086:7E40, ma-b0-gf-a0, firmware 83): port CodeBH0's support
+2cca8c7|AWDL on the MLD API: translate the listener's context, station and Block Ack commands
+8f8b75f|iwx, wcl, awdl: add opt-in unassociated AWDL coexistence (-itlawdlunassoc)
+b789da9|Merge pull request #176 from kauansilvalopes/tahoe-26.7.4
+61e288c|Merge pull request #163 from aleramosdev/pr-addba-tid
+0eb674a|Merge pull request #164 from aleramosdev/pr-llw-rx-pool
+467d9e7|Merge pull request #165 from aleramosdev/pr-rt-gate
+06988b7|Ventura: build the Continuity Camera code
+4fd2fd4|Count the ranging requests macOS sends (#85)
+e4f08cd|ItlIwx: keep awdlCoexTimeline distinct from awdlTimeline
+b44039a|BTLEAdvFixup: release completionPool slot instead of IOFree on fast-path exit
+9cccf4c|BTLEAdvFixup: opt-in software IRK/RPA resolver (-btleadvswirk) (#167, #172)
+2bfcbcf|ItlIwx: guard RTG share entry against non-zero why and null station PHY
+d544d71|ItlLLWInterface: serialize teardown on queueWorkLoop and throttle hot-path properties
+7c8dbcf|ItlAWDLInterface: guard UMI/peer-cache timer teardown and UMI pending flag
+bbab9bc|BTLEAdvFixup: run -btleadvswirk AES unlocked, fix FAL leaks, multi-report, and table-full
+e365668|ItlIwx: atomic llw0 lease, throttle ITLAWDLPeerTlc, session-gate keepalive counter, update BOOT-FLAGS
+19eb313|BTLEAdvFixup: clean up FAL entries on kIrkClear and gate clearFalEntry on rmCmd status
+6ce41f6|AirportItlwmV2: stop watchdog before UMI/peer-cache timers and serialize companionLLW MAC updates
+95bfbf4|ItlIwx: reset awdlTlcSlot0Rate on firmware-restart peer teardown
+30ee096|Merge pull request #179 from kauansilvalopes/meteor-lake-base
+8099bc7|ItlIwx: isolate non-MLD paths from Meteor Lake changes and fix MLD BA/hot-path issues
+b574da4|Merge pull request #180 from kauansilvalopes/meteor-lake-awdl
+9ca8d94|ItlIwx: restore released MLD AWDL links on PHY error and reset awdlMldHearing on stop
+5a5bdd0|ItlDma/ItlIwx: fix 32 MB DMA arena exhaustion on TXQ failures and stop
+71f6ebe|Ventura/Sonoma: route llw0 ioctl 293 and admit native scan frames while associated
+6e9e59d|Ventura/Sonoma: fix llw0 packet pool, ioctl 344, and type-1 SSID-list scans
+732c35b|Ventura/Sonoma: implement CHANNELS_INFO and accept trailing wildcard SSID slot
+211fb7b|Merge pull request #186 from TranPhuong319/awdl-unassoc-coex
+235714b|Prepare 0.8.0-alpha.1: update docs, check_compat.sh, and kext versions

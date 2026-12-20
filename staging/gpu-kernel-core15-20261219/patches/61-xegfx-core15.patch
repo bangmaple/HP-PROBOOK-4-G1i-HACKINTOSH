@@ -1,0 +1,588 @@
+--- a/gpu/xkpi/src/i915/xg_i915_map.c
++++ b/gpu/xkpi/src/i915/xg_i915_map.c
+@@ -446,9 +446,11 @@
+ static u32 xg_ticket_next;
+ /* debug.xegfx_uhold (xg_kext.cpp) */
+ u64 xg_surf_imports, xg_surf_pages, xg_surf_ns, xg_surf_ranges, xg_surf_frees, xg_surf_live, xg_surf_fail;
+-int xg_surf_sync_on = 1;
++int xg_surf_sync_on = 2;	/* debug.xegfx_surf_sync: 0 off, 1 core14 (first 64 surfaces of an execbuffer), 2 all */
+ static u64 xg_surf_sync_nodes;
+ static atomic64_t xg_surf_sync_execs, xg_surf_sync_waits, xg_surf_sync_signaled, xg_surf_sync_same, xg_surf_sync_errs;
++static atomic64_t xg_surf_sync_ebs, xg_surf_sync_big, xg_surf_sync_dropped;	/* gpu-kernel-core15 */
++static unsigned int xg_surf_sync_max;
+ 
+ static inline unsigned int
+ xg_ptr_bucket(const void *p)
+@@ -458,7 +460,27 @@
+ 	return (unsigned int)((v >> 6) ^ (v >> 14) ^ (v >> 22)) & (XG_SURF_SYNC_BUCKETS - 1);
+ }
+ 
++/* gpu-kernel-core15: one execbuffer with seen IOSurface objects, dropped of them left out (debug.xegfx_surf_sync 1) */
+ void
++xg_surf_sync_note(unsigned int seen, unsigned int dropped)
++{
++	atomic64_inc(&xg_surf_sync_ebs);
++	if (dropped)
++		atomic64_add(dropped, &xg_surf_sync_dropped);
++	if (seen > READ_ONCE(xg_surf_sync_max))
++		WRITE_ONCE(xg_surf_sync_max, seen);	/* racy by one sample at worst */
++}
++
++void
++xg_surf_sync_stats2(unsigned long long *ebs, unsigned long long *big, unsigned long long *dropped, unsigned int *max)
++{
++	*ebs = (unsigned long long)atomic64_read(&xg_surf_sync_ebs);
++	*big = (unsigned long long)atomic64_read(&xg_surf_sync_big);
++	*dropped = (unsigned long long)atomic64_read(&xg_surf_sync_dropped);
++	*max = READ_ONCE(xg_surf_sync_max);
++}
++
++void
+ xg_surf_sync_stats(unsigned long long *nodes, unsigned long long *execs, unsigned long long *waits,
+     unsigned long long *signaled, unsigned long long *same, unsigned long long *errs)
+ {
+@@ -894,24 +916,42 @@
+  * 3. Outside all locks, attaches pure software submission-gate dependencies via
+  *    i915_sw_fence_await_dma_fence(&rq->submit, dep, 200ms, I915_FENCE_GFP) and marks
+  *    I915_SCHED_HAS_EXTERNAL_CHAIN so NO hardware MI_SEMAPHORE_WAIT is ever emitted onto rcs0.
++ * gpu-kernel-core15: the arrays are carved from one block sized from the surfaces of this execbuffer (the old 2 KB
++ * stack block when it fits, else one allocation before the lock), so no surface, dependency or replaced fence is
++ * ever skipped: core14 kept at most 64 surfaces, 64 deps and 128 drops, and a full drops[] kept the OLDER fence of
++ * a context as the dep.
++ * Bounds: syncs <= n; deps <= n * SLOTS (one per visited slot); drops <= n * SLOTS (phase A: one per visited slot,
++ * a signaled slot or a replaced older dep) + n (phase B).  Evicting the oldest live slot in phase B stays safe:
++ * this execbuffer's fence sig was just made to wait for that slot's fence (phase A), so waiting for sig covers it.
+  */
+ int
+ xg_surf_sync_exec_eb(struct drm_i915_gem_object **objs, unsigned int count,
+     struct i915_request *rq, struct dma_fence *sig)
+ {
+-	struct xg_surf_sync *syncs[XG_SURF_SYNC_MAX_EB];
+-	struct dma_fence *deps[XG_SURF_SYNC_MAX_DEPS];
+-	struct dma_fence *drops[XG_SURF_SYNC_MAX_DROPS];
++	void *stack[XG_SURF_SYNC_MAX_EB + XG_SURF_SYNC_MAX_DEPS + XG_SURF_SYNC_MAX_DROPS], *heap = NULL, **blk = stack;
++	const size_t per = 2 + 2 * XG_SURF_SYNC_SLOTS;	/* pointers per surface: sync, SLOTS deps, SLOTS + 1 drops */
++	struct xg_surf_sync **syncs;
++	struct dma_fence **deps, **drops;
+ 	unsigned int n_syncs = 0, n_deps = 0, n_drops = 0, i, j, k;
+ 	unsigned long flags;
+ 	int err = 0;
+ 
+ 	if (!READ_ONCE(xg_surf_sync_on) || objs == NULL || count == 0 || rq == NULL)
+ 		return 0;
++	if (count * per > ARRAY_SIZE(stack)) {
++		heap = kvmalloc_array(count, sizeof(void *) * per, I915_FENCE_GFP);
++		if (heap == NULL)
++			return -ENOMEM;
++		blk = heap;
++		atomic64_inc(&xg_surf_sync_big);
++	}
++	syncs = (struct xg_surf_sync **)blk;
++	deps = (struct dma_fence **)(blk + count);
++	drops = deps + (size_t)count * XG_SURF_SYNC_SLOTS;
+ 
+ 	/* Step 1: resolve unique xg_surf_sync nodes under short leaf spinlock */
+ 	spin_lock_irqsave(&xg_surfobj_ht_lock, flags);
+-	for (i = 0; i < count && n_syncs < XG_SURF_SYNC_MAX_EB; i++) {
++	for (i = 0; i < count; i++) {
+ 		struct drm_i915_gem_object *obj = objs[i];
+ 		struct xg_surfobj *so;
+ 		struct xg_surf_sync *sync = NULL;
+@@ -924,17 +964,24 @@
+ 				break;
+ 			}
+ 		}
+-		if (sync == NULL)
+-			continue;
+-		for (j = 0; j < n_syncs; j++)
+-			if (syncs[j] == sync)
+-				break;
+-		if (j == n_syncs)
++		if (sync != NULL)
+ 			syncs[n_syncs++] = sync;
+ 	}
+ 	spin_unlock_irqrestore(&xg_surfobj_ht_lock, flags);
+-	if (n_syncs == 0)
++	/* de-duplicate outside the irq-off lock (core15: n can be hundreds); the execbuffer holds the objects, so their
++	 * xg_surfobj and its sync node (refcounted per surfobj) live until it is done */
++	for (i = 0, k = 0; i < n_syncs; i++) {
++		for (j = 0; j < k; j++)
++			if (syncs[j] == syncs[i])
++				break;
++		if (j == k)
++			syncs[k++] = syncs[i];
++	}
++	n_syncs = k;
++	if (n_syncs == 0) {
++		kvfree(heap);
+ 		return 0;
++	}
+ 
+ 	atomic64_add(n_syncs, &xg_surf_sync_execs);
+ 
+@@ -950,12 +997,10 @@
+ 			if (f == NULL)
+ 				continue;
+ 			if (test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &f->flags)) {
+-				if (n_drops < XG_SURF_SYNC_MAX_DROPS) {
+-					drops[n_drops++] = f;
+-					s->slots[j].fence = NULL;
+-					s->slots[j].ctx = 0;
+-					s->slots[j].stamp = 0;
+-				}
++				drops[n_drops++] = f;
++				s->slots[j].fence = NULL;
++				s->slots[j].ctx = 0;
++				s->slots[j].stamp = 0;
+ 				atomic64_inc(&xg_surf_sync_signaled);
+ 				continue;
+ 			}
+@@ -968,14 +1013,14 @@
+ 				if (deps[k] == f)
+ 					break;
+ 				if (deps[k]->context == f->context) {
+-					if (dma_fence_is_later(f, deps[k]) && n_drops < XG_SURF_SYNC_MAX_DROPS) {
++					if (dma_fence_is_later(f, deps[k])) {
+ 						drops[n_drops++] = deps[k];
+ 						deps[k] = dma_fence_get(f);
+ 					}
+ 					break;
+ 				}
+ 			}
+-			if (k == n_deps && n_deps < XG_SURF_SYNC_MAX_DEPS)
++			if (k == n_deps)
+ 				deps[n_deps++] = dma_fence_get(f);
+ 		}
+ 	}
+@@ -1003,12 +1048,8 @@
+ 			if (slot < 0)
+ 				slot = empty >= 0 ? empty : oldest;
+ 			if (s->slots[slot].fence != sig) {
+-				if (s->slots[slot].fence != NULL) {
+-					if (n_drops < XG_SURF_SYNC_MAX_DROPS)
+-						drops[n_drops++] = s->slots[slot].fence;
+-					else
+-						continue; /* avoid leaking old fence if drops[] full */
+-				}
++				if (s->slots[slot].fence != NULL)
++					drops[n_drops++] = s->slots[slot].fence;
+ 				s->slots[slot].fence = dma_fence_get(sig);
+ 				s->slots[slot].ctx = sig->context;
+ 				s->slots[slot].stamp = ++s->next_stamp;
+@@ -1043,6 +1084,7 @@
+ 		}
+ 		dma_fence_put(deps[i]);
+ 	}
++	kvfree(heap);
+ 	return err;
+ }
+ 
+--- a/gpu/xkpi/src/i915/i915_gem_execbuffer.c
++++ b/gpu/xkpi/src/i915/i915_gem_execbuffer.c
+@@ -2336,13 +2336,50 @@
+ extern bool xg_is_surf_obj(const struct drm_i915_gem_object *obj);
+ extern int xg_surf_sync_exec_eb(struct drm_i915_gem_object **objs, unsigned int count,
+ 				struct i915_request *rq, struct dma_fence *sig);
++extern int xg_surf_sync_on;
++extern void xg_surf_sync_note(unsigned int seen, unsigned int dropped);
++
++/*
++ * gpu-kernel-core15: every IOSurface object of the execbuffer takes part in the cross-process fence (xg_i915_map.c).
++ * ANV puts every memory object of the device into every execbuffer (avg ~110, up to 2044 objects here), so a
++ * WindowServer composite can carry far more than 64 IOSurface imports; core14 kept only the first 64 it met (the
++ * others got no wait and published nothing).  debug.xegfx_surf_sync: 2 = all (default), 1 = core14's 64, 0 = off.
++ */
++static int xg_surf_sync_eb(struct i915_execbuffer *eb, unsigned int count,
++			   struct i915_request *rq, struct dma_fence *sig)
++{
++	struct drm_i915_gem_object *stack[64], **objs = stack;
++	const int mode = READ_ONCE(xg_surf_sync_on);
++	unsigned int n = 0, k = 0, cap, i;
++	int err;
++
++	if (mode <= 0)
++		return 0;
++	for (i = 0; i < count; i++)
++		if (xg_is_surf_obj(eb->vma[i].vma->obj))
++			n++;
++	if (n == 0)
++		return 0;
++	cap = mode == 1 ? ARRAY_SIZE(stack) : n;
++	if (cap > ARRAY_SIZE(stack)) {
++		objs = kvmalloc_array(cap, sizeof(*objs), I915_FENCE_GFP);
++		if (objs == NULL)
++			return -ENOMEM;
++	}
++	for (i = count; i-- > 0 && k < cap;)	/* core14's order: last object first */
++		if (xg_is_surf_obj(eb->vma[i].vma->obj))
++			objs[k++] = eb->vma[i].vma->obj;
++	xg_surf_sync_note(n, n - k);
++	err = xg_surf_sync_exec_eb(objs, k, rq, sig);
++	if (objs != stack)
++		kvfree(objs);
++	return err;
++}
+ 
+ static int eb_move_to_gpu(struct i915_execbuffer *eb)
+ {
+ 	const unsigned int count = eb->buffer_count;
+ 	unsigned int i = count;
+-	struct drm_i915_gem_object *surf_objs[64];
+-	unsigned int n_surf = 0;
+ 	int err = 0, j;
+ 	const u64 xg_t = xg_eb_t();
+ 
+@@ -2387,9 +2424,6 @@
+ 			atomic64_add(obj->base.size, &xg_eb_clflush_bytes);
+ 		}
+ 
+-		if (xg_is_surf_obj(obj) && n_surf < 64)
+-			surf_objs[n_surf++] = obj;
+-
+ 		/* We only need to await on the first request */
+ 		if (err == 0 && !(flags & EXEC_OBJECT_ASYNC)) {
+ 			err = i915_request_await_object
+@@ -2413,12 +2447,12 @@
+ 		}
+ 	}
+ 
+-	if (err == 0 && n_surf > 0) {
++	if (err == 0) {
+ 		struct i915_request *first_rq = eb_find_first_request_added(eb);
+ 		struct dma_fence *sig = eb->composite_fence ?
+ 			eb->composite_fence : &first_rq->fence;
+ 
+-		err = xg_surf_sync_exec_eb(surf_objs, n_surf, first_rq, sig);
++		err = xg_surf_sync_eb(eb, count, first_rq, sig);
+ 	}
+ 
+ #ifdef CONFIG_MMU_NOTIFIER
+--- a/gpu/xkpi/src/i915/i915_gem_pages.c
++++ b/gpu/xkpi/src/i915/i915_gem_pages.c
+@@ -95,11 +95,24 @@
+ 		atomic_set(&obj->mm.shrink_pin, 0);
+ 		spin_unlock_irqrestore(&i915->mm.obj_lock, flags);
+ 	}
++}
++
++/* gpu-kernel-core15: shmem get_pages calls, pages and time (debug.xegfx_shmem_t, shim xg_kext.cpp) */
++static atomic64_t xg_gp_n, xg_gp_pages, xg_gp_ns;
++void xg_gp_stats(unsigned long long out[3]);
++void
++xg_gp_stats(unsigned long long out[3])
++{
++	out[0] = atomic64_read(&xg_gp_n);
++	out[1] = atomic64_read(&xg_gp_pages);
++	out[2] = atomic64_read(&xg_gp_ns);
+ }
+ 
+ int ____i915_gem_object_get_pages(struct drm_i915_gem_object *obj)
+ {
+ 	struct drm_i915_private *i915 = to_i915(obj->base.dev);
++	const bool shmem = obj->ops == &i915_gem_shmem_ops;
++	u64 t0 = 0;
+ 	int err;
+ 
+ 	assert_object_held_shared(obj);
+@@ -110,8 +123,15 @@
+ 		return -EFAULT;
+ 	}
+ 
++	if (shmem)
++		t0 = ktime_get_ns();
+ 	err = obj->ops->get_pages(obj);
+ 	GEM_BUG_ON(!err && !i915_gem_object_has_pages(obj));
++	if (shmem && err == 0) {
++		atomic64_inc(&xg_gp_n);
++		atomic64_add(obj->base.size >> PAGE_SHIFT, &xg_gp_pages);
++		atomic64_add(ktime_get_ns() - t0, &xg_gp_ns);
++	}
+ 
+ 	return err;
+ }
+--- a/gpu/xegfx/shim/src/fbsd/xg_vm.c
++++ b/gpu/xegfx/shim/src/fbsd/xg_vm.c
+@@ -650,7 +650,7 @@
+ /* one contiguous IOKit allocation, checked against FreeBSD's low/high/boundary limits */
+ static struct xg_vm_run *
+ xg_vm_run_alloc(u_long npages, vm_paddr_t low, vm_paddr_t high, u_long alignment, vm_paddr_t boundary,
+-    vm_memattr_t ma, int kind, void **kvap)
++    vm_memattr_t ma, int kind, void **kvap, unsigned long long *iokit_t)
+ {
+ 	struct xg_vm_run *r;
+ 	struct xg_vm_kmap *pk = NULL;
+@@ -664,8 +664,12 @@
+ 		return (NULL);
+ 	if ((r = xg_vm_run_new(npages, kind)) == NULL)
+ 		return (NULL);
++	if (iokit_t != NULL)
++		*iokit_t -= mach_absolute_time();
+ 	r->xm = xg_vm_x_alloc(size, xg_vm_physmask(high, alignment), kind == XG_RUN_KMEM ? xg_vm_cache(ma) :
+ 	    XG_VM_CACHE_DEFAULT, &kva, &pa);
++	if (iokit_t != NULL)
++		*iokit_t += mach_absolute_time();
+ 	if (r->xm == NULL)
+ 		goto fail;
+ 	if (pa < low || pa + size - 1 > high || (alignment > 1 && (pa & (alignment - 1)) != 0) ||
+@@ -752,7 +756,7 @@
+ 
+ 	for (;;) {
+ 		r = xg_vm_run_alloc(npages, low, high, MAX(alignment, PAGE_SIZE), boundary, memattr, XG_RUN_PAGES,
+-		    NULL);
++		    NULL, NULL);
+ 		if (r != NULL)
+ 			break;
+ 		if ((req & (VM_ALLOC_WAITOK | VM_ALLOC_WAITFAIL)) == 0)
+@@ -1199,6 +1203,18 @@
+  */
+ int xg_vm_shmem_run = 16;	/* pages per run (64 KB); 0 or 1 = one IOKit allocation per page */
+ volatile unsigned long long xg_vm_srun_runs, xg_vm_srun_pages, xg_vm_srun_fallbacks, xg_vm_srun_backoffs;
++/*
++ * gpu-kernel-core15: where a fresh shmem page's time goes, read by debug.xegfx_shmem_t (xg_kext.cpp); mach_absolute_time
++ * units = ns on x86.  grab: every vm_page_grab_valid() on a swap object (the per-page call of i915's shmem get_pages,
++ * run allocation included); iokit: xg_vm_x_alloc (IOBufferMemoryDescriptor, contiguous) of shmem runs, failed tries
++ * included; setup: the rest of xg_vm_run_alloc (run record, page records, run/kmap tries); zero: the run memset;
++ * insert: the run's pages into the object.  debug.xegfx_shmem_zcheck=1 (diagnostic, default 0): before the memset,
++ * look at the run as IOKit returned it and count runs that were not already all zero (dirty 0 over many runs = XNU
++ * zero-fills these buffers itself, so the memset is a second zeroing).
++ */
++volatile unsigned long long xg_sp_grab_n, xg_sp_grab_t, xg_sp_iokit_t, xg_sp_setup_t, xg_sp_zero_t, xg_sp_ins_t;
++volatile unsigned long long xg_sp_zc_runs, xg_sp_zc_dirty, xg_sp_zc_t;
++int xg_vm_shmem_zcheck;
+ static volatile unsigned long long xg_vm_srun_until;	/* mach_absolute_time: no runs before this */
+ #define	XG_VM_SRUN_SLOW	20000000ull	/* mach_absolute_time units are ns on x86 */
+ #define	XG_VM_SRUN_COOL	60000000000ull
+@@ -1208,7 +1224,7 @@
+ {
+ 	struct xg_vm_run *r = NULL;
+ 	u_long max = (u_long)MAX(xg_vm_shmem_run, 0), hole, i, used;
+-	unsigned long long t0, t1;
++	unsigned long long t0, t1, iokit;
+ 	vm_page_t m;
+ 
+ 	if (max < 2 || (object->flags & OBJ_SWAP) == 0 || object->memattr != VM_MEMATTR_DEFAULT ||
+@@ -1220,20 +1236,38 @@
+ 	if (hole < 2)
+ 		return (xg_vm_alloc_obj(object, pindex, req, pages));
+ 	t0 = mach_absolute_time();
++	iokit = 0;
+ 	for (; hole >= 2; hole >>= 1) {
+-		r = xg_vm_run_alloc(hole, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0, VM_MEMATTR_DEFAULT, XG_RUN_PAGES, NULL);
++		r = xg_vm_run_alloc(hole, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0, VM_MEMATTR_DEFAULT, XG_RUN_PAGES, NULL, &iokit);
+ 		if (r != NULL)
+ 			break;
+ 		atomic_add_64(&xg_vm_srun_fallbacks, 1);
+ 	}
+ 	t1 = mach_absolute_time();
++	atomic_add_64(&xg_sp_iokit_t, iokit);
++	atomic_add_64(&xg_sp_setup_t, t1 - t0 - iokit);
+ 	if (r == NULL || t1 - t0 > XG_VM_SRUN_SLOW) {
+ 		xg_vm_srun_until = t1 + XG_VM_SRUN_COOL;
+ 		atomic_add_64(&xg_vm_srun_backoffs, 1);
+ 	}
+ 	if (r == NULL)
+ 		return (xg_vm_alloc_obj(object, pindex, req, pages));
++	if (xg_vm_shmem_zcheck) {
++		const uint64_t *w = (const uint64_t *)r->kva, *e = w + ptoa(hole) / sizeof(*w);
++		uint64_t acc = 0;
++
++		t0 = mach_absolute_time();
++		while (w < e)
++			acc |= *w++;
++		atomic_add_64(&xg_sp_zc_runs, 1);
++		if (acc != 0)
++			atomic_add_64(&xg_sp_zc_dirty, 1);
++		atomic_add_64(&xg_sp_zc_t, mach_absolute_time() - t0);
++	}
++	t0 = mach_absolute_time();
+ 	memset(r->kva, 0, ptoa(hole));
++	t1 = mach_absolute_time();
++	atomic_add_64(&xg_sp_zero_t, t1 - t0);
+ 	for (used = 0; used < hole; used++) {
+ 		m = &r->pages[used];
+ 		m->flags |= PG_ZERO;
+@@ -1245,6 +1279,7 @@
+ 			break;
+ 		}
+ 	}
++	atomic_add_64(&xg_sp_ins_t, mach_absolute_time() - t1);
+ 	for (i = used; i < hole; i++)
+ 		xg_vm_page_release(&r->pages[i]);	/* never inserted: drops the run's live count */
+ 	if (pages != NULL)
+@@ -1262,8 +1297,25 @@
+ }
+ 
+ /* swap objects have no backing store here, so a missing page is a zero-filled one (vm_page_zero_invalid) */
++static int xg_vm_grab_valid(vm_page_t *mp, vm_object_t object, vm_pindex_t pindex, int allocflags);
++
+ int
+ vm_page_grab_valid(vm_page_t *mp, vm_object_t object, vm_pindex_t pindex, int allocflags)
++{
++	unsigned long long t0;
++	int rv;
++
++	if ((object->flags & OBJ_SWAP) == 0)
++		return (xg_vm_grab_valid(mp, object, pindex, allocflags));
++	t0 = mach_absolute_time();
++	rv = xg_vm_grab_valid(mp, object, pindex, allocflags);
++	atomic_add_64(&xg_sp_grab_t, mach_absolute_time() - t0);
++	atomic_add_64(&xg_sp_grab_n, 1);
++	return (rv);
++}
++
++static int
++xg_vm_grab_valid(vm_page_t *mp, vm_object_t object, vm_pindex_t pindex, int allocflags)
+ {
+ 	struct pctrie_iter pages;
+ 	vm_page_t m;
+@@ -1589,7 +1641,7 @@
+ 	if (size == 0 || (k = malloc(sizeof(*k), M_XGVM, M_NOWAIT | M_ZERO)) == NULL)
+ 		return (NULL);
+ 	r = xg_vm_run_alloc(atop(size), low, high, MAX(alignment, PAGE_SIZE), boundary, memattr, XG_RUN_KMEM,
+-	    &kva);
++	    &kva, NULL);
+ 	if (r == NULL) {
+ 		free(k, M_XGVM);
+ 		return (NULL);
+--- a/gpu/xegfx/shim/src/fbsd/xg_lock.c
++++ b/gpu/xegfx/shim/src/fbsd/xg_lock.c
+@@ -815,10 +815,31 @@
+ 	return (e == 0 ? EWOULDBLOCK : e);
+ }
+ 
++/*
++ * gpu-kernel-core15: LinuxKPI's cond_resched() (and sched_yield()) land here.  Linux's cond_resched() only yields when
++ * the scheduler already asked for it (need_resched); FreeBSD's yields always, and thread_block(NULL) on XNU is a full
++ * pass through the scheduler (and a switch whenever another thread is runnable here) - for EVERY 4 KB page of i915's
++ * shmem get_pages loop (i915_gem_shmem.c shmem_sg_alloc_table), inside the execbuffer of the submitting thread.  XNU
++ * preempts kernel threads by itself whenever preemption is enabled, which is everywhere cond_resched() may be called
++ * (it may sleep), so the voluntary yield adds nothing but its cost.  debug.xegfx_cond_resched: 0 = return (default),
++ * 1 = thread_block(NULL) as before.  yield()/kern_yield() (explicit yields in wait loops) are unchanged.
++ */
++int xg_cond_resched;
++volatile unsigned long long xg_yield_n, xg_yield_skipped, xg_yield_t;
++
+ void
+ sched_relinquish(struct thread *td)
+ {
++	unsigned long long t0;
++
++	if (atomic_load_int(&xg_cond_resched) == 0) {
++		atomic_add_64(&xg_yield_skipped, 1);
++		return;
++	}
++	t0 = mach_absolute_time();
+ 	thread_block(NULL);
++	atomic_add_64(&xg_yield_t, mach_absolute_time() - t0);
++	atomic_add_64(&xg_yield_n, 1);
+ }
+ 
+ /* callouts take and drop their associated lock through these */
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -1929,10 +1929,18 @@
+     "shmem GEM pages allocated per contiguous IOKit run (default 16; 0 = one allocation per page, the old path)");
+ extern "C" unsigned long long xg_surf_imports, xg_surf_pages, xg_surf_ns, xg_surf_ranges, xg_surf_frees, xg_surf_live,
+     xg_surf_fail;
++/* gpu-kernel-core15: IOSurface implicit-sync mode and counters (xkpi xg_i915_map.c, i915_gem_execbuffer.c) */
++extern "C" int xg_surf_sync_on;
++extern "C" void xg_surf_sync_stats(unsigned long long *nodes, unsigned long long *execs, unsigned long long *waits,
++    unsigned long long *signaled, unsigned long long *same, unsigned long long *errs);
++extern "C" void xg_surf_sync_stats2(unsigned long long *ebs, unsigned long long *big, unsigned long long *dropped,
++    unsigned int *max);
++SYSCTL_INT(_debug, OID_AUTO, xegfx_surf_sync, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_surf_sync_on, 0,
++    "IOSurface cross-process GPU fence: 2 = every IOSurface of an execbuffer (core15), 1 = first 64 (core14), 0 = off");
+ static int
+ xegfx_uhold_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
+-	char buf[900];
++	char buf[1400];
+ 	uint64_t tot = 0, runs = 0, prep = 0, phys = 0, mx = 0, unw = 0;
+ 	absolutetime_to_nanoseconds(xg_uhold_t_total, &tot); absolutetime_to_nanoseconds(xg_uhold_t_runs, &runs);
+ 	absolutetime_to_nanoseconds(xg_uhold_t_prepare, &prep); absolutetime_to_nanoseconds(xg_uhold_t_physseg, &phys);
+@@ -1952,11 +1960,59 @@
+ 	if (n > 0 && n < (int)sizeof buf)
+ 		n += snprintf(buf + n, sizeof buf - (size_t)n, "\nshmem runs: max %d, runs %llu, pages %llu, fallbacks %llu, backoffs %llu",
+ 		    xg_vm_shmem_run, xg_vm_srun_runs, xg_vm_srun_pages, xg_vm_srun_fallbacks, xg_vm_srun_backoffs);
++	if (n > 0 && n < (int)sizeof buf) {
++		unsigned long long nodes, execs, waits, sig, same, errs, ebs, big, dropped;
++		unsigned int mx;
++
++		xg_surf_sync_stats(&nodes, &execs, &waits, &sig, &same, &errs);
++		xg_surf_sync_stats2(&ebs, &big, &dropped, &mx);
++		n += snprintf(buf + n, sizeof buf - (size_t)n,
++		    "\nsurf sync: mode %d, execbufs %llu (max %u surfaces, %llu large, %llu surfaces left out), nodes %llu, "
++		    "surface-execs %llu, waits %llu, signaled %llu, same-ctx %llu, errors %llu",
++		    xg_surf_sync_on, ebs, mx, big, dropped, nodes, execs, waits, sig, same, errs);
++	}
+ 	return SYSCTL_OUT(req, buf, (size_t)n + 1);
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xegfx_uhold, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+     xegfx_uhold_sysctl, "A", "userptr page holds: count, pages and time per phase (prepare, physseg, runs, unwire)");
+ 
++/* gpu-kernel-core15: fresh shmem pages, stage by stage (fbsd/xg_vm.c, fbsd/xg_lock.c, xkpi i915_gem_pages.c) */
++extern "C" volatile unsigned long long xg_sp_grab_n, xg_sp_grab_t, xg_sp_iokit_t, xg_sp_setup_t, xg_sp_zero_t, xg_sp_ins_t,
++    xg_sp_zc_runs, xg_sp_zc_dirty, xg_sp_zc_t, xg_yield_n, xg_yield_skipped, xg_yield_t;
++extern "C" int xg_vm_shmem_zcheck, xg_cond_resched;
++extern "C" void xg_gp_stats(unsigned long long out[3]);
++SYSCTL_INT(_debug, OID_AUTO, xegfx_cond_resched, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_cond_resched, 0,
++    "LinuxKPI cond_resched(): 0 = no voluntary thread_block (XNU preempts kernel threads itself; core15), 1 = thread_block(NULL) every call (core14)");
++SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_zcheck, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_shmem_zcheck, 0,
++    "diagnostic: 1 = check whether IOKit already zero-filled each new shmem run before it is zeroed (counted in debug.xegfx_shmem_t)");
++static int
++xegfx_shmem_t_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++	char buf[1000];
++	unsigned long long gp[3];
++
++	xg_gp_stats(gp);
++	const unsigned long long sp = xg_vm_srun_pages ? xg_vm_srun_pages : 1, gpp = gp[1] ? gp[1] : 1;
++	const unsigned long long gn = xg_sp_grab_n ? xg_sp_grab_n : 1;
++	int n = snprintf(buf, sizeof buf,
++	    "get_pages %llu objects, %llu pages, %llu us (%llu ns/page)\n"
++	    "grab %llu pages, %llu us (%llu ns/page, run allocation included)\n"
++	    "runs %llu (%llu pages): iokit %llu us (%llu ns/page), setup %llu us (%llu ns/page), zero %llu us (%llu ns/page), "
++	    "insert %llu us (%llu ns/page)\n"
++	    "cond_resched: %llu yields (%llu us, mode %d), %llu skipped\n"
++	    "zero check (mode %d): %llu runs, %llu not already zero, %llu us",
++	    gp[0], gp[1], gp[2] / 1000, gp[2] / gpp, xg_sp_grab_n, xg_sp_grab_t / 1000, xg_sp_grab_t / gn,
++	    xg_vm_srun_runs, xg_vm_srun_pages, xg_sp_iokit_t / 1000, xg_sp_iokit_t / sp, xg_sp_setup_t / 1000,
++	    xg_sp_setup_t / sp, xg_sp_zero_t / 1000, xg_sp_zero_t / sp, xg_sp_ins_t / 1000, xg_sp_ins_t / sp,
++	    xg_yield_n, xg_yield_t / 1000, xg_cond_resched, xg_yield_skipped, xg_vm_shmem_zcheck, xg_sp_zc_runs,
++	    xg_sp_zc_dirty, xg_sp_zc_t / 1000);
++	return SYSCTL_OUT(req, buf, (size_t)n + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, xegfx_shmem_t, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
++    xegfx_shmem_t_sysctl, "A", "fresh shmem pages: time per stage (get_pages, grab, IOKit, setup, zero, insert, cond_resched)");
++static char xg_build_id[] = "core15 gpu-kernel-core15-20261219 (core14 e0bd6aaf + 61 surf-sync-all + 62 shmem-stage-timing/cond_resched)";
++SYSCTL_STRING(_debug, OID_AUTO, xegfx_build, CTLFLAG_RD | CTLFLAG_LOCKED, xg_build_id, sizeof(xg_build_id), "XeGfx core build");
++
+ /* §32.16: per-request queued->ready->done time, WindowServer vs the rest (i915_gem_execbuffer.c overlay) */
+ extern "C" int xg_rq_stats_text(char *out, int max);
+ static int
+@@ -2051,6 +2107,11 @@
+ 	&sysctl__debug_xegfx_rq,
+ 	&sysctl__debug_xegfx_uhold,
+ 	&sysctl__debug_xegfx_shmem_run,
++	&sysctl__debug_xegfx_surf_sync,
++	&sysctl__debug_xegfx_cond_resched,
++	&sysctl__debug_xegfx_shmem_zcheck,
++	&sysctl__debug_xegfx_shmem_t,
++	&sysctl__debug_xegfx_build,
+ 	&sysctl__debug_xegfx_gt,
+ 	&sysctl__debug_xegfx_gt_act,
+ 	&sysctl__debug_xegfx_gt_min,
+--- a/gpu/xegfx/kext/Info.plist
++++ b/gpu/xegfx/kext/Info.plist
+@@ -13,9 +13,9 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>0.0.44</string>
++	<string>0.0.45</string>
+ 	<key>CFBundleVersion</key>
+-	<string>0.0.44</string>
++	<string>0.0.45</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>XeGfxResident</key>

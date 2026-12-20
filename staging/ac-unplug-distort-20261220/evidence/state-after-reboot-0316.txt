@@ -1,0 +1,7 @@
+X13 on: bound 1000 ms (mark_ms 200), finished after mark_ms and armed complete 0, expired (armed anyway) 1, dropped under X11 0, longest wait 1001156 us, last off reason -
+X11 adaptive (engaged): shadow frames 0, early signals 0, copy last 0 us max 0 us avg 0 us, latch fails 0, fallbacks hold 1461 size 0 tiled/ccs 11603 stride 0 alloc 0 map 0 layout 0 slot 0, live shadow -1, shadow bytes 0, last off reason -; X12 on: copied ahead 0, latch wait last 0 us max 0 us, pending -1
+page-offs 34 (avg 2454 us, max 13063 us), timed out 1, no service 0, for scan-out 25, attached 56, detached 54, refused while locked 20
+  id   current pageoffs timeouts flips
+   11       1        0        0     0
+   16       0        1        0     1
+

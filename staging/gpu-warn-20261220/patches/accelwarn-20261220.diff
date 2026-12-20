@@ -1,0 +1,109 @@
+diff -ru ac-unplug-distort-20261220/x14-build/tree/kexts/NVRM/accel/iofam/IOAccelLegacySurface.h gpu-warn-20261220/accel/tree/kexts/NVRM/accel/iofam/IOAccelLegacySurface.h
+--- ac-unplug-distort-20261220/x14-build/tree/kexts/NVRM/accel/iofam/IOAccelLegacySurface.h	2026-12-15 01:46:25
++++ gpu-warn-20261220/accel/tree/kexts/NVRM/accel/iofam/IOAccelLegacySurface.h	2026-12-20 16:54:06
+@@ -18,6 +18,8 @@
+     virtual void submitUpdate(unsigned int, IOAccelBounds*, unsigned int);
+     virtual void pickPresentType(unsigned int);
+     virtual void _pure335() = 0;
++    // the family overrides IOAccelSurface::set_id_mode here (it rejects kIOAccelSurfaceModeSurface2); declared so NVSurface can call it
++    virtual IOReturn set_id_mode(unsigned int, unsigned int);
+ private:
+     uint8_t _opaque[kIOAccelLegacySurfaceSize - sizeof(IOAccelSurface)];
+ };
+diff -ru ac-unplug-distort-20261220/x14-build/tree/kexts/NVRM/accel/iofam/IOAccelResource2.h gpu-warn-20261220/accel/tree/kexts/NVRM/accel/iofam/IOAccelResource2.h
+--- ac-unplug-distort-20261220/x14-build/tree/kexts/NVRM/accel/iofam/IOAccelResource2.h	2026-12-15 01:46:25
++++ gpu-warn-20261220/accel/tree/kexts/NVRM/accel/iofam/IOAccelResource2.h	2026-12-20 16:54:06
+@@ -55,6 +55,7 @@
+     virtual void pageoffIfNeeded(unsigned int, unsigned int);
+     virtual void pageonIfNeeded();
+     virtual void gartEvent();
++    void unlock_vidmem(task_t);   // non-virtual: drops the lock_vidmem() mapping for that task (+0x178 for kernel_task)
+ private:
+     uint8_t _opaque[kIOAccelResource2Size - sizeof(OSObject)];
+ };
+diff -ru ac-unplug-distort-20261220/x14-build/tree/kexts/NVRM/accel/iofam/IOAccelSurface.h gpu-warn-20261220/accel/tree/kexts/NVRM/accel/iofam/IOAccelSurface.h
+--- ac-unplug-distort-20261220/x14-build/tree/kexts/NVRM/accel/iofam/IOAccelSurface.h	2026-12-15 01:46:25
++++ gpu-warn-20261220/accel/tree/kexts/NVRM/accel/iofam/IOAccelSurface.h	2026-12-20 16:54:06
+@@ -32,7 +32,7 @@
+     virtual void set_scaling(unsigned int, IOAccelSurfaceScaling*);
+     virtual void add_context_to_list(IOAccelContext2*);
+     virtual void remove_context_from_list(IOAccelContext2*);
+-    virtual void set_id_mode(unsigned int, unsigned int);
++    virtual IOReturn set_id_mode(unsigned int, unsigned int);
+     virtual void set_shape(eIOAccelSurfaceShapeBits, unsigned int, IOAccelDeviceRegion*, unsigned long long);
+     virtual void set_shape_backing_length_ext(eIOAccelSurfaceShapeBits, unsigned int, unsigned long long, unsigned int, unsigned long long, IOAccelDeviceRegion*, unsigned long long);
+     virtual void surface_lock_options(eLockType, unsigned int, IOAccelSurfaceInformation*, unsigned long long);
+diff -ru ac-unplug-distort-20261220/x14-build/tree/kexts/NVRM/accel/nvaccel_stubs.h gpu-warn-20261220/accel/tree/kexts/NVRM/accel/nvaccel_stubs.h
+--- ac-unplug-distort-20261220/x14-build/tree/kexts/NVRM/accel/nvaccel_stubs.h	2026-12-15 01:46:25
++++ gpu-warn-20261220/accel/tree/kexts/NVRM/accel/nvaccel_stubs.h	2026-12-20 16:54:06
+@@ -142,6 +142,7 @@
+                 ALOG("   surf+0x%04x: %016llx %016llx", 0x1160 + o, qq[o / 8], qq[o / 8 + 1]);
+         }
+     }
++    IOReturn set_id_mode(unsigned int a0, unsigned int a1) APPLE_KEXT_OVERRIDE;
+     uint32_t getDirtyBufferBitsFromPrivateModeBits(unsigned long long a0) APPLE_KEXT_OVERRIDE { ALOG("NVSurface::getDirtyBufferBitsFromPrivateModeBits(0x%llx)", (unsigned long long)a0); return 0; }
+ };
+ OSDefineMetaClassAndStructors(NVSurface, IOAccelLegacySurface)
+diff -ru ac-unplug-distort-20261220/x14-build/tree/kexts/NVRM/accel/nvrm-accel.cpp gpu-warn-20261220/accel/tree/kexts/NVRM/accel/nvrm-accel.cpp
+--- ac-unplug-distort-20261220/x14-build/tree/kexts/NVRM/accel/nvrm-accel.cpp	2026-12-20 03:24:48
++++ gpu-warn-20261220/accel/tree/kexts/NVRM/accel/nvrm-accel.cpp	2026-12-20 16:55:08
+@@ -2173,14 +2173,37 @@
+ 
+ static void nvSVForgetResource(NVResource *resource);
+ 
++// accelwarn-20261220: the family's lock_vidmem(kernel_task) keeps its IOMemoryMap at +0x178 and unlock_vidmem() drops it.  A
++// resource freed with that map still there makes IOAccelResource2::free() log "still locked by kernel. memory might leak"
++// and leaks the map together with the aperture descriptor it retains (so the fApDesc release below frees nothing).
++static SInt64 gCntResKUnlock;
++
+ void NVResource::free()
+ {
+     nvSVForgetResource(this);
++    if (*(void *volatile *)((unsigned char *)this + 0x178)) {
++        if (OSAddAtomic64(1, &gCntResKUnlock) < 4)
++            ALOG("accelwarn-20261220: NVResource::free(%p): kernel mapping at +0x178 still held -- unlock_vidmem(kernel_task) before the family free", this);
++        unlock_vidmem(kernel_task);
++    }
+     if (fApDesc) { fApDesc->release(); fApDesc = nullptr; }
+     OSAddAtomic64(1, &gCntResFree);
+     IOAccelResource2::free();
+ }
+ 
++// accelwarn-20261220: IOAccelLegacySurface::set_id_mode() rejects any mode bit in 0xff8073c0 ("Surface mode contains bad bits",
++// kIOReturnBadArgument, nothing applied).  Only the mode is logged here (first calls, with the bits that trip the check); the
++// call is forwarded unchanged, so behaviour is the stock one.
++IOReturn NVSurface::set_id_mode(unsigned int id, unsigned int mode)
++{
++    static volatile SInt32 said = 0;
++    const unsigned int bad = mode & 0xff8073c0u;
++    if (bad && OSIncrementAtomic(&said) < 8)
++        ALOG("accelwarn-20261220: NVSurface::set_id_mode(id 0x%x, mode 0x%x) -- bits 0x%x are illegal for the legacy surface (current mode 0x%x)",
++             id, mode, bad, *(const volatile uint32_t *)((const uint8_t *)this + 0x11B0));
++    return IOAccelLegacySurface::set_id_mode(id, mode);
++}
++
+ // 1 = a surface keeps its VRAM across the family's deallocPhysical/allocPhysical (see deallocPhysical).
+ static int gVmSticky = 1;
+ static SInt64 gCntVmParked, gCntVmUnparked, gCntVmParkReleased;
+@@ -4842,6 +4865,7 @@
+ NVACCEL_CNT(nvaccel_vm_park_released, gCntVmParkReleased, "kept VRAM released (resource freed or grown)");
+ NVACCEL_CNT(nvaccel_res_new,          gCntResNew,         "NVResource objects created");
+ NVACCEL_CNT(nvaccel_res_free,         gCntResFree,        "NVResource objects freed");
++NVACCEL_CNT(nvaccel_res_kunlock,      gCntResKUnlock,     "resources freed with the family's kernel mapping still held (dropped by NVResource::free)");
+ NVACCEL_CNT(nvaccel_map_commit,       gCntMapCommit,      "GPU page-table commits (MAP_MEMORY_DMA ok)");
+ NVACCEL_CNT(nvaccel_map_release,      gCntMapRelease,     "GPU page-table releases (UNMAP_ONLY)");
+ NVACCEL_CNT(nvaccel_map_free,         gCntMapFree,        "GPU VA ranges freed (nvAccelGpuVaFree)");
+diff -ru ac-unplug-distort-20261220/x14-build/tree/kexts/NVRM/accel/xe/Info.plist gpu-warn-20261220/accel/tree/kexts/NVRM/accel/xe/Info.plist
+--- ac-unplug-distort-20261220/x14-build/tree/kexts/NVRM/accel/xe/Info.plist	2026-12-20 03:24:48
++++ gpu-warn-20261220/accel/tree/kexts/NVRM/accel/xe/Info.plist	2026-12-20 16:55:25
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.26</string>
+-	<key>CFBundleVersion</key><string>0.1.26</string>
++	<key>CFBundleShortVersionString</key><string>0.1.27</string>
++	<key>CFBundleVersion</key><string>0.1.27</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>

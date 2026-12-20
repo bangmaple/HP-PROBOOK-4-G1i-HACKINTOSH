@@ -1,0 +1,124 @@
+diff -ruN -x build -x *.o wifi-btcoex-20261220/ForbiddenItlwm/WCL/WCL.cpp wifi-btcoex2-20261220/ForbiddenItlwm/WCL/WCL.cpp
+--- wifi-btcoex-20261220/ForbiddenItlwm/WCL/WCL.cpp	2026-12-20 02:11:17
++++ wifi-btcoex2-20261220/ForbiddenItlwm/WCL/WCL.cpp	2026-12-20 02:55:55
+@@ -653,7 +653,8 @@
+     if (!bssMatches && wclHasHiddenSsid &&
+         AirportWCL::sameSsid(ic->ic_des_essid, ic->ic_des_esslen, wclHiddenSsid, wclHiddenSsidLength))
+         bssMatches = IEEE80211_ADDR_EQ(node->ni_bssid, wclHiddenBssid);
+-    if ((joinPending || assocNotified) && bssMatches) {
++    // wifi-btcoex2: the BSS's own beacons only; a foreign transmitter claiming its BSSID (addr3) gave macOS an 11a BSS.
++    if ((joinPending || assocNotified) && bssMatches && IEEE80211_ADDR_EQ(node->ni_macaddr, node->ni_bssid)) {
+         wclBssValid = messageSize <= sizeof(wclBssInfo);
+         if (wclBssValid) {
+             bzero(wclBssInfo, sizeof(wclBssInfo));
+@@ -1257,6 +1258,7 @@
+             // WCL polls BEACON_INFO to distinguish fresh reception from a stale BSS.
+             if (assocNotified && (joinPending || portAuthorized) &&
+                 IEEE80211_ADDR_EQ(beacon->node->ni_bssid, joinBSSID) &&
++                IEEE80211_ADDR_EQ(beacon->node->ni_macaddr, joinBSSID) &&   // wifi-btcoex2: not a foreign transmitter
+                 beacon->frame && beacon->frame_length >= 36 &&
+                 beacon->frame_length <= 0x800 &&
+                 (beacon->frame[0] & 0xfc) == IEEE80211_FC0_SUBTYPE_BEACON) {
+diff -ruN -x build -x *.o wifi-btcoex-20261220/include/ItlBandSteer.h wifi-btcoex2-20261220/include/ItlBandSteer.h
+--- wifi-btcoex-20261220/include/ItlBandSteer.h	2026-12-20 02:10:16
++++ wifi-btcoex2-20261220/include/ItlBandSteer.h	2026-12-20 02:55:42
+@@ -42,4 +42,19 @@
+     return candRssi * 100u / maxRssi >= thresholdPct + ITL_STEER_5GHZ_MARGIN_PCT;
+ }
+ 
++/* wifi-btcoex2: a join or roam candidate must be the BSS itself: its transmitter address equal to its BSSID. net80211
++ * keys a node by the transmitter (addr2) and copies the BSSID from addr3 of every beacon/probe response, so a foreign
++ * device that sends such frames with another BSS's BSSID in addr3 passes the pinned-BSSID check. On 12-20 02:37 a
++ * legacy 11a device (no HT/VHT, no WME) did that for the home node and was the stronger candidate: we associated
++ * through it at 54 Mbps OFDM without QoS. An infrastructure AP always sends with addr2 == addr3 (net80211 here builds
++ * no nodes for nontransmitted multiple-BSSID profiles). */
++static inline int itl_bss_ta_ok(const uint8_t *macaddr, const uint8_t *bssid)
++{
++    int i;
++    for (i = 0; i < 6; i++)
++        if (macaddr[i] != bssid[i])
++            return 0;
++    return 1;
++}
++
+ #endif
+diff -ruN -x build -x *.o wifi-btcoex-20261220/itl80211/openbsd/net80211/ieee80211_node.c wifi-btcoex2-20261220/itl80211/openbsd/net80211/ieee80211_node.c
+--- wifi-btcoex-20261220/itl80211/openbsd/net80211/ieee80211_node.c	2026-12-20 02:11:05
++++ wifi-btcoex2-20261220/itl80211/openbsd/net80211/ieee80211_node.c	2026-12-20 02:55:42
+@@ -82,6 +82,7 @@
+  * leave: old/new RSSI (dB above the noise floor scale of ni_rssi) and old/new channel. Read by ITLAudit. */
+ uint32_t itlRoamScans, itlRoamTriggers;
+ uint32_t itlBandChecks, itlBandSteers;   /* wifi-btcoex: 2.4 GHz band checks that stayed / left for 5 GHz */
++uint32_t itlForeignTaRefused;   /* wifi-btcoex2: candidates refused, transmitter != BSSID (otherwise eligible BSSID) */
+ int itlRoamLast[4];
+ #define ITL_ROAM_MARGIN_DB 8    /* new node must be this much stronger: no ping-pong between two nodes */
+ #define ITL_ROAM_FAIL_CAP  20   /* weak link: roam scan at least every 10.5 s (500 ms x (fail + 1)), not 180 s */
+@@ -1107,6 +1108,12 @@
+     if ((ic->ic_flags & IEEE80211_F_DESBSSID) &&
+         !IEEE80211_ADDR_EQ(ic->ic_des_bssid, ni->ni_bssid))
+         fail |= IEEE80211_NODE_ASSOCFAIL_BSSID;
++    /* wifi-btcoex2: only the BSS itself, not a foreign transmitter claiming its BSSID (include/ItlBandSteer.h). */
++    if (!itl_bss_ta_ok(ni->ni_macaddr, ni->ni_bssid)) {
++        if (!(fail & IEEE80211_NODE_ASSOCFAIL_BSSID) && ni->ni_esslen)
++            ++itlForeignTaRefused;
++        fail |= IEEE80211_NODE_ASSOCFAIL_BSSID;
++    }
+     
+     if (ic->ic_flags & IEEE80211_F_RSNON) {
+         /*
+diff -ruN -x build -x *.o wifi-btcoex-20261220/itlwm/hal_iwx/ItlIwx.cpp wifi-btcoex2-20261220/itlwm/hal_iwx/ItlIwx.cpp
+--- wifi-btcoex-20261220/itlwm/hal_iwx/ItlIwx.cpp	2026-12-20 02:14:24
++++ wifi-btcoex2-20261220/itlwm/hal_iwx/ItlIwx.cpp	2026-12-20 02:55:42
+@@ -1041,6 +1041,7 @@
+ #ifdef AIRPORT_WCL
+ extern uint32_t itlRoamScans, itlRoamTriggers;   // ieee80211_node.c
+ extern uint32_t itlBandChecks, itlBandSteers;   // ieee80211_node.c, wifi-btcoex
++extern uint32_t itlForeignTaRefused;   // ieee80211_node.c, wifi-btcoex2
+ extern int itlRoamLast[4];
+ #endif
+ static bool itlAuditSerialize(void *, void *, OSSerialize *serializer)
+@@ -1054,7 +1055,7 @@
+              "sleep-pg runs %u fails %u"
+ #ifdef AIRPORT_WCL
+              "; roam %d: roam scans %u, leaves for a stronger node %u (last: RSSI %d -> %d dB, ch %d -> %d)"
+-             ", 2.4 GHz band checks %u, leaves for 5 GHz %u"
++             ", 2.4 GHz band checks %u, leaves for 5 GHz %u, foreign-transmitter candidates refused %u"
+ #endif
+              "; demandwin %d: awdl0 frames %u, peer traffic registrations %u, periods %u, open ticks %u, now %d"
+              "; nekorx %d: filter %s (MAC sends %u, resends %u, router trips %u), phy releases %u restores %u "
+@@ -1076,7 +1077,7 @@
+              itlAuditSleepPgFails
+ #ifdef AIRPORT_WCL
+              , !!(itlAudit & kItlAuditRoam), itlRoamScans, itlRoamTriggers, itlRoamLast[0], itlRoamLast[1],
+-             itlRoamLast[2], itlRoamLast[3], itlBandChecks, itlBandSteers
++             itlRoamLast[2], itlRoamLast[3], itlBandChecks, itlBandSteers, itlForeignTaRefused
+ #endif
+              , !!(itlAudit & kItlAuditDemandWin), itlDemandCount[0], itlDemandCount[1], itlDemandStarts,
+              itlDemandOpenTicks, int(itlDemandOpen)
+diff -ruN -x build -x *.o wifi-btcoex-20261220/tests/band_steer.cpp wifi-btcoex2-20261220/tests/band_steer.cpp
+--- wifi-btcoex-20261220/tests/band_steer.cpp	2026-12-20 02:10:36
++++ wifi-btcoex2-20261220/tests/band_steer.cpp	2026-12-20 02:58:17
+@@ -20,6 +20,11 @@
+     assert(itl_steer_next_ms(0) == 240000u && itl_steer_next_ms(240000u) == 480000u);
+     assert(itl_steer_next_ms(960000u) == ITL_STEER_MAX_MS && itl_steer_next_ms(ITL_STEER_MAX_MS) == ITL_STEER_MAX_MS);
+     assert(itl_steer_arm_ms(5000000u) == ITL_STEER_MAX_MS);
++    // wifi-btcoex2: candidate must transmit as its own BSSID (12-20 02:37 foreign 11a transmitter case)
++    const uint8_t ap[6] = {0x02, 1, 2, 3, 4, 5}, other[6] = {0x02, 9, 9, 9, 9, 9}, lastByte[6] = {0x02, 1, 2, 3, 4, 6};
++    assert(itl_bss_ta_ok(ap, ap));
++    assert(!itl_bss_ta_ok(other, ap));
++    assert(!itl_bss_ta_ok(lastByte, ap));
+     puts("band_steer ok");
+     return 0;
+ }
+diff -ruN -x build -x *.o wifi-btcoex-20261220/tools/build.py wifi-btcoex2-20261220/tools/build.py
+--- wifi-btcoex-20261220/tools/build.py	2026-12-20 02:13:11
++++ wifi-btcoex2-20261220/tools/build.py	2026-12-20 02:55:42
+@@ -13,7 +13,7 @@
+ NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.0'
+ # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
+ TARGETS={
+-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-btcoex1',skip=('macOS15','macOS14','macOS13')),
++    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-btcoex2',skip=('macOS15','macOS14','macOS13')),
+     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.7.0-beta.4-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
+     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.7.0-beta.4-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),

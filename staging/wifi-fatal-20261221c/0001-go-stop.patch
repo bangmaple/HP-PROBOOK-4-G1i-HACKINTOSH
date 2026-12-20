@@ -1,0 +1,36 @@
+--- /Users/bangmaple/hackintosh/src/wifi-fatal-20261221b/itlwm/hal_iwx/ItlIwx.cpp	2026-12-21 01:31:39
++++ /Users/bangmaple/hackintosh/src/wifi-fatal-20261221c/itlwm/hal_iwx/ItlIwx.cpp	2026-12-21 01:44:22
+@@ -26054,6 +26054,21 @@
+                 memcpy(awdlGo49TemplAddr, awdlMldMacAddr[mac], 6);
+             }
+         }
++    }
++    if (mac == kAwdlCoexMacId && awdlMacType31 == IWX_FW_MAC_TYPE_GO && action == IWX_FW_CTXT_ACTION_MODIFY && !active) {
++        // 0.7.8: the payload of the GO link's deactivation (the command umac 0x20003215 follows), kept before it is sent.
++        // Words: action link mac phy | modify_mask active | cck ofdm slot prot qos | bi dtim flags | ibss_bssid nonzero
++        // | other links' phy (2,3) | handle session live/await | link2 active.
++        const bool ibss = memcmp(cmd.ibss_bssid_addr, "\0\0\0\0\0\0", 6) != 0;
++        itlWakeTrace("golink deact a%u l%u m%u p%u mask 0x%x act %u bi %u dtim %u fl 0x%x ibss %d",
++                     unsigned(le32toh(cmd.action)), unsigned(le32toh(cmd.link_id)), unsigned(le32toh(cmd.mac_id)),
++                     unsigned(le32toh(cmd.phy_id)), unsigned(le32toh(cmd.modify_mask)), unsigned(le32toh(cmd.active)),
++                     unsigned(le32toh(cmd.bi)), unsigned(le32toh(cmd.dtim_interval)), unsigned(le32toh(cmd.flags)), int(ibss));
++        itlWakeTrace("golink deact cck 0x%x ofdm 0x%x slot %u prot 0x%x qos 0x%x phy2 %d phy3 %d sp %d/%d l2 %d",
++                     unsigned(le32toh(cmd.cck_rates)), unsigned(le32toh(cmd.ofdm_rates)), unsigned(le32toh(cmd.short_slot)),
++                     unsigned(le32toh(cmd.protection_flags)), unsigned(le32toh(cmd.qos_flags)),
++                     awdlMldLinkPhy[2], awdlMldLinkPhy[3], int(awdlSchedSpActive), int(awdlSchedSpAwaitStart),
++                     int(itlNekoLinkActive[2]));
+     }
+     const int err = iwx_send_cmd_pdu(sc, iwx_cmd_id(IWX_LINK_CONFIG_CMD, IWX_MAC_CONF_GROUP, 0),
+                                      0, sizeof(cmd), &cmd);
+@@ -32275,6 +32290,11 @@
+             if (gen != sc->sc_generation)
+                 return 0;
+         }
++        // 0.7.8: iwl_mld_deactivate_link() cancels the link's session protection before it deactivates the link, and
++        // this path never did (the handle's session was only cancelled on the move path). Harmless when none is live.
++        (void)awdlSchedSpCancel(sc);
++        if (gen != sc->sc_generation)
++            return 0;
+         // Its station (and with it its queue) first, then the station's binding again, then the listener.
+         // The listener is unavailable from here on: no new TX or setup starts while these commands wait.
+         // A command can sleep in the gate. If the firmware restarted meanwhile, everything is gone already,

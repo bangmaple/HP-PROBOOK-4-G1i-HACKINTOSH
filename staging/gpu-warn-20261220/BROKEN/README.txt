@@ -1,0 +1,1 @@
+XeGfxAccel 0.1.27 (8941e0a5) = BROKEN: kernel panic at boot (unlock_vidmem <- NMXResource::free, CR2 0x100000000). Kernel-2026-12-20-171415/171609/171740.panic. Do not install. Root-cause rework in x15b/.

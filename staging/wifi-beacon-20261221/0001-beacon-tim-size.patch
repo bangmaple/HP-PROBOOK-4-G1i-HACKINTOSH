@@ -1,0 +1,24 @@
+--- a/itlwm/hal_iwx/ItlIwx.cpp	2026-12-21 00:17:07
++++ b/itlwm/hal_iwx/ItlIwx.cpp	2026-12-21 00:17:07
+@@ -25924,9 +25924,18 @@
+     cmd.flags = htole16(0);                                  // 6 Mbit/s OFDM (index 0)
+     cmd.link_id = htole32(link);
+     cmd.tim_idx = htole32(uint32_t(tim));
+-    cmd.tim_size = htole32(0);   // wifiperf5h: v13 = btwt_offset (iwlmld: offset of an S1G TWT IE, none = 0)
+-    return iwx_send_cmd_pdu(sc, IWX_BEACON_TEMPLATE_CMD, 0,   // legacy id, sent as LONG_GROUP narrow (as Linux)
+-                            uint16_t(32 + n), &cmd);
++    // 0.7.4: the word after tim_idx is tim_size (length byte of the TIM element, Linux iwl_mvm_mac_ctxt_set_tim) up to
++    // BEACON_TEMPLATE v13 and btwt_offset (offset of an S1G TWT IE, none = 0) only from v14 (fw/api/tx.h: "@tim_size: the
++    // length of the tim IE (version < 14)", "@btwt_offset: ... (version >= 14)"). wifiperf5h had read v13 as btwt_offset and
++    // sent 0, so this firmware (v13: bz-b0-gf-a0-92) was told its TIM was empty.
++    const uint8_t bver = iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_BEACON_TEMPLATE_CMD);
++    const bool btwtLayout = bver != IWX_FW_CMD_VER_UNKNOWN && bver >= 14;
++    cmd.tim_size = htole32(btwtLayout ? 0U : uint32_t(f[tim + 1]));
++    const int serr = iwx_send_cmd_pdu(sc, IWX_BEACON_TEMPLATE_CMD, 0,   // legacy id, sent as LONG_GROUP narrow (as Linux)
++                                      uint16_t(32 + n), &cmd);
++    itlWakeTrace("beacon tmpl v%u link %u ch %u byte_cnt %u tim %u/%u err %d", unsigned(bver), link, unsigned(channel),
++                 unsigned(n), unsigned(tim), unsigned(le32toh(cmd.tim_size)), serr);
++    return serr;
+ }
+ 
+ int ItlIwx::

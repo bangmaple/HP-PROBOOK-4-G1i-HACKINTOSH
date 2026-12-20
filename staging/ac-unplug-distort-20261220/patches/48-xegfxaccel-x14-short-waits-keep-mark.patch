@@ -1,0 +1,73 @@
+--- kexts/NVRM/accel/xe/Info.plist
++++ kexts/NVRM/accel/xe/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>XeGfxAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>0.1.25</string>
+-	<key>CFBundleVersion</key><string>0.1.25</string>
++	<key>CFBundleShortVersionString</key><string>0.1.26</string>
++	<key>CFBundleVersion</key><string>0.1.26</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>
+--- kexts/NVRM/accel/nvrm-accel.cpp
++++ kexts/NVRM/accel/nvrm-accel.cpp
+@@ -3116,9 +3116,6 @@
+         tile4 = nvXePlaneLayoutEnsure(2, ccs.ccsOff, ccs.ccsPitch);
+         if (tile4 != 2) { nvXeCcsGive(ccs.token); useCcs = false; OSAddAtomic64(1, &gCntXeCcsFail); }
+     }
+-#ifdef NMX_XEGFX
+-    if (!useCcs) nvXePoBeforeScan(s->getSurfaceID(), "flip");   // §36.12: the pages must hold the newest frame before they are scanned
+-#endif
+     const unsigned long long bytes = useCcs ? ccs.bytes : (unsigned long long)pitch * (unsigned long long)h;
+     if (bytes == 0 || bytes > 64ull * 1024 * 1024) { if (useCcs) nvXeCcsGive(ccs.token); return (false); }
+     // The reserved GGTT slots are a fixed window each (xg_flip_init sized them); mapping a larger surface into one
+@@ -3230,6 +3227,11 @@
+         }
+         gXeDeferIdleLastUs = idleUs; if (idleUs > gXeDeferIdleMaxUs) gXeDeferIdleMaxUs = idleUs;
+     }
++#ifdef NMX_XEGFX
++    // §36.12: the pages must hold the newest frame before they are scanned.  X14: after the composite wait above (it was
++    // before it, and its 100 ms wait dropped the mark that wait needed), as the X11 path does
++    if (!useCcs) nvXePoBeforeScan(s->getSurfaceID(), "flip");
++#endif
+     const uint32_t f0 = nvXeRd(NV_DISP_FRAME_COUNTER);
+     const uint32_t previousSurf = nvXeRd(NV_PLANE_SURF_A);
+     nvXeSurfWrite((uint32_t)gXeFlipGgtt[slot]);	/* the arming write (both halves when joined) */
+@@ -5055,7 +5057,16 @@
+     }
+     return ready;
+ }
+-static bool nvSurfWaitReady(unsigned int id) { return nvSurfWaitReadyEx(id, kSurfGpuWaitMs * 1000u, true); }
++/* X14 (accel 0.1.26, ac-unplug-distort-20261220): a 100 ms wait that gives up keeps the mark.  At the AC unplug of
++   12-20 01:28:02 every composite took 200-330 ms for 3.5 s; the 100 ms waits (a CPU lock's page-off, the flip's own
++   page-off, the copy paths) timed out and, being "final", erased the frame's pending mark: the flip that came next found
++   no mark and armed at once, X13 never saw the frame, and the page-off copied a half-drawn GPU copy into the pages --
++   which then stayed (the cache was no longer current) until the surface was drawn again.  Seen as "composite finished
++   281695 us after the flip stopped waiting" with no "arming anyway" (surfaces 284, 286).  Now only the flip's own wait
++   and nvSurfWaitComplete (bounded as X13) may drop a mark. */
++static bool nvSurfWaitReady(unsigned int id) { return nvSurfWaitReadyEx(id, kSurfGpuWaitMs * 1000u, false); }
++// X14: before pages are copied for a CPU lock or a scan-out the composite must be complete: wait as long as the flip may
++static bool nvSurfWaitComplete(unsigned int id) { return nvSurfWaitReadyEx(id, (unsigned int)nvXeMarkCapUs(), true); }
+ SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfGpuOn, 0, "1 = WindowServer swaps wait for GPU completion here (same value as nvaccel_surface_gpu_on)");
+ SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu_on, CTLFLAG_RW | CTLFLAG_LOCKED, &gSurfGpuOn, 0, "0 = WindowServer waits for its own composites again (the plugin re-asks every second)");
+ NVACCEL_CNT(nvaccel_surface_gpu_marks,    gCntSurfMarks,    "pending/ready marks from WindowServer");
+@@ -5934,7 +5945,7 @@
+     const unsigned int id = e->id;
+     IOLockUnlock(gXePoLock);
+     const uint64_t t0 = mach_absolute_time();
+-    (void)nvSurfWaitReady(id);   // the composites already committed on it
++    (void)nvSurfWaitComplete(id);   // the composites already committed on it (X14: up to x13_ms, not 100 ms)
+     IOLockLock(gXePoLock);
+     if (e->id != id || e->cache != cache) { IOLockUnlock(gXePoLock); return; }
+     if (!gXePoServiceAbs || nvIopUsBetween(gXePoServiceAbs, mach_absolute_time()) > 3000000) {
+@@ -6355,7 +6366,7 @@
+     }
+     // a CPU lock that arrives while WindowServer's GPU is still writing this surface waits for that write first, as a
+     // normal IOSurfaceLock does on Apple's drivers (the commit marked it pending; see nvmtl_ws_mark_pending)
+-    nvSurfWaitReady(_ZNK9IOSurface12getSurfaceIDEv(surf));
++    nvSurfWaitComplete(_ZNK9IOSurface12getSurfaceIDEv(surf));   // X14: up to x13_ms, not 100 ms
+     IOMemoryDescriptor *md = (IOMemoryDescriptor *)_ZNK9IOSurface19getMemoryDescriptorEv(surf);
+     if (!md || md->prepare(kIODirectionNone) != kIOReturnSuccess) {
+         gNVSVPageoffFail++;

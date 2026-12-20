@@ -1,0 +1,9 @@
+0c673ed5f6fd269d6ac3248dec1ffe06a76b36e3a842c87ee04e2ee817978ba3  README.md
+afdcb694f528d705af41e5aa1303033f40671d486d163d63013e69ddb423f0bb  evidence/gate-core-build-tail.txt
+c580642d06d50d17fb30c4ec67ad34692b9727a50d4e826776bdbdd7c2a3826c  evidence/gate.txt
+3d0b1bf86f5168bf44344c488c4ea5349e171d8f09c0b78b6ba1e826484a9c4c  rejected-patches/0.0.45-gtawake-3052b8ea.patch
+e35cb245f26f09250bad7a07a7884ba712e16dee08224e6cfc2b00e15f39163e  rejected-patches/0.0.46-userptr-6e3dec4.patch
+6187af16bd2d64901af4f20867bac65cf5e1e9747e32c441aa3bc87a6b3d922c  rejected-patches/0.0.47-igpu-0380-and-null-fmt.patch
+1d5ac7aa452445465db12006dc6f9aaec2a0f51891e0a15a8df888a8a8a02813  rejected-patches/0.0.48-stage4-fbmove-and-linktools.patch
+2164d7486841bf907f0bd85211870aac92e4f2d43444c8c7f03ccec7a18263e0  rejected-patches/accel-0.2-bulk-panel-copy-9c27bbae.patch
+8dcf95d9481dc412d63053129e2b94a446600fe3a451bb84a9984a4342c331a6  rejected-patches/agdc-0.1.1-fbcapex-732c6867.patch

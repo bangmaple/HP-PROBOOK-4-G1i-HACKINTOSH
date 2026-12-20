@@ -1,0 +1,3 @@
+/Library/Logs/CoreMonitor/helper.log:583:[2026-12-19 01:28:02] wake src=battery preset=max: gpu_min=1800 (ok)
+/Library/Logs/CoreMonitor/helper.log:631:[2026-12-20 01:28:05] power=battery src=battery preset=max: gpu_min 2250->1800 deferred
+/var/db/xegfx/hp-tune.log:1125:[2026-12-20 01:28:03] power=batt (CoreMonitor helper applies its own profile)

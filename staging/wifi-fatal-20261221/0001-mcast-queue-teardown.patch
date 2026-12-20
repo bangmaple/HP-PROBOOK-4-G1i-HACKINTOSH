@@ -1,0 +1,29 @@
+--- /Users/bangmaple/hackintosh/src/wifi-beacon-20261221b/itlwm/hal_iwx/ItlIwx.cpp	2026-12-21 01:01:25
++++ /Users/bangmaple/hackintosh/src/wifi-fatal-20261221/itlwm/hal_iwx/ItlIwx.cpp	2026-12-21 01:07:38
+@@ -26089,6 +26089,8 @@
+     const int phy = awdlMldLinkPhy[mac];
+     int err = iwx_awdl_mld_link(sc, mac, phy, IWX_FW_CTXT_ACTION_MODIFY, 0, IWX_LINK_CONTEXT_MODIFY_ACTIVE);
+     int err2 = iwx_awdl_mld_link(sc, mac, -1, IWX_FW_CTXT_ACTION_REMOVE, 0, 0);
++    if (mac == kAwdlCoexMacId && awdlMldMacTypeSent[mac] == IWX_FW_MAC_TYPE_GO)   // 0.7.6: the step the 0.7.5 FATAL hit
++        itlWakeTrace("go link %u deactivate err %d remove err %d", mac, err, err2);
+     awdlMldLinkPhy[mac] = -1;
+     return err ? err : err2;
+ }
+@@ -32578,6 +32580,17 @@
+     int mcErr = 0;
+     if (itlNekoGoMcastGen == gen) {   // wifiperf5h: the GO's multicast station and queue, after the broadcast one
+         const int mf = iwx_flush_sta_tids(sc, kItlNekoGoMcastSta, 0xffff);
++        // 0.7.6: the 0.7.5 FATAL (umac 0x20003215, last host cmd LINK_CONFIG) followed a GO teardown whose ITLFwCrashCmds
++        // ring shows the multicast STA_REMOVE (0x30c) with no SCD_QUEUE_REMOVE (0x517) before it, while the broadcast one
++        // had both. SCD_QUEUE_CONFIG v3 wants a station's queue removed first (iwl_mld_remove_internal_sta), so name the
++        // queue's TID 0 for iwx_awdl_sta_remove whatever the table says, and trace what it held.
++        if (uint16_t *mt = awdlMldStaQueueMask(gen, int(kItlNekoGoMcastSta))) {
++            const uint16_t had = *mt;
++            if (itlNekoGoMcastQueue >= 0)
++                *mt |= 1U;
++            itlWakeTrace("go teardown mcast sta %u queue %d tid mask 0x%x (table had 0x%x)", unsigned(kItlNekoGoMcastSta),
++                         itlNekoGoMcastQueue, unsigned(*mt), unsigned(had));
++        }
+         struct iwx_rm_sta_cmd mrm;
+         memset(&mrm, 0, sizeof(mrm));
+         mrm.sta_id = kItlNekoGoMcastSta;

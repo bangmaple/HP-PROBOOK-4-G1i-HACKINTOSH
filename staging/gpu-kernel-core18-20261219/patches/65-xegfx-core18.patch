@@ -1,0 +1,288 @@
+diff -ruN -x out -x *.log gate17/gpu/xegfx/kext/Info.plist tree18/gpu/xegfx/kext/Info.plist
+--- gate17/gpu/xegfx/kext/Info.plist	2026-12-19 22:31:22
++++ tree18/gpu/xegfx/kext/Info.plist	2026-12-19 23:27:31
+@@ -13,9 +13,9 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>0.0.49</string>
++	<string>0.0.50</string>
+ 	<key>CFBundleVersion</key>
+-	<string>0.0.49</string>
++	<string>0.0.50</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>XeGfxResident</key>
+diff -ruN -x out -x *.log gate17/gpu/xegfx/shim/include/xg_vm_pool.h tree18/gpu/xegfx/shim/include/xg_vm_pool.h
+--- gate17/gpu/xegfx/shim/include/xg_vm_pool.h	1970-01-01 08:00:00
++++ tree18/gpu/xegfx/shim/include/xg_vm_pool.h	2026-12-19 23:26:45
+@@ -0,0 +1,55 @@
++/*
++ * gpu-kernel-core18: how many pages the core17 shmem pool keeps at each tick of its thread call (fbsd/xg_vm.c,
++ * xg_vm_pool_drain).  Pure (no kernel calls), so tools/poolsim.c tests the same code in userspace.
++ *
++ * policy 0 = core17: keep everything until the pool has seen no put or take for XG_VM_POOL_IDLE, then drop it all.
++ *            On a live desktop the GPU never pauses for 1 s, so the pool stayed at its cap (126 of 128 MB) for good.
++ * policy 1 = core18:
++ *   - pressure: kern.memorystatus_vm_pressure_level (the level Activity Monitor shows; 1 normal, 2 warn,
++ *     4 critical) at warn or above drops the whole pool and starts a cooldown of XG_VM_POOL_COOL, during which
++ *     the pool keeps nothing (and xg_vm_pool_put refuses runs).
++ *   - low watermark: pages that stayed in the pool for a whole tick were not needed; low is the smallest pool size
++ *     since the last tick (takes lower it, puts do not raise it), so the pool gives back low pages and keeps the
++ *     rest.  An idle pool (no takes) has low = npages and drains completely, which replaces core17's idle rule.
++ */
++#ifndef XG_VM_POOL_H
++#define XG_VM_POOL_H
++
++#define	XG_VM_POOL_IDLE	1000000000ull	/* ns: tick period, and core17's idle time */
++#define	XG_VM_POOL_COOL	30000000000ull	/* ns: no pooling after memory pressure was seen */
++#define	XG_VM_POOL_WARN	2		/* DISPATCH_MEMORYPRESSURE_WARN */
++
++struct xg_vm_pool_tick {
++	unsigned long		npages;		/* pool size now */
++	unsigned long		low;		/* smallest pool size since the last tick */
++	unsigned long long	idle;		/* ns since the last put or take */
++	int			level;		/* memorystatus pressure level, <= 0 if the read failed (= normal) */
++	int			pool_mb;	/* debug.xegfx_shmem_pool */
++	int			policy;		/* debug.xegfx_shmem_pool_policy */
++};
++
++/* pages to keep; may set *cool_until (ns, mach_absolute_time) */
++static inline unsigned long
++xg_vm_pool_keep(const struct xg_vm_pool_tick *t, unsigned long long now, unsigned long long *cool_until)
++{
++	if (t->pool_mb <= 0)
++		return (0);
++	if (t->policy == 0)
++		return (t->idle < XG_VM_POOL_IDLE ? t->npages : 0);
++	if (t->level >= XG_VM_POOL_WARN) {
++		*cool_until = now + XG_VM_POOL_COOL;
++		return (0);
++	}
++	if (now < *cool_until)
++		return (0);
++	return (t->low < t->npages ? t->npages - t->low : 0);
++}
++
++/* xg_vm_pool_put: may a freed run enter the pool now (the cap is checked separately)? */
++static inline int
++xg_vm_pool_open(int policy, unsigned long long now, unsigned long long cool_until)
++{
++	return (policy == 0 || now >= cool_until);
++}
++
++#endif
+diff -ruN -x out -x *.log gate17/gpu/xegfx/shim/src/fbsd/xg_vm.c tree18/gpu/xegfx/shim/src/fbsd/xg_vm.c
+--- gate17/gpu/xegfx/shim/src/fbsd/xg_vm.c	2026-12-19 22:30:50
++++ tree18/gpu/xegfx/shim/src/fbsd/xg_vm.c	2026-12-19 23:29:01
+@@ -63,6 +63,7 @@
+ #include "xg_vm_xnu.h"
+ #include "xg_vmap.h"
+ #include "xg_xnu.h"
++#include "xg_vm_pool.h"
+ 
+ static MALLOC_DEFINE(M_XGVM, "xgvm", "XeGfx VM shim");
+ 
+@@ -747,26 +748,43 @@
+  * client's data, so the memset is required here).  The pool drains (runs go back to IOKit) 1 s after its last put
+  * or take, from a thread call (sleepable).  debug.xegfx_shmem_pool=0: no new puts or takes, the rest drains in
+  * 1 s = core16c.
++ * gpu-kernel-core18: on a live desktop the GPU never pauses for 1 s, so core17's pool stayed at its cap (126 MB
++ * wired) whatever the rest of the system needed.  The thread call now ticks every XG_VM_POOL_IDLE while the pool
++ * holds runs and asks xg_vm_pool_keep() (xg_vm_pool.h) how much to keep: nothing at memorystatus warn/critical
++ * (then no pooling for XG_VM_POOL_COOL), otherwise all but the pages that sat unused for the whole tick.
++ * debug.xegfx_shmem_pool_policy=0: core17's rule.
+  */
+ int xg_vm_shmem_pool = 128;	/* MB */
+ volatile unsigned long long xg_sp_pool_hits, xg_sp_pool_pages, xg_sp_pool_t, xg_sp_pool_zero_t, xg_sp_pool_ins_t;
+ volatile unsigned long long xg_sp_pool_puts, xg_sp_pool_drops, xg_sp_pool_drains;
++int xg_vm_shmem_pool_policy = 1;	/* core18: 0 = core17's idle rule only */
++volatile u_long xg_sp_pool_ret_pages, xg_sp_pool_press_n, xg_sp_pool_press_pages, xg_sp_pool_cool_refused;
++int xg_vm_pool_level = -1;		/* the last memorystatus level the tick read */
++unsigned long long xg_vm_pool_cool_until;	/* xg_vm_pool_mtx: mach_absolute_time; pooling off until then */
++static u_long xg_vm_pool_low;		/* xg_vm_pool_mtx: smallest xg_vm_pool_npages since the last tick */
++extern int xg_vm_pressure_level(void);	/* xnu/xg_kext.cpp: kern.memorystatus_vm_pressure_level, sleeps */
+ u_long xg_vm_pool_npages;		/* xg_vm_pool_mtx */
+ static struct xg_vm_run *xg_vm_pool;	/* xg_vm_pool_mtx, linked by next */
+ static unsigned long long xg_vm_pool_used;	/* xg_vm_pool_mtx: mach_absolute_time of the last put or take */
+ static int xg_vm_pool_armed;		/* xg_vm_pool_mtx: the drain call is scheduled */
+-#define	XG_VM_POOL_IDLE	1000000000ull	/* ns */
+ 
+ /* true when the run went to the pool; otherwise the caller destroys it.  Takes a mutex only (free paths may sleep) */
+ static bool
+ xg_vm_pool_put(struct xg_vm_run *r)
+ {
+ 	u_long cap = (u_long)MAX(xg_vm_shmem_pool, 0) * (1024 * 1024 / PAGE_SIZE);
++	unsigned long long now;
+ 	bool arm;
+ 
+ 	if (!r->pool || xg_vm_pool_call == NULL)
+ 		return (false);
+ 	mtx_lock(&xg_vm_pool_mtx);
++	now = mach_absolute_time();
++	if (!xg_vm_pool_open(xg_vm_shmem_pool_policy, now, xg_vm_pool_cool_until)) {
++		mtx_unlock(&xg_vm_pool_mtx);
++		atomic_add_64(&xg_sp_pool_cool_refused, 1);
++		return (false);
++	}
+ 	if (xg_vm_pool_npages + r->npages > cap) {
+ 		mtx_unlock(&xg_vm_pool_mtx);
+ 		atomic_add_64(&xg_sp_pool_drops, 1);
+@@ -775,12 +793,12 @@
+ 	r->next = xg_vm_pool;
+ 	xg_vm_pool = r;
+ 	xg_vm_pool_npages += r->npages;
+-	xg_vm_pool_used = mach_absolute_time();
++	xg_vm_pool_used = now;
+ 	arm = !xg_vm_pool_armed;
+ 	xg_vm_pool_armed = 1;
+ 	mtx_unlock(&xg_vm_pool_mtx);
+ 	if (arm)
+-		thread_call_enter1_delayed(xg_vm_pool_call, NULL, mach_absolute_time() + XG_VM_POOL_IDLE);
++		thread_call_enter1_delayed(xg_vm_pool_call, NULL, now + XG_VM_POOL_IDLE);
+ 	atomic_add_64(&xg_sp_pool_puts, 1);
+ 	return (true);
+ }
+@@ -803,33 +821,58 @@
+ 	*tail = NULL;
+ 	if (head != NULL)
+ 		xg_vm_pool_used = mach_absolute_time();
++	if (xg_vm_pool_npages < xg_vm_pool_low)
++		xg_vm_pool_low = xg_vm_pool_npages;
+ 	mtx_unlock(&xg_vm_pool_mtx);
+ 	*got = n;
+ 	return (head);
+ }
+ 
+-/* thread call: once the pool has been idle for XG_VM_POOL_IDLE (or is switched off), its runs go back to IOKit */
++/*
++ * thread call, every XG_VM_POOL_IDLE while the pool holds runs: keep what xg_vm_pool_keep() says, give the rest back
++ * to IOKit.  Kept are the newest runs (the list head, where takes come from); the tail sat unused the longest.
++ */
+ static void
+ xg_vm_pool_drain(void *p0, void *p1)
+ {
+-	struct xg_vm_run *list, *r;
+-	unsigned long long now, idle;
++	struct xg_vm_pool_tick t;
++	struct xg_vm_run *list, **pp, *r;
++	unsigned long long now;
++	u_long keep, kept, ret;
++	bool more;
+ 
++	t.policy = xg_vm_shmem_pool_policy;
++	t.pool_mb = xg_vm_shmem_pool;
++	/* sysctlbyname: sleepable, so before the pool mutex; core17's rule does not need it */
++	t.level = t.policy ? xg_vm_pressure_level() : 1;
++	if (t.policy)
++		xg_vm_pool_level = t.level;
+ 	mtx_lock(&xg_vm_pool_mtx);
+ 	now = mach_absolute_time();
+-	idle = now - xg_vm_pool_used;
+-	if (xg_vm_pool != NULL && xg_vm_shmem_pool > 0 && idle < XG_VM_POOL_IDLE) {
+-		mtx_unlock(&xg_vm_pool_mtx);
+-		thread_call_enter1_delayed(xg_vm_pool_call, NULL, now + XG_VM_POOL_IDLE - idle);
+-		return;
+-	}
+-	list = xg_vm_pool;
+-	xg_vm_pool = NULL;
+-	xg_vm_pool_npages = 0;
+-	xg_vm_pool_armed = 0;
++	t.npages = xg_vm_pool_npages;
++	t.low = xg_vm_pool_low;
++	t.idle = now - xg_vm_pool_used;
++	keep = xg_vm_pool_keep(&t, now, &xg_vm_pool_cool_until);
++	for (pp = &xg_vm_pool, kept = 0; *pp != NULL && kept + (*pp)->npages <= keep; pp = &(*pp)->next)
++		kept += (*pp)->npages;
++	list = *pp;
++	*pp = NULL;
++	ret = xg_vm_pool_npages - kept;
++	xg_vm_pool_npages = kept;
++	xg_vm_pool_low = kept;
++	more = xg_vm_pool != NULL;
++	xg_vm_pool_armed = more;
+ 	mtx_unlock(&xg_vm_pool_mtx);
+-	if (list != NULL)
++	if (more)
++		thread_call_enter1_delayed(xg_vm_pool_call, NULL, now + XG_VM_POOL_IDLE);
++	if (t.policy && t.pool_mb > 0 && t.level >= XG_VM_POOL_WARN) {
++		atomic_add_64(&xg_sp_pool_press_n, 1);
++		atomic_add_64(&xg_sp_pool_press_pages, ret);
++	}
++	if (list != NULL) {
+ 		atomic_add_64(&xg_sp_pool_drains, 1);
++		atomic_add_64(&xg_sp_pool_ret_pages, ret);
++	}
+ 	while ((r = list) != NULL) {
+ 		list = r->next;
+ 		xg_vm_run_destroy(r);
+diff -ruN -x out -x *.log gate17/gpu/xegfx/shim/src/xnu/xg_kext.cpp tree18/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+--- gate17/gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-19 22:32:06
++++ tree18/gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-19 23:29:01
+@@ -1996,6 +1996,13 @@
+ extern "C" volatile unsigned long xg_td_count, xg_td_long, xg_td_long_probes;
+ SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_pool, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_shmem_pool, 0,
+     "MB of freed shmem runs kept for reuse (drained 1 s after the last use); 0 = every run goes back to IOKit (core16c)");
++/* gpu-kernel-core18: memory pressure and low-watermark trim for the pool (shim/include/xg_vm_pool.h) */
++extern "C" int xg_vm_shmem_pool_policy, xg_vm_pool_level;
++extern "C" unsigned long long xg_vm_pool_cool_until;
++extern "C" volatile unsigned long xg_sp_pool_ret_pages, xg_sp_pool_press_n, xg_sp_pool_press_pages,
++    xg_sp_pool_cool_refused;
++SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_pool_policy, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_shmem_pool_policy, 0,
++    "shmem pool: 1 = give back unused pages every second, all of it at memory pressure warn/critical (core18); 0 = only after 1 s idle (core17)");
+ SYSCTL_INT(_debug, OID_AUTO, xegfx_cond_resched, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_cond_resched, 0,
+     "LinuxKPI cond_resched(): 0 = no voluntary thread_block (XNU preempts kernel threads itself; core15), 1 = thread_block(NULL) every call (core14)");
+ SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_zcheck, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_shmem_zcheck, 0,
+@@ -2003,7 +2010,7 @@
+ static int
+ xegfx_shmem_t_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
+-	char buf[1600];
++	char buf[2000];
+ 	unsigned long long gp[3];
+ 
+ 	xg_gp_stats(gp);
+@@ -2033,13 +2040,20 @@
+ 		    xg_sp_pool_t / pp, xg_sp_pool_zero_t / 1000, xg_sp_pool_zero_t / pp, xg_sp_pool_ins_t / 1000,
+ 		    xg_sp_pool_ins_t / pp, xg_sp_pool_puts, xg_sp_pool_drops, xg_sp_pool_drains, xg_td_count, xg_td_long,
+ 		    xg_td_long_probes);
++	const unsigned long long now = mach_absolute_time(), cu = xg_vm_pool_cool_until;
++	if (n > 0 && n < (int)sizeof buf)
++		n += snprintf(buf + n, sizeof buf - (size_t)n,
++		    "\ncore18 pool policy %d: returned %lu pages; pressure level %d, pressure ticks %lu (%lu pages), "
++		    "cooldown %llu ms, puts refused in cooldown %lu",
++		    xg_vm_shmem_pool_policy, xg_sp_pool_ret_pages, xg_vm_pool_level, xg_sp_pool_press_n,
++		    xg_sp_pool_press_pages, cu > now ? (cu - now) / 1000000 : 0, xg_sp_pool_cool_refused);
+ 	if (n >= (int)sizeof buf)
+ 		n = (int)sizeof buf - 1;
+ 	return SYSCTL_OUT(req, buf, (size_t)n + 1);
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xegfx_shmem_t, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+     xegfx_shmem_t_sysctl, "A", "fresh shmem pages: time per stage (get_pages, grab, IOKit, setup, zero, insert, cond_resched)");
+-static char xg_build_id[] = "core17 gpu-kernel-core17-20261219 (core16c 0561531a + 64 shmem run pool, thread shadow hash)";
++static char xg_build_id[] = "core18 gpu-kernel-core18-20261219 (core17 e280bd2b + 65 shmem pool memory pressure, low-watermark trim)";
+ SYSCTL_STRING(_debug, OID_AUTO, xegfx_build, CTLFLAG_RD | CTLFLAG_LOCKED, xg_build_id, sizeof(xg_build_id), "XeGfx core build");
+ 
+ /* §32.16: per-request queued->ready->done time, WindowServer vs the rest (i915_gem_execbuffer.c overlay) */
+@@ -2143,6 +2157,7 @@
+ 	&sysctl__debug_xegfx_shmem_contig,
+ 	&sysctl__debug_xegfx_shmem_memset,
+ 	&sysctl__debug_xegfx_shmem_pool,
++	&sysctl__debug_xegfx_shmem_pool_policy,
+ 	&sysctl__debug_xegfx_build,
+ 	&sysctl__debug_xegfx_gt,
+ 	&sysctl__debug_xegfx_gt_act,
+@@ -2591,6 +2606,13 @@
+ 	if (sysctlbyname(name, &v, &len, NULL, 0) != 0)
+ 		return -1;
+ 	return v;
++}
++
++/* gpu-kernel-core18: the shmem pool's tick (fbsd/xg_vm.c, thread call, no lock held): 1 normal, 2 warn, 4 critical */
++extern "C" int
++xg_vm_pressure_level(void)
++{
++	return xg_boot_sysctl_read("kern.memorystatus_vm_pressure_level");
+ }
+ 
+ static int

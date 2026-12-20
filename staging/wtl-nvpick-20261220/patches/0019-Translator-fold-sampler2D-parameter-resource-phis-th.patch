@@ -1,0 +1,538 @@
+From 894be8b36ae83236e478e204f00c0c15e65aef47 Mon Sep 17 00:00:00 2001
+From: bangmaple <9635615+bangmaple@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:08:21 +0700
+Subject: [PATCH] Translator: fold sampler2D-parameter resource phis through
+ compare chains and repeated stores
+
+Apple's GL passes a GLSL helper taking a sampler2D every texture/sampler pair plus a pointer to the texture unit the
+caller stored, and picks the pair with a switch whose image/sampler phis have pointer type. resource_phi_fold resolved
+that only when the selector variable had one store and every phi edge left one switch header. Dome Keeper (Godot)
+calls make_outline(vec2, sampler2D, vec2) twice with the same unit, and the emitter lowers the 11-way switch to a chain
+of compares (one header per case, the last cases joined by an inner phi), so six fragment shaders failed with "sampler
+operand is a pointer whose exact sampler state was not recovered" and Apple's GL ran them on the CPU.
+
+The taken edge is now found by reachability from the entry block (a branch on a known condition follows only its
+taken target), a resource phi (incoming images/samplers or other resource phis) with one live incoming value is
+replaced by it, and a selector may have several stores when all store the same literal constant and every load is
+dominated by one of them. Unit tests for the chain, unknown selectors and repeated/different stores; integration test
+with a reduced fixture.
+
+(cherry picked from commit 214ab37ac49c18cdc4c1a8a989d091fc4da4fa0a)
+(cherry picked from commit 53d2a47b89ddcdaac78903a96b2a2e547319e9b3)
+(cherry picked from commit baa19a95befebaa46d7cc3043dd008b08fb5c224)
+
+(picked from WTLNvidiaGfx 0171e28d, translator/ paths only)
+---
+ .../src/passes/resource_phi_fold.rs           | 314 +++++++++++++-----
+ .../sampler2d_param_two_calls_switch_chain.ll |  94 ++++++
+ .../tests/gl_uniform_vector_loads.rs          |  42 +++
+ 3 files changed, 369 insertions(+), 81 deletions(-)
+ create mode 100644 translator/translator/tests/fixtures/gl/sampler2d_param_two_calls_switch_chain.ll
+
+diff --git a/translator/translator/src/passes/resource_phi_fold.rs b/translator/translator/src/passes/resource_phi_fold.rs
+index 6bdaa544..0c05388b 100644
+--- a/translator/translator/src/passes/resource_phi_fold.rs
++++ b/translator/translator/src/passes/resource_phi_fold.rs
+@@ -9,10 +9,13 @@
+ //
+ // The emitter turns each candidate into a loaded image/sampler and the phis keep LLVM's pointer type, so the sample
+ // lowering finds a sampler operand it cannot recover ("sampler operand is a pointer whose exact sampler state was not
+-// recovered") and the vertex shader fails: Apple's GL then runs it on the CPU. The selector is a constant, stored
+-// once into a function variable; this pass evaluates the branch that feeds such a phi and replaces the phi by the
+-// value on the edge that is taken. Phis of other types, and branches whose condition is not a constant, are left
+-// alone.
++// recovered") and the vertex shader fails: Apple's GL then runs it on the CPU. The selector is a constant stored into
++// a function variable (once, or the same constant before each call of the helper: Dome Keeper's Godot
++// `make_outline(vec2, sampler2D, vec2)` is called twice with unit 3); this pass finds the edges that run when every
++// branch on a known condition takes its one target, and replaces a phi with a single live incoming value by that
++// value. The emitter may lower the switch to a chain of compares with one header per case and the last cases
++// joined by an inner phi first; reachability covers that as well as the plain switch. Phis of other types, and
++// branches whose condition is not a constant, are left alone.
+ use crate::spirv_module::{Instruction, Operand};
+ use spirv::{Op, StorageClass, Word};
+ use std::collections::{HashMap, HashSet};
+@@ -62,80 +65,113 @@ pub(super) fn fold_constant_resource_phis(ctx: &mut Ctx, entry_idx: usize) -> us
+         .iter()
+         .filter_map(|b| Some((label(b)?, b.instructions.last()?)))
+         .collect();
+-    let mut preds: HashMap<Word, Vec<Word>> = HashMap::new();
+-    for (&block, term) in &terminators {
+-        for target in branch_targets(term) {
+-            preds.entry(target).or_default().push(block);
++
++    // The edges that can run: from the entry block, a terminator whose condition is known follows only its taken
++    // target, any other follows all of them. The emitter may have turned the switch into a chain of compares, each
++    // case leaving from a header of its own, so a phi's taken edge is found by reachability rather than by one header.
++    let Some(entry) = function.blocks.first().and_then(label) else {
++        return 0;
++    };
++    let mut executable_blocks: HashSet<Word> = HashSet::from([entry]);
++    let mut executable_edges: HashSet<(Word, Word)> = HashSet::new();
++    let mut work = vec![entry];
++    while let Some(block) = work.pop() {
++        let Some(term) = terminators.get(&block) else {
++            continue;
++        };
++        let targets = match eval.taken_target(term) {
++            Some(target) => vec![target],
++            None => branch_targets(term),
++        };
++        for target in targets {
++            executable_edges.insert((block, target));
++            if executable_blocks.insert(target) {
++                work.push(target);
++            }
+         }
+     }
+ 
+-    let mut replace: HashMap<Word, Word> = HashMap::new();
+-    for (block_index, block) in function.blocks.iter().enumerate() {
+-        let Some(merge) = label(block) else { continue };
+-        for (phi_index, phi) in block
+-            .instructions
+-            .iter()
+-            .enumerate()
+-            .take_while(|(_, i)| i.class.opcode == Op::Phi)
+-        {
+-            let (Some(result), Some(_)) = (phi.result_id, phi.result_type) else {
+-                continue;
+-            };
+-            let incoming: Vec<(Word, Word)> = phi
+-                .operands
+-                .chunks(2)
+-                .filter_map(|pair| match pair {
+-                    [Operand::IdRef(v), Operand::IdRef(b)] => Some((*v, *b)),
+-                    _ => None,
++    // Resource phis: every incoming value is an image/sampler, or another resource phi (a switch lowered to nested
++    // selections joins its last cases first).
++    let phis: Vec<(usize, usize, Word, Word, Vec<(Word, Word)>)> = function
++        .blocks
++        .iter()
++        .enumerate()
++        .filter_map(|(b, block)| Some((b, label(block)?, block)))
++        .flat_map(|(b, merge, block)| {
++            block
++                .instructions
++                .iter()
++                .enumerate()
++                .take_while(|(_, i)| i.class.opcode == Op::Phi)
++                .filter_map(move |(p, phi)| {
++                    phi.result_type?;
++                    let incoming = phi
++                        .operands
++                        .chunks(2)
++                        .filter_map(|pair| match pair {
++                            [Operand::IdRef(v), Operand::IdRef(b)] => Some((*v, *b)),
++                            _ => None,
++                        })
++                        .collect::<Vec<_>>();
++                    Some((b, p, merge, phi.result_id?, incoming))
+                 })
+-                .collect();
+-            if incoming.len() < 2
+-                || !incoming.iter().all(|(v, _)| {
+-                    defs.get(v)
+-                        .and_then(|d| d.result_type)
+-                        .is_some_and(|t| opaque_types.contains(&t))
++        })
++        .collect();
++    let mut resource_phis: HashSet<Word> = HashSet::new();
++    loop {
++        let before = resource_phis.len();
++        for (_, _, _, result, incoming) in &phis {
++            if incoming.len() >= 2
++                && incoming.iter().all(|(v, _)| {
++                    resource_phis.contains(v)
++                        || defs
++                            .get(v)
++                            .and_then(|d| d.result_type)
++                            .is_some_and(|t| opaque_types.contains(&t))
+                 })
+             {
+-                continue;
++                resource_phis.insert(*result);
+             }
+-            // every edge leaves the same header, directly or through a block that only branches on to the merge
+-            let header_of = |pred: Word| -> Option<Word> {
+-                let term = terminators.get(&pred)?;
+-                if term.class.opcode == Op::Branch {
+-                    match preds.get(&pred).map(Vec::as_slice) {
+-                        Some([only]) => Some(*only),
+-                        _ => None,
+-                    }
+-                } else {
+-                    Some(pred)
+-                }
+-            };
+-            let headers: HashSet<Option<Word>> =
+-                incoming.iter().map(|(_, p)| header_of(*p)).collect();
+-            let [Some(header)] = headers.into_iter().collect::<Vec<_>>()[..] else {
+-                continue;
+-            };
+-            let Some(taken) = terminators.get(&header).and_then(|t| eval.taken_target(t)) else {
+-                continue;
+-            };
+-            let chosen = incoming
+-                .iter()
+-                .find(|(_, pred)| {
+-                    if taken == merge {
+-                        *pred == header
+-                    } else {
+-                        *pred == taken
+-                    }
+-                })
+-                .map(|(v, _)| *v);
+-            if let Some(value) = chosen {
+-                // The branch is not removed. A value defined only in the chosen arm still does not dominate the
+-                // merge in SPIR-V's CFG, even when that arm's condition is constant. Keep that phi intact.
+-                if flow.value_dominates(value, (block_index, phi_index)) {
+-                    replace.insert(result, value);
+-                }
++        }
++        if resource_phis.len() == before {
++            break;
++        }
++    }
++
++    let mut chosen: HashMap<Word, (Word, (usize, usize))> = HashMap::new();
++    for (block_index, phi_index, merge, result, incoming) in &phis {
++        if !resource_phis.contains(result) || !executable_blocks.contains(merge) {
++            continue;
++        }
++        let live: HashSet<Word> = incoming
++            .iter()
++            .filter(|(_, pred)| executable_edges.contains(&(*pred, *merge)))
++            .map(|(v, _)| *v)
++            .collect();
++        if let [value] = live.into_iter().collect::<Vec<_>>()[..] {
++            chosen.insert(*result, (value, (*block_index, *phi_index)));
++        }
++    }
++    let resolve = |mut id: Word| {
++        let mut steps = 0;
++        while let Some((next, _)) = chosen.get(&id) {
++            id = *next;
++            steps += 1;
++            if steps > chosen.len() {
++                break;
+             }
+         }
++        id
++    };
++    let mut replace: HashMap<Word, Word> = HashMap::new();
++    for (&result, &(_, at)) in &chosen {
++        let value = resolve(result);
++        // The branches are not removed. A value defined only in the chosen arm still does not dominate the merge in
++        // SPIR-V's CFG, even when that arm's condition is constant. Keep that phi intact.
++        if value != result && flow.value_dominates(value, at) {
++            replace.insert(result, value);
++        }
+     }
+     if replace.is_empty() {
+         return 0;
+@@ -286,20 +322,25 @@ impl<'a> Eval<'a> {
+         let stored = stores
+             .into_iter()
+             .filter(|(ptr, values)| {
+-                if values.len() != 1 || !is_function_var(ptr) || escaped.contains(ptr) {
++                if values.is_empty() || !is_function_var(ptr) || escaped.contains(ptr) {
+                     return false;
+                 }
+-                let (value, position) = values[0];
+-                // A single store is insufficient if it runs after a load or on only one path to it. Restrict its
+-                // source to literal constants as well, so cyclic stores/loads cannot recurse during evaluation.
+-                defs.get(&value).is_some_and(|d| {
+-                    matches!(
+-                        d.class.opcode,
+-                        Op::Constant | Op::ConstantNull | Op::ConstantTrue | Op::ConstantFalse
+-                    )
+-                }) && loads
+-                    .get(ptr)
+-                    .is_some_and(|uses| uses.iter().all(|&at| flow.dominates(position, at)))
++                // Every store writes the same literal constant (a GLSL helper taking a sampler, called from several
++                // places with the same texture unit, stores that unit before each call) and every load runs after one
++                // of them on all paths to it. A store after a load, or on only one path to it, proves nothing.
++                // Literal constants only, so cyclic stores/loads cannot recurse during evaluation.
++                let value = values[0].0;
++                values.iter().all(|(v, _)| *v == value)
++                    && defs.get(&value).is_some_and(|d| {
++                        matches!(
++                            d.class.opcode,
++                            Op::Constant | Op::ConstantNull | Op::ConstantTrue | Op::ConstantFalse
++                        )
++                    })
++                    && loads.get(ptr).is_some_and(|uses| {
++                        uses.iter()
++                            .all(|&at| values.iter().any(|&(_, position)| flow.dominates(position, at)))
++                    })
+             })
+             .map(|(ptr, values)| (ptr, values[0].0))
+             .collect();
+@@ -595,6 +636,117 @@ mod tests {
+         let mut ctx = fixture(41);
+         assert_eq!(fold_constant_resource_phis(&mut ctx, 0), 0);
+     }
++    // The switch as the emitter lowers it: a chain of compares, one header per case, the last two cases joined by an
++    // inner phi before the outer one.
++    fn chain_fixture(selector: Word) -> Ctx {
++        let mut ctx = fixture(selector);
++        ctx.module
++            .types_global_values
++            .push(inst(Op::TypeBool, None, Some(4), vec![]));
++        let body = &mut ctx.module.functions[0].blocks;
++        body[0].instructions.pop(); // the switch
++        body[0]
++            .instructions
++            .push(inst(Op::Load, Some(1), Some(52), vec![Operand::IdRef(72)]));
++        body[0].instructions.push(inst(
++            Op::IEqual,
++            Some(4),
++            Some(43),
++            vec![Operand::IdRef(41), Operand::IdRef(5)],
++        ));
++        body[0].instructions.push(inst(
++            Op::BranchConditional,
++            None,
++            None,
++            vec![Operand::IdRef(43), Operand::IdRef(11), Operand::IdRef(13)],
++        ));
++        body.insert(
++            2,
++            block(
++                13,
++                vec![
++                    inst(
++                        Op::IEqual,
++                        Some(4),
++                        Some(44),
++                        vec![Operand::IdRef(41), Operand::IdRef(6)],
++                    ),
++                    inst(
++                        Op::BranchConditional,
++                        None,
++                        None,
++                        vec![Operand::IdRef(44), Operand::IdRef(14), Operand::IdRef(15)],
++                    ),
++                ],
++            ),
++        );
++        body.insert(
++            3,
++            block(
++                14,
++                vec![inst(Op::Branch, None, None, vec![Operand::IdRef(15)])],
++            ),
++        );
++        body.insert(
++            4,
++            block(
++                15,
++                vec![
++                    inst(
++                        Op::Phi,
++                        Some(1),
++                        Some(62),
++                        vec![
++                            Operand::IdRef(51),
++                            Operand::IdRef(13),
++                            Operand::IdRef(52),
++                            Operand::IdRef(14),
++                        ],
++                    ),
++                    inst(Op::Branch, None, None, vec![Operand::IdRef(12)]),
++                ],
++            ),
++        );
++        let phi = &mut body[5].instructions[0];
++        phi.operands = vec![
++            Operand::IdRef(50),
++            Operand::IdRef(11),
++            Operand::IdRef(62),
++            Operand::IdRef(15),
++        ];
++        ctx
++    }
++    #[test]
++    fn a_switch_lowered_to_a_compare_chain_folds_through_the_inner_phi() {
++        for (selector, value) in [(5, 50), (6, 52)] {
++            let mut ctx = chain_fixture(selector);
++            assert!(fold_constant_resource_phis(&mut ctx, 0) >= 1);
++            assert_eq!(source(&ctx), value);
++        }
++    }
++    #[test]
++    fn a_compare_chain_on_an_unknown_selector_is_left_alone() {
++        let mut ctx = chain_fixture(5);
++        ctx.module.functions[0].blocks[0].instructions.remove(1); // the store
++        assert_eq!(fold_constant_resource_phis(&mut ctx, 0), 0);
++        assert_eq!(source(&ctx), 60);
++    }
++    #[test]
++    fn the_same_constant_stored_before_each_load_still_folds() {
++        let mut ctx = fixture(6);
++        let store = ctx.module.functions[0].blocks[0].instructions[1].clone();
++        ctx.module.functions[0].blocks[0].instructions.insert(3, store);
++        assert_eq!(fold_constant_resource_phis(&mut ctx, 0), 1);
++        assert_eq!(source(&ctx), 51);
++    }
++    #[test]
++    fn different_constants_stored_into_the_selector_do_not_fold() {
++        let mut ctx = fixture(6);
++        let mut store = ctx.module.functions[0].blocks[0].instructions[1].clone();
++        store.operands[1] = Operand::IdRef(5);
++        ctx.module.functions[0].blocks[0].instructions.insert(3, store);
++        assert_eq!(fold_constant_resource_phis(&mut ctx, 0), 0);
++    }
+     #[test]
+     fn ordinary_integer_phis_are_not_changed() {
+         let mut ctx = fixture(5);
+diff --git a/translator/translator/tests/fixtures/gl/sampler2d_param_two_calls_switch_chain.ll b/translator/translator/tests/fixtures/gl/sampler2d_param_two_calls_switch_chain.ll
+new file mode 100644
+index 00000000..4d2e01b9
+--- /dev/null
++++ b/translator/translator/tests/fixtures/gl/sampler2d_param_two_calls_switch_chain.ll
+@@ -0,0 +1,94 @@
++; ModuleID = 'nvmtl-air'
++source_filename = "glsl shader"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-macosx"
++
++; Reduced from Dome Keeper (Godot's GL compatibility renderer): a GLSL helper `outline(vec2, sampler2D)` gets every
++; texture/sampler pair plus a pointer to the texture unit, which the caller stores before each of its two calls, and
++; picks the pair with a switch whose cases are not in unit order (the units Apple's GL assigned).
++
++declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32) #2
++
++define { <4 x float> } @__main(<4 x float> %0, <2 x float> %1, ptr addrspace(1) %2, ptr addrspace(1) %3, ptr addrspace(1) %4, ptr addrspace(1) %5, ptr addrspace(2) %6, ptr addrspace(2) %7, ptr addrspace(2) %8, ptr addrspace(2) %9) #1 {
++gldPluginBody:
++  %10 = call { <4 x float> } @"#internal_main"(<2 x float> %1, ptr addrspace(1) %2, i32 0, ptr addrspace(1) %3, i32 1, ptr addrspace(1) %4, i32 2, ptr addrspace(1) %5, i32 3, ptr addrspace(2) %6, ptr addrspace(2) %7, ptr addrspace(2) %8, ptr addrspace(2) %9)
++  ret { <4 x float> } %10
++}
++
++define { <4 x float> } @"#internal_main"(<2 x float> %0, ptr addrspace(1) %1, i32 %2, ptr addrspace(1) %3, i32 %4, ptr addrspace(1) %5, i32 %6, ptr addrspace(1) %7, i32 %8, ptr addrspace(2) %9, ptr addrspace(2) %10, ptr addrspace(2) %11, ptr addrspace(2) %12) #1 {
++allocaBlock:
++  %13 = alloca <2 x float>, align 8
++  %14 = alloca i32, align 4
++  %15 = alloca float, align 4
++  %16 = alloca float, align 4
++  br label %block
++
++block:
++  store <2 x float> %0, ptr %13, align 8
++  store i32 3, ptr %14, align 4
++  call void @"#outline@vec2@sampler2D"(ptr %13, ptr %14, ptr %15, ptr addrspace(1) %1, i32 0, ptr addrspace(1) %3, i32 1, ptr addrspace(1) %5, i32 2, ptr addrspace(1) %7, i32 3, ptr addrspace(2) %9, ptr addrspace(2) %10, ptr addrspace(2) %11, ptr addrspace(2) %12)
++  %17 = fmul <2 x float> %0, <float 2.000000e+00, float 2.000000e+00>
++  store <2 x float> %17, ptr %13, align 8
++  store i32 3, ptr %14, align 4
++  call void @"#outline@vec2@sampler2D"(ptr %13, ptr %14, ptr %16, ptr addrspace(1) %1, i32 0, ptr addrspace(1) %3, i32 1, ptr addrspace(1) %5, i32 2, ptr addrspace(1) %7, i32 3, ptr addrspace(2) %9, ptr addrspace(2) %10, ptr addrspace(2) %11, ptr addrspace(2) %12)
++  %18 = load float, ptr %15, align 4
++  %19 = load float, ptr %16, align 4
++  %20 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, float %18, i32 0
++  %21 = insertelement <4 x float> %20, float %19, i32 1
++  %22 = insertvalue { <4 x float> } undef, <4 x float> %21, 0
++  ret { <4 x float> } %22
++}
++
++define internal void @"#outline@vec2@sampler2D"(ptr %0, ptr %1, ptr %2, ptr addrspace(1) %3, i32 %4, ptr addrspace(1) %5, i32 %6, ptr addrspace(1) %7, i32 %8, ptr addrspace(1) %9, i32 %10, ptr addrspace(2) %11, ptr addrspace(2) %12, ptr addrspace(2) %13, ptr addrspace(2) %14) #1 {
++block:
++  %15 = load <2 x float>, ptr %0, align 8
++  %16 = load i32, ptr %1, align 4
++  switch i32 %16, label %afterSwitch [
++    i32 0, label %case
++    i32 3, label %case1
++    i32 1, label %case2
++  ]
++
++case:
++  br label %afterSwitch
++
++case1:
++  br label %afterSwitch
++
++case2:
++  br label %afterSwitch
++
++afterSwitch:
++  %17 = phi ptr addrspace(1) [ %3, %block ], [ %5, %case ], [ %7, %case1 ], [ %9, %case2 ]
++  %18 = phi ptr addrspace(2) [ %11, %block ], [ %12, %case ], [ %13, %case1 ], [ %14, %case2 ]
++  %19 = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %17, ptr addrspace(2) %18, <2 x float> %15, i1 false, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0) #1
++  %20 = extractvalue { <4 x float>, i8 } %19, 0
++  %21 = extractelement <4 x float> %20, i32 0
++  store float %21, ptr %2, align 4
++  ret void
++}
++
++attributes #1 = { nounwind }
++attributes #2 = { nounwind memory(read) }
++
++!air.fragment = !{!0}
++!air.version = !{!20}
++!air.language_version = !{!21}
++!llvm.module.flags = !{}
++
++!0 = !{ptr @__main, !1, !3}
++!1 = !{!2}
++!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
++!3 = !{!4, !5, !6, !7, !8, !9, !10, !11, !12, !13}
++!4 = !{i32 0, !"air.fragment_input", !"user(slot12)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"user(slot12)"}
++!5 = !{i32 1, !"air.fragment_input", !"user(slot14)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float2", !"air.arg_name", !"user(slot14)"}
++!6 = !{i32 2, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"fs_tex_0"}
++!7 = !{i32 3, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"fs_tex_1"}
++!8 = !{i32 4, !"air.texture", !"air.location_index", i32 2, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"fs_tex_2"}
++!9 = !{i32 5, !"air.texture", !"air.location_index", i32 3, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"fs_tex_3"}
++!10 = !{i32 6, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"fs_smp_0"}
++!11 = !{i32 7, !"air.sampler", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"fs_smp_1"}
++!12 = !{i32 8, !"air.sampler", !"air.location_index", i32 2, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"fs_smp_2"}
++!13 = !{i32 9, !"air.sampler", !"air.location_index", i32 3, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"fs_smp_3"}
++!20 = !{i32 2, i32 3, i32 0}
++!21 = !{!"OpenGL GLSL", i32 1, i32 0, i32 0}
+diff --git a/translator/translator/tests/gl_uniform_vector_loads.rs b/translator/translator/tests/gl_uniform_vector_loads.rs
+index 26db54a1..9a1669c4 100644
+--- a/translator/translator/tests/gl_uniform_vector_loads.rs
++++ b/translator/translator/tests/gl_uniform_vector_loads.rs
+@@ -45,3 +45,45 @@ fn a_sampler2d_parameter_chosen_by_a_constant_index_samples_that_pair() {
+     spirv_val(&spv);
+ }
+ 
++
++// Dome Keeper (Godot's GL compatibility renderer): the helper is called twice, the caller stores the same unit before
++// each call, and the emitter lowers the switch over units to a chain of compares (one header per case, the last cases
++// joined by an inner phi). The sample must use the pair for unit 3, the third (texture/sampler index 2).
++#[test]
++fn a_sampler2d_parameter_stored_before_each_of_two_calls_samples_that_pair() {
++    let ll = include_str!("fixtures/gl/sampler2d_param_two_calls_switch_chain.ll");
++    let spv = translate_sanitized_native(ll, Stage::Fragment, &tmp()).expect("the outline lookups must translate");
++    let asm = disassemble(&spv).expect("disassemble");
++    if std::env::var_os("M2V_SHOW_ASM").is_some() { eprintln!("{asm}"); }
++    assert!(!asm.lines().any(|l| l.contains("OpPhi") && (l.contains("Image") || l.contains("Sampler"))), "no image/sampler phi left:\n{asm}");
++    // Both OpSampledImage combine the third sampler (its variable is bound right after the first two) and the third
++    // texture (read from the descriptor heap at the third of the texture slots the shader reads).
++    let lines: Vec<Vec<&str>> = asm.lines().map(|l| l.split_whitespace().collect()).collect();
++    let def = |id: &str| lines.iter().find(|w| w.len() > 2 && w[0] == id && w[1] == "=").cloned().unwrap_or_default();
++    let binding = |var: &str| lines.iter().find(|w| w.len() == 4 && w[0] == "OpDecorate" && w[1] == var && w[2] == "Binding")
++        .and_then(|w| w[3].parse::<u32>().ok());
++    let constant = |id: &str| { let d = def(id); (d.get(2) == Some(&"OpConstant")).then(|| d.last().and_then(|v| v.parse::<u32>().ok())).flatten() };
++    // image = OpLoad (OpAccessChain heap ([OpBitwiseAnd] (OpLoad (OpAccessChain table 0 <slot> 0)) [mask])) -> slot
++    let image_slot = |image: &str| -> Option<u32> {
++        let load = def(image);
++        let chain = def(load.last()?);
++        let mut index = def(chain.last()?);
++        if index.get(2) == Some(&"OpBitwiseAnd") { index = def(index.get(4)?); }
++        if index.get(2) != Some(&"OpLoad") { return None; }
++        let table = def(index.last()?);
++        constant(table.get(table.len().checked_sub(2)?)?)
++    };
++    let image_slots: Vec<u32> = lines.iter().filter(|w| w.len() == 5 && w[2] == "OpLoad").filter_map(|w| image_slot(w[0])).collect();
++    let sampler_bindings: Vec<u32> = lines.iter().filter(|w| w.len() == 5 && w[2] == "OpLoad").filter_map(|w| binding(w[4])).collect();
++    assert_eq!((image_slots.len(), sampler_bindings.len()), (4, 4), "four textures and four samplers are read:\n{asm}");
++    let (mut image_slots, mut sampler_bindings) = (image_slots, sampler_bindings);
++    image_slots.sort(); sampler_bindings.sort();
++    let samples: Vec<&Vec<&str>> = lines.iter().filter(|w| w.contains(&"OpSampledImage")).collect();
++    assert_eq!(samples.len(), 2, "{asm}");
++    for s in samples {
++        let (image, sampler) = (s[s.len() - 2], s[s.len() - 1]);
++        assert_eq!(image_slot(image), Some(image_slots[2]), "{image} is not the third texture:\n{asm}");
++        assert_eq!(def(sampler).last().and_then(|v| binding(v)), Some(sampler_bindings[2]), "{sampler} is not the third sampler:\n{asm}");
++    }
++    spirv_val(&spv);
++}

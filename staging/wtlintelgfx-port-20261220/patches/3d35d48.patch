@@ -1,0 +1,94 @@
+From 3d35d4829ae520dfc93458a5863d4540db9b557d Mon Sep 17 00:00:00 2001
+From: watchthelight <<email-redacted>>
+Date: Fri, 30 Oct 2026 15:57:28 -0400
+Subject: [PATCH] plugin: barrier before a draw that samples its own render
+ target
+
+---
+ plugin/NVMTLObjects.m |  2 ++
+ plugin/nvmtl_vk.c     | 15 +++++++++++++--
+ plugin/nvmtl_vk.h     |  1 +
+ 3 files changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 736d222..e26660a 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -3221,6 +3221,8 @@ - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+     nvmtl_retain_resource(_cb, nt);
+     nvmtl_surface_cpu_dump(nt->_parent ? nt->_parent : nt);
+     nvmtl_surface_in_for_cb(_cb, nt);
++    // the pass samples its own target: its draws need a barrier first (nvmtl_self_tex_barrier); xe-live bit 256 turns it off
++    if (_target && (nt->_parent ?: nt) == (_target->_parent ?: _target) && !(nvmtl_xe_live_mask_r(1) & 256)) _cb->_c.self_tex = 1;
+     { NVMTLTexture *rt = nt->_parent ? nt->_parent : nt; nvtrace("FTEX[%lu] %ux%u surf %u view %d", (unsigned long)i, [nt nvi]->w, [nt nvi]->h,
+         rt->_surf ? (unsigned)IOSurfaceGetID(rt->_surf) : 0u, nt->_parent != nil); }
+     if (nt->_tbView) nvmtl_vk_bind_texel_view(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, nt->_tbView, nt->_tbStorage);
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index d414317..8a7accc 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -3341,6 +3341,15 @@ static void nvmtl_fetch_barrier(nvk_cmdbuf *c)
+                           VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, NULL, 0, NULL);
+ }
+ // <wtl>
++static void nvmtl_self_tex_barrier(nvk_cmdbuf *c)
++{
++    // A draw that samples its own pass's attachment must see the earlier draws: Intel's render cache is not coherent
++    // with the sampler, so without this WindowServer's software cursor read stale display pixels (a square trail).
++    if (!c->self_tex || !c->in_rp || !nvmtl_fbfetch_on()) return;
++    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT };
++    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++                          VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, NULL, 0, NULL);
++}
+ static VkDescriptorSet nvmtl_fetch_set_make(nvk_cmdbuf *c, uint32_t mask);
+ static VkDescriptorSet nvmtl_fetch_set(nvk_cmdbuf *c, uint32_t mask)
+ {
+@@ -3814,7 +3823,7 @@ static VkResult nvmtl_make_render_pass(const nvk_pipeline *p, uint32_t load, VkR
+         { 0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+           VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0 },
+         { 0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+-          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT } };
++          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT } };
+     VkRenderPassCreateInfo rpci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, NULL, 0, n, atts, 1, &sp, fetch ? 3u : 2u, deps };
+     return pvkCreateRenderPass(g_dev, &rpci, NULL, out);
+ }
+@@ -5169,7 +5178,7 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
+               memset(c->pt_fs[c->pt_n], 0, sizeof c->pt_fs[c->pt_n]); }
+       } }
+     pvkCmdBeginRenderPass(c->cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+-    c->in_rp = 1;
++    c->in_rp = 1; c->self_tex = 0;
+     for (uint32_t i = 0; i < NVMTL_NCOL; i++) c->fetchview[i] = (i < ncol && cf[i]) ? ps->colview[i] : NULL;
+     if (p->pipe) nvmtl_vk_cmd_bind_pipeline(c, p);
+     VkViewport vp = { 0, (float)ps->h, (float)ps->w, -(float)ps->h, 0, 1 }; VkRect2D sc = { { 0, 0 }, { ps->w, ps->h } };
+@@ -5637,6 +5646,7 @@ void nvmtl_vk_cmd_draw(nvk_cmdbuf *c, uint32_t first, uint32_t count, uint32_t i
+ {
+     if (c->nobind) return;
+     const uint32_t n = instances ? instances : 1;
++    nvmtl_self_tex_barrier(c);   // <wtl>
+     const int split = nvmtl_fetch_split(c, count, n);
+     if (split == 2) {
+         for (uint32_t k = 0; k < n; k++) {
+@@ -5719,6 +5729,7 @@ void nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, ui
+     pvkCmdBindIndexBuffer(c->cb, (VkBuffer)idx->buf, offset, is32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+     if (c->nobind) return;
+     const uint32_t n = instances ? instances : 1;
++    nvmtl_self_tex_barrier(c);   // <wtl>
+     const int split = nvmtl_fetch_split(c, count, n);
+     if (split == 2) {
+         for (uint32_t k = 0; k < n; k++) {
+diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
+index fc56870..0c157d4 100644
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -68,6 +68,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
+                  unsigned in_rp, occlusion_reset; uint32_t wseq;
+                  void *fetchview[NVMTL_NCOL];   /* the open pass's colour views, read by [[color(n)]] framebuffer fetch */
+                  unsigned fetch_draw, topo;   /* the bound pipeline reads [[color(n)]] in this pass; last MTLPrimitiveType set */
++                 unsigned self_tex;   /* a texture bound in the open pass is also its colour attachment */
+                  // <wtl>
+                  /* the last framebuffer fetch set made in this command buffer and what it points at: a draw whose pass
+                     and mask are the same reuses it (Core Animation draws hundreds of fetch draws per pass) */
+-- 
+2.50.1 (Apple Git-155)
+

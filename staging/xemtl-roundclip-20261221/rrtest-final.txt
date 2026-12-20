@@ -1,0 +1,3 @@
+mask A8Unorm sample().a            FAIL inside-bad  4628 outside-bad     0 (square-corner-blue     0) corner BGRA 255,255,255,255 centre 255,255,255,255
+TOTAL FAIL cases: 1
+analytic-rrect SSBO/flat/noperspective: ok inside-bad 0 outside-bad 0 corner 255,255,255,255 centre 255,0,0,255

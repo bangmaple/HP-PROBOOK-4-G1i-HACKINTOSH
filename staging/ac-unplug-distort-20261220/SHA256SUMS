@@ -1,0 +1,6 @@
+9675c8b5279d0f71a1cc73161045503cf8124ab673b3898ab108e3e6ffaba340  accel-x14/XeGfxAccel.kext/Contents/MacOS/XeGfxAccel
+155bcbc69a83d14c670a9340331fd77adc75e47400438280012d95d45a73db84  accel-x14/XeGfxAccel.kext/Contents/Info.plist
+2d102a27c5b4fa415955c8f3761e55b314fb8f987ae3df9f258058325e8aae0a  patches/48-xegfxaccel-x14-short-waits-keep-mark.patch
+54c2358e3cc8678e38138942b427bf3981a0917d7d146bb4253a4e904a83bef7  build-accel-x14.sh
+7aeaeaf21968235615825f3449049240d5a8df471707278f0f45367315f343c1  install-accel-x14.sh
+235a00d433b3e4577483add22348cf93afc6c5b28188f09a977b74051eba396e  capture-unplug.sh

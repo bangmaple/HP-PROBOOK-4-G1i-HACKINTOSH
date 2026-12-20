@@ -1,0 +1,162 @@
+From 1ad0354d0ee247dd1cbc7e249e55e45595e8480d Mon Sep 17 00:00:00 2001
+From: bangmaple <9635615+bangmaple@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:13:50 +0700
+Subject: [PATCH 7/7] btcoex3: 0.7.1 build fixes after rebase onto upstream
+ 0.8.0-alpha.1 (CHANNELS_INFO 6 GHz field, rx_buf_used decl, scan v16 alias,
+ duplicate MLD labels)
+
+---
+ ForbiddenItlwm/WCL/WCL.hpp  |  5 +++++
+ include/ItlChannelsInfo.hpp | 35 ++++++++++++++++++++++++++++++++++-
+ itlwm/hal_iwx/ItlIwx.cpp    |  8 +++-----
+ itlwm/hal_iwx/ItlIwx.hpp    |  1 +
+ itlwm/hal_iwx/if_iwxvar.h   |  1 -
+ tools/build.py              |  4 ++--
+ 6 files changed, 45 insertions(+), 9 deletions(-)
+
+diff --git a/ForbiddenItlwm/WCL/WCL.hpp b/ForbiddenItlwm/WCL/WCL.hpp
+index 020d23a..67d86f4 100644
+--- a/ForbiddenItlwm/WCL/WCL.hpp
++++ b/ForbiddenItlwm/WCL/WCL.hpp
+@@ -259,6 +259,11 @@ static_assert(sizeof(ChannelInfo) == 0xc86, "ChannelInfo size");
+ 
+ using ItlChannelsInfo::NativeChannelInfo;
+ using ItlChannelsInfo::appendChannel;
++using ItlChannelsInfo::channelSpec20;
++using ItlChannelsInfo::ChannelBandIndex;
++using ItlChannelsInfo::kBand2GHz;
++using ItlChannelsInfo::kBand5GHz;
++using ItlChannelsInfo::kBand6GHz;
+ 
+ struct TrafficCounters {
+     uint64_t realtimeInfraTx;
+diff --git a/include/ItlChannelsInfo.hpp b/include/ItlChannelsInfo.hpp
+index e8b9f5b..d2cfc9b 100644
+--- a/include/ItlChannelsInfo.hpp
++++ b/include/ItlChannelsInfo.hpp
+@@ -20,7 +20,10 @@ struct NativeChannelInfo {
+     uint8_t reserved1[2];
+     uint32_t firmwareChannelSpec[400];
+     uint32_t channelBitmap[400];
+-    uint8_t reserved2[0x2720 - 0x1910];
++    uint8_t reserved2[400];
++    // IO80211 takes any channel above 14 for 5 GHz unless this byte is set (Ersiter/Eric-AirportItlwm, 0x1aa0).
++    uint8_t sixGHz[400];
++    uint8_t reserved3[0x2720 - 0x1c30];
+ };
+ static_assert(sizeof(NativeChannelInfo) == 0x2720, "CHANNELS_INFO native size");
+ static_assert(offsetof(NativeChannelInfo, country) == 8, "CHANNELS_INFO country");
+@@ -34,6 +37,36 @@ static_assert(offsetof(NativeChannelInfo, supports40MHz) == 0x96e, "CHANNELS_INF
+ static_assert(offsetof(NativeChannelInfo, supports80MHz) == 0xafe, "CHANNELS_INFO 80 MHz");
+ static_assert(offsetof(NativeChannelInfo, firmwareChannelSpec) == 0xc90, "CHANNELS_INFO firmware chanspec");
+ static_assert(offsetof(NativeChannelInfo, channelBitmap) == 0x12d0, "CHANNELS_INFO bitmap");
++static_assert(offsetof(NativeChannelInfo, sixGHz) == 0x1aa0, "CHANNELS_INFO 6 GHz flag");
++
++// btcoex3 (from our 6 GHz work): band-aware chanspec. Band bits: 2.4 GHz 0x0000, 5 GHz 0xc000, 6 GHz 0x4000, 0x1000 = 20 MHz.
++enum ChannelBandIndex : unsigned { kBand2GHz = 0, kBand5GHz = 1, kBand6GHz = 2 };
++inline uint16_t channelSpec20(unsigned channel, unsigned band) {
++    if (!channel || channel > 255)
++        return 0;
++    return uint16_t(channel | 0x1000 | (band == kBand5GHz ? 0xc000 : band == kBand6GHz ? 0x4000 : 0));
++}
++
++inline bool appendChannel(NativeChannelInfo &info, unsigned channel, unsigned band,
++                          bool dfs, bool passive, bool supports40MHz, bool supports80MHz)
++{
++    if (!channel || channel > 255 || info.count >= 400)
++        return false;
++    const bool fiveGHz = band == kBand5GHz, sixGHz = band == kBand6GHz;
++    unsigned index = info.count++;
++    uint16_t spec = channelSpec20(channel, band);
++    info.sixGHz[index] = sixGHz;
++    info.channelSpec[index] = spec;
++    info.firmwareChannelSpec[index] = spec;
++    info.channel[index] = channel;
++    info.dfs[index] = dfs;
++    info.passive[index] = passive;
++    info.supports40MHz[index] = supports40MHz;
++    info.supports80MHz[index] = supports80MHz;
++    info.channelBitmap[index] = 3U | (fiveGHz ? 4U : sixGHz ? 0x200U : 0U) |
++        (dfs ? 8U : 0U) | (passive ? 32U : 0U);
++    return true;
++}
+ 
+ inline bool appendChannel(NativeChannelInfo &info, unsigned channel, bool fiveGHz,
+                           bool dfs, bool passive, bool supports40MHz, bool supports80MHz)
+diff --git a/itlwm/hal_iwx/ItlIwx.cpp b/itlwm/hal_iwx/ItlIwx.cpp
+index fbc32be..e6e10ee 100644
+--- a/itlwm/hal_iwx/ItlIwx.cpp
++++ b/itlwm/hal_iwx/ItlIwx.cpp
+@@ -8405,6 +8405,7 @@ iwx_load_ucode_wait_alive(struct iwx_softc *sc)
+     if (err) {
+         ItlStartupFailure(sc->sc_pcitag, "hal:pnvm-load", err);
+         return err;
++    }
+ 
+     if (sc->sc_mtl && generation == sc->sc_generation) {
+         iwx_ctxt_info_free_fw_img(sc);
+@@ -23276,7 +23277,7 @@ int ItlIwx::
+ iwx_umac_scan_v16(struct iwx_softc *sc, int bgscan)
+ {
+     /* v14's packed payload and WCL scan semantics are shared for this path. */
+-    return iwx_umac_scan_v14(sc, bgscan);
++    return iwx_umac_scan_v14_and_above(sc, bgscan, 16);
+ }
+ 
+ void ItlIwx::
+@@ -35282,10 +35283,7 @@ sc->sc_uc.uc_lmac_error_event_table[0] = le32toh(
+             case IWX_MCC_UPDATE_CMD:
+             case IWX_TIME_EVENT_CMD:
+             case IWX_STATISTICS_CMD:
+-            case IWX_SCD_QUEUE_CFG:
+-            case IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_RX_BAID_CONFIG):
+-            case IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_SCD_QUEUE_CONFIG):
+-            case IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_SEC_KEY): {
++            case IWX_SCD_QUEUE_CFG: {
+                 size_t pkt_len;
+                 
+                 if (qid != IWX_DQA_CMD_QUEUE ||
+diff --git a/itlwm/hal_iwx/ItlIwx.hpp b/itlwm/hal_iwx/ItlIwx.hpp
+index e5fa297..cfacdaf 100644
+--- a/itlwm/hal_iwx/ItlIwx.hpp
++++ b/itlwm/hal_iwx/ItlIwx.hpp
+@@ -372,6 +372,7 @@ public:
+     int    iwx_run_init_mvm_ucode(struct iwx_softc *, int);
+     int    iwx_config_ltr(struct iwx_softc *);
+     void    iwx_update_rx_desc(struct iwx_softc *, struct iwx_rx_ring *, int, int);
++    size_t iwx_rx_buf_used(struct iwx_softc *, const uint8_t *);
+     int    iwx_rx_addbuf(struct iwx_softc *, int, int);
+     int    iwx_rxmq_get_signal_strength(struct iwx_softc *, struct iwx_rx_mpdu_desc *);
+     void    iwx_rx_rx_phy_cmd(struct iwx_softc *, struct iwx_rx_packet *,
+diff --git a/itlwm/hal_iwx/if_iwxvar.h b/itlwm/hal_iwx/if_iwxvar.h
+index 4d6b1f3..a14b258 100644
+--- a/itlwm/hal_iwx/if_iwxvar.h
++++ b/itlwm/hal_iwx/if_iwxvar.h
+@@ -751,7 +751,6 @@ struct iwx_softc {
+ 	int sc_fw_chunk_done;
+ 	int sc_init_complete;
+ 	/* PNVM_INIT_COMPLETE_NTFY status; ISR only stores it, load path publishes. */
+-	uint32_t sc_pnvm_status;
+ #define IWX_INIT_COMPLETE	0x01
+ #define IWX_CALIB_COMPLETE	0x02
+ #define IWX_PNVM_COMPLETE    0x04
+diff --git a/tools/build.py b/tools/build.py
+index f4ed22d..ef76daf 100644
+--- a/tools/build.py
++++ b/tools/build.py
+@@ -10,10 +10,10 @@ Each target is a separate kext; never load one on the other macOS version."""
+ import argparse,concurrent.futures,hashlib,os,plistlib,re,subprocess,sys
+ from pathlib import Path
+ R=Path(__file__).resolve().parents[1]
+-NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.8.0'
++NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.1'
+ # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
+ TARGETS={
+-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.8.0-alpha.1',skip=('macOS15','macOS14','macOS13')),
++    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.1-btcoex3',skip=('macOS15','macOS14','macOS13')),
+     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.8.0-alpha.1-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
+     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.8.0-alpha.1-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),
+-- 
+2.50.1 (Apple Git-155)
+

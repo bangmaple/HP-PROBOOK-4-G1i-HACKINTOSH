@@ -1,0 +1,130 @@
+From dff20b3540c233ed0c8d16cd5102219c55fa4b59 Mon Sep 17 00:00:00 2001
+From: bangmaple <9635615+bangmaple@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:08:21 +0700
+Subject: [PATCH] translator: barrier execution scope from the callee, memory
+ scope
+
+translator: barrier execution scope from the callee, memory scope from the operand
+
+(picked from WTLNvidiaGfx 66135fcc, translator/ paths only)
+---
+ .../src/native/emitter/ops/air_calls.rs       | 27 ++++++++++++++-----
+ .../src/native/tests/threadgroup.rs           | 19 ++++++++++---
+ 2 files changed, 36 insertions(+), 10 deletions(-)
+
+diff --git a/translator/translator/src/native/emitter/ops/air_calls.rs b/translator/translator/src/native/emitter/ops/air_calls.rs
+index cee391ca..d5d9257b 100644
+--- a/translator/translator/src/native/emitter/ops/air_calls.rs
++++ b/translator/translator/src/native/emitter/ops/air_calls.rs
+@@ -15,10 +15,15 @@ impl Emitter {
+                         call.args.len()
+                     ));
+                 }
+-                let execution = air_barrier_execution_scope(call)?;
++                // The callee names the execution scope; the last operand is Metal's thread_scope argument, which
++                // is the MEMORY scope (simdgroup_barrier(flags, thread_scope_threadgroup) emits
++                // air.simdgroup.barrier(flags, 1)). Reading that operand as the execution scope turned simdgroup
++                // barriers into workgroup barriers (BAR.SYNC) and threadgroup barriers with a simdgroup memory scope
++                // into subgroup-only barriers.
++                let execution = air_barrier_execution_scope(call);
+                 let scope = self.const_uint(execution as u32)?;
+                 let memory_scope =
+-                    self.const_uint(air_barrier_memory_scope(call, execution) as u32)?;
++                    self.const_uint(air_barrier_memory_scope(call, air_barrier_operand_scope(call)?) as u32)?;
+                 let semantics = self.const_uint(air_barrier_memory_semantics(call).bits())?;
+                 instructions.push(Self::inst(
+                     Op::ControlBarrier,
+@@ -576,7 +581,16 @@ fn air_barrier_memory_semantics(call: &LlCall) -> MemorySemantics {
+     semantics
+ }
+ 
+-fn air_barrier_execution_scope(call: &LlCall) -> Result<Scope, String> {
++fn air_barrier_execution_scope(call: &LlCall) -> Scope {
++    if call.callee == "air.simdgroup.barrier" {
++        Scope::Subgroup
++    } else {
++        Scope::Workgroup
++    }
++}
++
++// Metal thread_scope values as AIR spells them: 1 threadgroup, 2 device, 4 simdgroup (0, thread, has no barrier meaning).
++fn air_barrier_operand_scope(call: &LlCall) -> Result<Scope, String> {
+     let scope_index = call.args.len().saturating_sub(1);
+     match call
+         .args
+@@ -584,14 +598,15 @@ fn air_barrier_execution_scope(call: &LlCall) -> Result<Scope, String> {
+         .and_then(|arg| air_i32_literal(&arg.value))
+     {
+         Some(1) => Ok(Scope::Workgroup),
++        Some(2) => Ok(Scope::Device),
+         Some(4) => Ok(Scope::Subgroup),
+         Some(other) => Err(format!(
+-            "native emitter: {} states execution scope {other}, which is neither AIR's threadgroup \
+-             (1) nor its simdgroup (4)",
++            "native emitter: {} states memory scope {other}, which is none of AIR's threadgroup (1), \
++             device (2) or simdgroup (4)",
+             call.callee
+         )),
+         None => Err(format!(
+-            "native emitter: {} has no constant execution scope operand",
++            "native emitter: {} has no constant memory scope operand",
+             call.callee
+         )),
+     }
+diff --git a/translator/translator/src/native/tests/threadgroup.rs b/translator/translator/src/native/tests/threadgroup.rs
+index a80bc1c6..da83f305 100644
+--- a/translator/translator/src/native/tests/threadgroup.rs
++++ b/translator/translator/src/native/tests/threadgroup.rs
+@@ -2945,7 +2945,7 @@ declare i1 @air.simd_is_first()
+ }
+ 
+ #[test]
+-fn native_barrier_execution_scope_comes_from_the_operand_not_the_callee() {
++fn native_barrier_execution_scope_comes_from_the_callee_memory_scope_from_the_operand() {
+     fn barrier_scopes(ll: &str, label: &str) -> Vec<(u32, u32, u32)> {
+         let tmp = std::env::temp_dir().join(format!(
+             "metal2vulkan_barrier_scope_{label}_{}",
+@@ -3027,9 +3027,11 @@ declare void @air.simdgroup.barrier(i32, i32)
+                  tail call void @air.simdgroup.barrier(i32 2, i32 4)"),
+             "simd"
+         ),
++        // simdgroup_barrier(mem_threadgroup, thread_scope_threadgroup): a simdgroup barrier whose memory scope is
++        // the threadgroup - it must never become a workgroup (BAR.SYNC) barrier.
+         vec![
+             (
+-                Scope::Workgroup as u32,
++                Scope::Subgroup as u32,
+                 Scope::Workgroup as u32,
+                 workgroup_memory
+             ),
+@@ -3040,6 +3042,15 @@ declare void @air.simdgroup.barrier(i32, i32)
+             ),
+         ]
+     );
++    // threadgroup_barrier(mem_threadgroup, thread_scope_simdgroup): still a whole-threadgroup execution barrier.
++    assert_eq!(
++        barrier_scopes(&ll("  tail call void @air.wg.barrier(i32 2, i32 4)"), "wgsimd"),
++        vec![(
++            Scope::Workgroup as u32,
++            Scope::Subgroup as u32,
++            workgroup_memory
++        )]
++    );
+     assert_eq!(
+         barrier_scopes(&ll("  tail call void @air.wg.barrier(i32 8, i32 1)"), "wg"),
+         vec![(
+@@ -3055,12 +3066,12 @@ declare void @air.simdgroup.barrier(i32, i32)
+     ));
+     let _ = std::fs::create_dir_all(&tmp);
+     let err = crate::translate_sanitized_native(
+-        &ll("  tail call void @air.wg.barrier(i32 2, i32 2)"),
++        &ll("  tail call void @air.wg.barrier(i32 2, i32 3)"),
+         Stage::Kernel,
+         &tmp,
+     )
+     .expect_err("undefined barrier scope");
+-    assert!(err.contains("execution scope 2"), "{err}");
++    assert!(err.contains("memory scope 3"), "{err}");
+     let _ = std::fs::remove_dir_all(&tmp);
+ }
+ 

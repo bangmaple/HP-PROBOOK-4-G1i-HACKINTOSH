@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>ac</key>
+	<dict>
+		<key>bdprochot</key>
+		<integer>0</integer>
+		<key>epp</key>
+		<integer>0</integer>
+		<key>gpu_min</key>
+		<integer>2250</integer>
+		<key>pl1</key>
+		<integer>1024</integer>
+		<key>pl2</key>
+		<integer>1024</integer>
+		<key>pl3</key>
+		<integer>-1</integer>
+		<key>pl4</key>
+		<integer>-1</integer>
+		<key>preset</key>
+		<string>custom</string>
+		<key>turbo</key>
+		<integer>1</integer>
+	</dict>
+	<key>autoclamp</key>
+	<integer>1</integer>
+	<key>control</key>
+	<integer>1</integer>
+	<key>dc</key>
+	<dict>
+		<key>bdprochot</key>
+		<integer>0</integer>
+		<key>epp</key>
+		<integer>192</integer>
+		<key>gpu_min</key>
+		<integer>800</integer>
+		<key>pl1</key>
+		<integer>20</integer>
+		<key>pl2</key>
+		<integer>35</integer>
+		<key>pl3</key>
+		<integer>-1</integer>
+		<key>pl4</key>
+		<integer>-1</integer>
+		<key>preset</key>
+		<string>saver</string>
+		<key>turbo</key>
+		<integer>0</integer>
+	</dict>
+</dict>
+</plist>

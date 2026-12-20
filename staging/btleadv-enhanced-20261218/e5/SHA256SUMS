@@ -1,0 +1,5 @@
+face9889236e1afd915bb6c4cf08eeb1ef13b84a416ca2474a262c89fd38bab3  ./BTLEAdvFixup.kext/Contents/Info.plist
+6d5c5f5e678fe5bbb6c0d1f2df7342edf7055907a2198ace9861b2a4b5f0169f  ./BTLEAdvFixup.kext/Contents/MacOS/BTLEAdvFixup
+5ef05ff2f25ade64b6e00b749bbc77f235814cfb26c786b7484ba25ab7d9c001  ./README.md
+970a6ab8aea0b7338cc55b3d2800f53755c6f2d64fbd0d0c0c1ce45d7d10f959  ./btleadv-0.9.14d3-vs-0.9.14d2.patch
+3470a4103bc48d052c57b7dbf66d37b4d03e8cf458ffbc38f701b8c4af5c0196  ./btleadv_hfp.cpp

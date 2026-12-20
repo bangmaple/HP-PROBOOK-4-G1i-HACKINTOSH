@@ -1,0 +1,126 @@
+--- a/gpu/xegfx/shim/src/fbsd/xg_vm.c
++++ b/gpu/xegfx/shim/src/fbsd/xg_vm.c
+@@ -1181,7 +1181,83 @@
+ 			xg_vm_sunbusy(m);
+ 		else
+ 			vm_page_xunbusy(m);
++	}
++	return (m);
++}
++
++/*
++ * gemini-gpu-20261219: shmem (swap object) pages in multi-page runs.  i915's shmem get_pages grabs an object's pages
++ * one at a time (linuxkpi shmem_read_mapping_page_gfp -> vm_page_grab_valid), and every missing page used to be its
++ * own physically contiguous IOBufferMemoryDescriptor: ~7 us a page, ~120 ms inside execbuffer (eb_pin_vma) for the
++ * first bind of a 64 MB object.  Chrome's Skia Graphite allocates fresh 20-50 MB MSAA colour/depth targets almost
++ * every frame of an animation (gemini.google.com), so each submit took ~60 ms and the GPU sat idle.
++ * On a miss in a swap object, allocate the hole that follows pindex (at most xg_vm_shmem_run pages, never past the
++ * object's end) as ONE run, zero it once, and insert its pages valid and unbusied, as pages a put_pages left behind;
++ * the next grabs find them.  pindex's page is returned exclusive-busied, like xg_vm_alloc_obj().  Pages of a run are
++ * freed one by one (nlive), as for any multi-page run.  XNU's contiguous scan can be slow when RAM is fragmented: a
++ * failed or slow (> 20 ms) run allocation turns runs off for 60 s (single pages, the old path).
++ */
++int xg_vm_shmem_run = 16;	/* pages per run (64 KB); 0 or 1 = one IOKit allocation per page */
++volatile unsigned long long xg_vm_srun_runs, xg_vm_srun_pages, xg_vm_srun_fallbacks, xg_vm_srun_backoffs;
++static volatile unsigned long long xg_vm_srun_until;	/* mach_absolute_time: no runs before this */
++#define	XG_VM_SRUN_SLOW	20000000ull	/* mach_absolute_time units are ns on x86 */
++#define	XG_VM_SRUN_COOL	60000000000ull
++
++static vm_page_t
++xg_vm_alloc_shmem(vm_object_t object, vm_pindex_t pindex, int req, struct pctrie_iter *pages)
++{
++	struct xg_vm_run *r = NULL;
++	u_long max = (u_long)MAX(xg_vm_shmem_run, 0), hole, i, used;
++	unsigned long long t0, t1;
++	vm_page_t m;
++
++	if (max < 2 || (object->flags & OBJ_SWAP) == 0 || object->memattr != VM_MEMATTR_DEFAULT ||
++	    pindex + 1 >= object->size || mach_absolute_time() < xg_vm_srun_until)
++		return (xg_vm_alloc_obj(object, pindex, req, pages));
++	max = MIN(max, (u_long)(object->size - pindex));
++	for (hole = 1; hole < max && vm_radix_lookup(&object->rtree, pindex + hole) == NULL; hole++)
++		;
++	if (hole < 2)
++		return (xg_vm_alloc_obj(object, pindex, req, pages));
++	t0 = mach_absolute_time();
++	for (; hole >= 2; hole >>= 1) {
++		r = xg_vm_run_alloc(hole, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0, VM_MEMATTR_DEFAULT, XG_RUN_PAGES, NULL);
++		if (r != NULL)
++			break;
++		atomic_add_64(&xg_vm_srun_fallbacks, 1);
++	}
++	t1 = mach_absolute_time();
++	if (r == NULL || t1 - t0 > XG_VM_SRUN_SLOW) {
++		xg_vm_srun_until = t1 + XG_VM_SRUN_COOL;
++		atomic_add_64(&xg_vm_srun_backoffs, 1);
++	}
++	if (r == NULL)
++		return (xg_vm_alloc_obj(object, pindex, req, pages));
++	memset(r->kva, 0, ptoa(hole));
++	for (used = 0; used < hole; used++) {
++		m = &r->pages[used];
++		m->flags |= PG_ZERO;
++		if (used > 0)
++			m->valid = VM_PAGE_BITS_ALL;
++		m->busy_lock = used == 0 ? VPB_CURTHREAD_EXCLUSIVE : VPB_UNBUSIED;
++		if (xg_vm_insert(m, object, pindex + used) != 0) {
++			m->busy_lock = VPB_UNBUSIED;
++			break;
++		}
+ 	}
++	for (i = used; i < hole; i++)
++		xg_vm_page_release(&r->pages[i]);	/* never inserted: drops the run's live count */
++	if (pages != NULL)
++		pctrie_iter_reset(pages);
++	if (used == 0)
++		return (xg_vm_alloc_obj(object, pindex, req, pages));
++	atomic_add_64(&xg_vm_srun_runs, 1);
++	atomic_add_64(&xg_vm_srun_pages, used);
++	m = &r->pages[0];
++	if ((req & VM_ALLOC_WIRED) != 0)
++		xg_vm_wire(m);
++	if ((req & VM_ALLOC_SBUSY) != 0)
++		m->busy_lock = VPB_SHARERS_WORD(1);
+ 	return (m);
+ }
+ 
+@@ -1218,7 +1294,7 @@
+ 			*mp = NULL;
+ 			return (VM_PAGER_FAIL);
+ 		}
+-		if ((m = xg_vm_alloc_obj(object, pindex, pflags, &pages)) != NULL)
++		if ((m = xg_vm_alloc_shmem(object, pindex, pflags, &pages)) != NULL)
+ 			break;
+ 	}
+ 	if ((m->flags & PG_ZERO) == 0)
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -1923,6 +1923,10 @@
+ /* §37.17: userptr holds (first pins of imported pages): count, pages, and where the time goes (fbsd/xg_vm.c) */
+ extern "C" volatile unsigned long long xg_uhold_n, xg_uhold_pages, xg_uhold_t_total, xg_uhold_t_runs, xg_uhold_t_prepare,
+     xg_uhold_t_physseg, xg_uhold_t_max, xg_uhold_new_runs, xg_uhold_shared, xg_unwire_pages, xg_unwire_t;
++extern "C" int xg_vm_shmem_run;	/* gemini-gpu-20261219: shmem pages per IOKit run */
++extern "C" volatile unsigned long long xg_vm_srun_runs, xg_vm_srun_pages, xg_vm_srun_fallbacks, xg_vm_srun_backoffs;
++SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_run, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_shmem_run, 0,
++    "shmem GEM pages allocated per contiguous IOKit run (default 16; 0 = one allocation per page, the old path)");
+ extern "C" unsigned long long xg_surf_imports, xg_surf_pages, xg_surf_ns, xg_surf_ranges, xg_surf_frees, xg_surf_live,
+     xg_surf_fail;
+ static int
+@@ -1945,6 +1949,9 @@
+ 		    "\nsurface imports %llu (%llu pages, %llu ranges, %llu ns/page), freed %llu, live %llu, failed %llu",
+ 		    xg_surf_imports, xg_surf_pages, xg_surf_ranges, xg_surf_pages ? xg_surf_ns / xg_surf_pages : 0ull,
+ 		    xg_surf_frees, xg_surf_live, xg_surf_fail);
++	if (n > 0 && n < (int)sizeof buf)
++		n += snprintf(buf + n, sizeof buf - (size_t)n, "\nshmem runs: max %d, runs %llu, pages %llu, fallbacks %llu, backoffs %llu",
++		    xg_vm_shmem_run, xg_vm_srun_runs, xg_vm_srun_pages, xg_vm_srun_fallbacks, xg_vm_srun_backoffs);
+ 	return SYSCTL_OUT(req, buf, (size_t)n + 1);
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xegfx_uhold, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+@@ -2043,6 +2050,7 @@
+ 	&sysctl__debug_xegfx_eb,
+ 	&sysctl__debug_xegfx_rq,
+ 	&sysctl__debug_xegfx_uhold,
++	&sysctl__debug_xegfx_shmem_run,
+ 	&sysctl__debug_xegfx_gt,
+ 	&sysctl__debug_xegfx_gt_act,
+ 	&sysctl__debug_xegfx_gt_min,

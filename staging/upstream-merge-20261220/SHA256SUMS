@@ -1,0 +1,9 @@
+66120d9e5213b6f1e1a389da0cf52081632044dac2bb1425ec7266d492f95b68  ./README.md
+7ea36253c5b2f7ee3e6f582f59b9b890d3dd5e6af7eada5130b42cf601938714  ./S0ixStandby/S0ixStandby.kext/Contents/Info.plist
+290282517618acccc35b4345b6e748ae9035589124d58d4d1d276613a68563c8  ./S0ixStandby/S0ixStandby.kext/Contents/MacOS/S0ixStandby
+4115b93081906b45bdcdf2bbab602081b276bdfd775767ccd42d8bdf3405ea94  ./S0ixStandby/build.sh
+d06da995c8a178399dbb28e8d3bef60dac853fbe05f6b7fb062e45982d5c4035  ./S0ixStandby/hp-merged-vs-upstream-0.10.11.patch
+ccf3e6f4d8bbd6adb3ac566a3a7d10589dc4ef5e517683573d8b75df28b51042  ./S0ixStandby/hp10d-vs-upstream-0.10.5.patch
+e1b4657a320e7726f6699efd4b3a3f50a1056b7a7344706e9a10aa2ce888c1ca  ./S0ixStandby/upstream-0.10.6-0.10.11-onto-hp10d.patch
+d01fae07e9cc40dead9570a007c2a7ed1e595b3b83bc72c74c960d523c5a4291  ./install.sh
+95a03b784a1437abdfb4765f19d227bb92f4733885e069a4da2262306f715327  ./rollback.sh

@@ -1,0 +1,39 @@
+From a62a185bd9b85925e8c66283a34a64157780110f Mon Sep 17 00:00:00 2001
+From: bangmaple <9635615+bangmaple@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:08:20 +0700
+Subject: [PATCH] Translator: Apple GL's gld.* helpers are splice-able like
+ internal ones
+
+Apple's OpenGL links gld.cube_vector_to_uv / gld.compute_lod_texture2d_array_cubeAsArray
+into the shader as external definitions. The LOD helper takes a texture unit's state as a
+pointer into the GL uniform block, which cannot cross a call, and the cursor-call splice
+only inlines internal helpers: 'helper @gld.compute_lod_texture2d_array_cubeAsArray
+parameter %3 is passed a descriptor-backed pointer whose byte cursor cannot cross the call'
+(Stellaris's system view, 4 refusals). Definitions named @gld.* count as internal.
+
+(cherry picked from commit c68b17f5089d071537eda93a89c0b0a2d0dfc542)
+(cherry picked from commit 2314db3eb0a3a82393d9fbbcc3ec0d953a8b5f81)
+(cherry picked from commit 44aa84cb0f02a03ff9dbc00d7d284df4aa3b887a)
+
+(picked from WTLNvidiaGfx 8d95d429, translator/ paths only)
+---
+ translator/translator/src/native/inline.rs | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/translator/translator/src/native/inline.rs b/translator/translator/src/native/inline.rs
+index 39924483..94c59c9d 100644
+--- a/translator/translator/src/native/inline.rs
++++ b/translator/translator/src/native/inline.rs
+@@ -263,7 +263,11 @@ fn parse_def_header(header: &str) -> Option<DefSig> {
+     }
+     let pre = rest[..at].trim();
+     let pre_words: Vec<&str> = pre.split_whitespace().collect();
+-    let internal = pre_words.contains(&"internal");
++    // Apple's OpenGL links its helpers (gld.cube_vector_to_uv, gld.compute_lod_texture2d_array_cubeAsArray, ...) into the
++    // shader as external definitions, though nothing outside the module calls them. A descriptor-backed pointer (a texture
++    // unit's state in the GL uniform block) passed to one cannot cross the call, so they must be splice-able like internal
++    // helpers ("byte cursor cannot cross the call"; Stellaris's system view).
++    let internal = pre_words.contains(&"internal") || name.starts_with("@gld.");
+     let ret_ty = ret_type_from_pre(pre).unwrap_or_default();
+     let close = matching_paren(rest, paren)?;
+     let params_str = &rest[paren + 1..close];

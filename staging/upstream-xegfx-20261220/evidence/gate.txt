@@ -1,0 +1,9 @@
+gate core: 03f3e350bd7423926551ec8081e687e237ed09c2d298a81a42ea4e200dd11fc0 installed 03f3e350bd7423926551ec8081e687e237ed09c2d298a81a42ea4e200dd11fc0
+gate accel: 9675c8b5279d0f71a1cc73161045503cf8124ab673b3898ab108e3e6ffaba340 installed 9675c8b5279d0f71a1cc73161045503cf8124ab673b3898ab108e3e6ffaba340
+gate display: a2df8e7857ba20f6e306a14a4d7e6ef880ff84b774bd007b620280ade9c7781c installed a2df8e7857ba20f6e306a14a4d7e6ef880ff84b774bd007b620280ade9c7781c
+link check ok
+kpi check ok (463 symbols)
+shadow check ok (5515 defined symbols)
+rendezvous/mp_cpus_call imports in installed XeGfx/Accel/Display: 0/0/0
+ioreg XeGfxProbe plane-surf-1-a = 0xff600000 (>= GUC_GGTT_TOP 0xfee00000), pipe-a-lit 1; XeGfxPost plane-surf-1-a after K2 = 0x17cb000
+kmutil print-diagnostics -p /Library/Extensions/XeGfx.kext: Bad code signature (ad-hoc, same for the installed one), Dependencies OK

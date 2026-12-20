@@ -1,0 +1,68 @@
+2026-12-20 01:28:02.475 Df kernel[0:1e9] (AppleSmartBatteryManager) SmartBattery: notification received in message()
+2026-12-20 01:28:02.549 Df kernel[0:7b] PMRD: clamshell closed 0, disabled 0/0, desktopMode 0, ac 0
+2026-12-20 01:28:02.652 Df kernel[0:163] (XeGfxAccel) NMXAccel: X13: composite finished after 292789 us -- armed complete, not unfinished (6 so far)
+2026-12-20 01:28:02.653 F  kernel[0:34fd25] (IOAcceleratorFamily2) NVIDIAAccelerator: IOAccelDisplayPipeTransaction time out after 300ms. framebufferIndex=0
+2026-12-20 01:28:02.653 F  kernel[0:34fd25] (IOAcceleratorFamily2) 	framebufferIndex=0, wsaa=17
+2026-12-20 01:28:02.653 F  kernel[0:34fd25] (IOAcceleratorFamily2) 	eventInterruptEnabled=0, transactionInterruptEnabled=1, vblInterruptEnabled=0
+2026-12-20 01:28:02.653 F  kernel[0:34fd25] (IOAcceleratorFamily2) 	powerOff=0, pipeTerminated=0, acceleratorEnabled=1, fWSAA=17
+2026-12-20 01:28:02.653 F  kernel[0:34fd25] (IOAcceleratorFamily2) 	lastIOGraphicsMessageEvent=93, fbIndex=0
+2026-12-20 01:28:02.653 F  kernel[0:34fd25] (IOAcceleratorFamily2) 	transactionQueueReadCount=208881, transactionQueueWriteCount=208882
+2026-12-20 01:28:02.653 F  kernel[0:34fd25] (IOAcceleratorFamily2) lastCompletedTransaction: ID=208883 dirtyBits=0x101 options=0x1
+2026-12-20 01:28:02.653 F  kernel[0:34fd25] (IOAcceleratorFamily2) 	pendingTransaction ID=208884, isTransactionComplete()=0, dirtyBits=0x101, options=0x1, errorCode=0x0, submittedReturn=0xe0014042
+2026-12-20 01:28:02.653 F  kernel[0:34fd25] (IOAcceleratorFamily2) 	readTransaction ID=208885, dirtyBits=0x101, options=0x1, errorCode=0x0, submittedReturn=0xe0014042, event is finished
+2026-12-20 01:28:02.968 Df kernel[0:34b1ef] PMRD: setAggressiveness(0) kPMMinutesToSleep = 0
+2026-12-20 01:28:02.968 Df kernel[0:34b1ef] PMRD: setAggressiveness(0) kPMMinutesToDim = 5
+2026-12-20 01:28:02.968 Df kernel[0:7b] PMRD: aggressiveness changed: system 0->0, display 5
+2026-12-20 01:28:02.968 Df kernel[0:7b] PMRD: idle time -> 0 ms (ena 0)
+2026-12-20 01:28:02.968 Df kernel[0:7b] PMRD: extra sleep timer changed
+2026-12-20 01:28:03.117 F  kernel[0:34fd25] (IOAcceleratorFamily2) 	transactionQueueReadCount=208883, transactionQueueWriteCount=208884
+2026-12-20 01:28:03.117 F  kernel[0:34fd25] (IOAcceleratorFamily2) lastCompletedTransaction: ID=208885 dirtyBits=0x101 options=0x1
+2026-12-20 01:28:03.117 F  kernel[0:34fd25] (IOAcceleratorFamily2) 	pendingTransaction ID=208886, isTransactionComplete()=0, dirtyBits=0x101, options=0x1, errorCode=0x0, submittedReturn=0xe0014042
+2026-12-20 01:28:03.117 F  kernel[0:34fd25] (IOAcceleratorFamily2) 	readTransaction ID=208887, dirtyBits=0x101, options=0x1, errorCode=0x0, submittedReturn=0xe0014042, event is finished
+2026-12-20 01:28:03.224 Df kernel[0:351ce7] (XeGfx) Asynchronous wait on fence drmn0:xnu[100154]:cf54 timed out (hint:0xffffff7f9db96740)
+2026-12-20 01:28:03.225 Df kernel[0:351ce7] (XeGfx) Asynchronous wait on fence drmn0:xnu[100154]:cf56 timed out (hint:0xffffff7f9db96740)
+2026-12-20 01:28:03.225 Df kernel[0:351ce7] (XeGfx) Asynchronous wait on fence drmn0:xnu[100075]:94eb0 timed out (hint:0xffffff7f9db96740)
+2026-12-20 01:28:03.819 Df kernel[0:163] (XeGfxAccel) NMXAccel: iop: GPU not idle after 0 us -- arming anyway (1 so far)
+2026-12-20 01:28:03.946 Df kernel[0:2c3] (AppleSmartBatteryManager) SmartBattery: notification received in message()
+2026-12-20 01:28:04.115 Df kernel[0:35192a] (XeGfxAccel) NMXAccel: iop: surface 21: its composite finished 295568 us after the flip stopped waiting for it (2 so far)
+2026-12-20 01:28:04.115 Df kernel[0:35192a] (XeGfxAccel) NMXAccel: iop: surface 21: its composite finished 295584 us after the flip stopped waiting for it (2 so far)
+2026-12-20 01:28:04.116 Df kernel[0:1e9] (XeGfxAccel) NMXAccel: X13: composite finished after 279877 us -- armed complete, not unfinished (7 so far)
+2026-12-20 01:28:04.249 Df kernel[0:351ce7] (XeGfx) Asynchronous wait on fence drmn0:xnu[100154]:cf66 timed out (hint:0xffffff7f9db96740)
+2026-12-20 01:28:04.417 F  kernel[0:331cd0] (IOAcceleratorFamily2) NVIDIAAccelerator: IOAccelDisplayPipeTransaction time out after 300ms. framebufferIndex=0
+2026-12-20 01:28:04.417 F  kernel[0:331cd0] (IOAcceleratorFamily2) 	framebufferIndex=0, wsaa=17
+2026-12-20 01:28:04.417 F  kernel[0:331cd0] (IOAcceleratorFamily2) 	eventInterruptEnabled=0, transactionInterruptEnabled=1, vblInterruptEnabled=0
+2026-12-20 01:28:04.417 F  kernel[0:331cd0] (IOAcceleratorFamily2) 	powerOff=0, pipeTerminated=0, acceleratorEnabled=1, fWSAA=17
+2026-12-20 01:28:04.417 F  kernel[0:331cd0] (IOAcceleratorFamily2) 	lastIOGraphicsMessageEvent=93, fbIndex=0
+2026-12-20 01:28:04.417 F  kernel[0:331cd0] (IOAcceleratorFamily2) 	transactionQueueReadCount=208885, transactionQueueWriteCount=208886
+2026-12-20 01:28:04.417 F  kernel[0:331cd0] (IOAcceleratorFamily2) lastCompletedTransaction: ID=208887 dirtyBits=0x101 options=0x1
+2026-12-20 01:28:04.417 F  kernel[0:331cd0] (IOAcceleratorFamily2) 	pendingTransaction ID=208888, isTransactionComplete()=0, dirtyBits=0x101, options=0x1, errorCode=0x0, submittedReturn=0xe0014042
+2026-12-20 01:28:04.417 F  kernel[0:331cd0] (IOAcceleratorFamily2) 	readTransaction ID=208889, dirtyBits=0x101, options=0x1, errorCode=0x0, submittedReturn=0xe0014042, event is finished
+2026-12-20 01:28:04.456 Df kernel[0:1e9] (XeGfxAccel) NMXAccel: X13: composite finished after 335756 us -- armed complete, not unfinished (8 so far)
+2026-12-20 01:28:04.499 Df kernel[0:35192a] (XeGfxAccel) NMXAccel: iop: surface 284: its composite finished 281695 us after the flip stopped waiting for it (3 so far)
+2026-12-20 01:28:04.499 Df kernel[0:35192a] (XeGfxAccel) NMXAccel: iop: surface 284: its composite finished 281710 us after the flip stopped waiting for it (3 so far)
+2026-12-20 01:28:04.767 F  kernel[0:331cd0] (IOAcceleratorFamily2) 	transactionQueueReadCount=208886, transactionQueueWriteCount=208887
+2026-12-20 01:28:04.767 F  kernel[0:331cd0] (IOAcceleratorFamily2) lastCompletedTransaction: ID=208888 dirtyBits=0x101 options=0x1
+2026-12-20 01:28:04.767 F  kernel[0:331cd0] (IOAcceleratorFamily2) 	pendingTransaction ID=208889, isTransactionComplete()=0, dirtyBits=0x101, options=0x1, errorCode=0x0, submittedReturn=0xe0014042
+2026-12-20 01:28:04.767 F  kernel[0:331cd0] (IOAcceleratorFamily2) 	readTransaction ID=208890, dirtyBits=0x101, options=0x1, errorCode=0x0, submittedReturn=0xe0014042, event is finished
+2026-12-20 01:28:05.273 Df kernel[0:351ce7] (XeGfx) Asynchronous wait on fence drmn0:xnu[100075]:94ec8 timed out (hint:0xffffff7f9db96740)
+2026-12-20 01:28:05.469 Df kernel[0:1e9] (XeGfxAccel) NMXAccel: iop: GPU not idle after 0 us -- arming anyway (2 so far)
+2026-12-20 01:28:05.767 Df kernel[0:35192a] (XeGfxAccel) NMXAccel: iop: surface 21: its composite finished 297521 us after the flip stopped waiting for it (4 so far)
+2026-12-20 01:28:05.767 Df kernel[0:35192a] (XeGfxAccel) NMXAccel: iop: surface 21: its composite finished 297534 us after the flip stopped waiting for it (4 so far)
+2026-12-20 01:28:05.768 Df kernel[0:1e9] (XeGfxAccel) NMXAccel: X13: composite finished after 282638 us -- armed complete, not unfinished (9 so far)
+2026-12-20 01:28:05.987 Df kernel[0:1e9] (XeGfxAccel) NMXAccel: X13: composite finished after 202047 us -- armed complete, not unfinished (10 so far)
+2026-12-20 01:28:06.003 Df kernel[0:35192a] (XeGfxAccel) NMXAccel: iop: surface 286: its composite finished 107550 us after the flip stopped waiting for it (5 so far)
+2026-12-20 01:28:06.003 Df kernel[0:35192a] (XeGfxAccel) NMXAccel: iop: surface 286: its composite finished 107561 us after the flip stopped waiting for it (5 so far)
+2026-12-20 01:28:10.322 Df kernel[0:1e9] (XeGfx) XEGFX_DISP: kms: B1 backlight 95% -> level 18240 (min 452 max 19200, enabled 1)
+2026-12-20 01:28:10.440 Df kernel[0:1e9] (XeGfx) XEGFX_DISP: kms: B1 backlight 93% -> level 17856 (min 452 max 19200, enabled 1)
+2026-12-20 01:28:10.475 Df kernel[0:1e9] (XeGfx) XEGFX_DISP: kms: B1 backlight 88% -> level 16896 (min 452 max 19200, enabled 1)
+2026-12-20 01:28:10.507 Df kernel[0:1e9] (XeGfx) XEGFX_DISP: kms: B1 backlight 85% -> level 16320 (min 452 max 19200, enabled 1)
+2026-12-20 01:28:10.541 Df kernel[0:2c3] (XeGfx) XEGFX_DISP: kms: B1 backlight 84% -> level 16128 (min 452 max 19200, enabled 1)
+2026-12-20 01:28:10.591 Df kernel[0:2c3] (XeGfx) XEGFX_DISP: kms: B1 backlight 79% -> level 15168 (min 452 max 19200, enabled 1)
+2026-12-20 01:28:10.642 Df kernel[0:2c3] (XeGfx) XEGFX_DISP: kms: B1 backlight 77% -> level 14784 (min 452 max 19200, enabled 1)
+2026-12-20 01:28:10.764 Df kernel[0:2c3] (XeGfx) XEGFX_DISP: kms: B1 backlight 75% -> level 14400 (min 452 max 19200, enabled 1)
+2026-12-20 01:28:11.123 Df kernel[0:2c3] (XeGfx) XEGFX_DISP: kms: B1 backlight 71% -> level 13632 (min 452 max 19200, enabled 1)
+2026-12-20 01:28:11.173 Df kernel[0:2c3] (XeGfx) XEGFX_DISP: kms: B1 backlight 69% -> level 13248 (min 452 max 19200, enabled 1)
+2026-12-20 01:28:11.265 Df kernel[0:2c3] (XeGfx) XEGFX_DISP: kms: B1 backlight 67% -> level 12864 (min 452 max 19200, enabled 1)
+2026-12-20 01:28:11.308 Df kernel[0:2c3] (XeGfx) XEGFX_DISP: kms: B1 backlight 62% -> level 11904 (min 452 max 19200, enabled 1)
+2026-12-20 01:28:11.357 Df kernel[0:2c3] (XeGfx) XEGFX_DISP: kms: B1 backlight 60% -> level 11520 (min 452 max 19200, enabled 1)
+2026-12-20 01:28:11.475 Df kernel[0:2c9] (AppleSmartBatteryManager) SmartBattery: notification received in message()

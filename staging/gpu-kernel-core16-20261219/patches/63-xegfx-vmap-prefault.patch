@@ -1,0 +1,60 @@
+--- a/gpu/xegfx/shim/src/fbsd/xg_vm.c	2026-12-19 21:37:33
++++ b/gpu/xegfx/shim/src/fbsd/xg_vm.c	2026-12-19 22:07:03
+@@ -1938,13 +1938,11 @@
+ {
+ 	struct xg_vm_vmap *v;
+ 	volatile char *va;
+-	unsigned int i, bad;
++	unsigned int bad;
+ 
+ 	va = xg_vm_vmap_pa_cache(pa, n, XG_VM_CACHE_WC_RAM);
+ 	if (va == NULL)
+ 		return (NULL);
+-	for (i = 0; i < n; i++)		/* IOKit faults in only the first page of each run */
+-		(void)va[ptoa(i)];
+ 	bad = (unsigned int)xg_vm_x_cachemode(__DEVOLATILE(void *, va), ptoa(n), 1);
+ 	mtx_lock(&xg_vm_mtx);
+ 	LIST_FOREACH(v, &xg_vm_vmaps, link)
+@@ -1986,6 +1984,17 @@
+ 		free(v, M_XGVM);
+ 		return (NULL);
+ 	}
++	/*
++	 * core16b: for a kernel map of physical ranges IOKit resolves only the first page of each range (the M1 WC
++	 * path below already had to touch every page); the rest fault in on first touch. Linux vmap() callers write
++	 * with interrupts off (GuC CT under spin_lock_irqsave), where that fault is fatal (12-19 21:46 panic in
++	 * ct_write, CR2 = map + 0x1000). Touch every page here, in sleepable context, so the map is complete.
++	 * The touch must be a write: a read fault enters the page read-only and the later write still faults
++	 * (22:04 panic, same ct_write, error code 3 = present + write). lock or $0 writes without changing the byte,
++	 * atomically against any other CPU using the pages; vmap maps are always writable (xg_vm_x_map_kernel).
++	 */
++	for (i = 0; i < n; i++)
++		__asm__ __volatile__("lock; orb $0, %0" : "+m" (((volatile char *)va)[ptoa(i)]) : : "memory");
+ 	v->va = va;
+ 	mtx_lock(&xg_vm_mtx);
+ 	LIST_INSERT_HEAD(&xg_vm_vmaps, v, link);
+--- a/gpu/xegfx/kext/Info.plist	2026-12-19 21:37:33
++++ b/gpu/xegfx/kext/Info.plist	2026-12-19 22:07:03
+@@ -13,9 +13,9 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>0.0.46</string>
++	<string>0.0.48</string>
+ 	<key>CFBundleVersion</key>
+-	<string>0.0.46</string>
++	<string>0.0.48</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>XeGfxResident</key>
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-19 21:37:33
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-19 22:07:03
+@@ -2019,7 +2019,7 @@
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xegfx_shmem_t, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+     xegfx_shmem_t_sysctl, "A", "fresh shmem pages: time per stage (get_pages, grab, IOKit, setup, zero, insert, cond_resched)");
+-static char xg_build_id[] = "core16 gpu-kernel-core16-20261219 (core15 ac64dc48 + 62 shmem page-granular/no double zero)";
++static char xg_build_id[] = "core16c gpu-kernel-core16-20261219 (core15 ac64dc48 + 62 shmem page-granular/no double zero + 63 vmap write-prefault)";
+ SYSCTL_STRING(_debug, OID_AUTO, xegfx_build, CTLFLAG_RD | CTLFLAG_LOCKED, xg_build_id, sizeof(xg_build_id), "XeGfx core build");
+ 
+ /* §32.16: per-request queued->ready->done time, WindowServer vs the rest (i915_gem_execbuffer.c overlay) */

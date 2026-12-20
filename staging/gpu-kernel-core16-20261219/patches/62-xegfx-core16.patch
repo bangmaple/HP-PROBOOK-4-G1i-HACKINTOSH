@@ -1,0 +1,417 @@
+--- a/gpu/xegfx/shim/src/fbsd/xg_vm.c
++++ b/gpu/xegfx/shim/src/fbsd/xg_vm.c
+@@ -110,7 +110,8 @@
+ 	int		kind;
+ 	xg_vm_xmem_t	xm;
+ 	char		*kva;		/* the IOKit allocation's kernel mapping */
+-	struct xg_vm_hold *hold;	/* USER */
++	struct xg_vm_hold *hold;	/* USER; PAGES runs cut from one scattered allocation (core16) */
++	struct xg_vm_run *next;		/* core16: the next run of a scattered allocation, used while it is set up */
+ 	struct vm_page	pages[];
+ };
+ 
+@@ -627,7 +628,10 @@
+ 	}
+ 	if (r->kind != XG_RUN_FICT)
+ 		atomic_subtract_long(&xg_vm_npages, r->npages);
+-	xg_vm_x_release(r->xm);
++	if (r->hold != NULL)
++		xg_vm_hold_put(r->hold);	/* a piece of a scattered allocation: the last piece releases it */
++	else
++		xg_vm_x_release(r->xm);
+ 	free(r, M_XGVM);
+ }
+ 
+@@ -646,18 +650,51 @@
+ 		mask &= ~((uint64_t)alignment - 1);
+ 	return (mask & ~(uint64_t)PAGE_MASK);
+ }
++
++/* make a run with pa, kva and npages set findable: its page records, its DMAP range (PAGES) and the run trie */
++static int
++xg_vm_run_publish(struct xg_vm_run *r, vm_memattr_t ma)
++{
++	struct xg_vm_kmap *pk = NULL;
++	u_long i;
+ 
++	/* page runs take their attribute after zeroing (pmap_page_set_memattr), kmem runs are mapped with it */
++	for (i = 0; i < r->npages; i++)
++		xg_vm_page_init(&r->pages[i], r->pa + ptoa(i), r->kind == XG_RUN_KMEM ? ma : VM_MEMATTR_DEFAULT);
++	if (r->kind == XG_RUN_PAGES) {
++		/* the run's mapping, so DMAP_TO_PHYS and VIRT_IN_DMAP find its pages' addresses */
++		if ((pk = malloc(sizeof(*pk), M_XGVM, M_NOWAIT | M_ZERO)) == NULL)
++			return (ENOMEM);
++		pk->kva = (uint64_t)r->kva;
++		pk->size = ptoa(r->npages);
++		pk->kind = XG_KM_PAGES;
++		pk->pa = r->pa;
++		pk->run = r;
++	}
++	if (xg_vm_run_insert(r) != 0) {
++		free(pk, M_XGVM);
++		return (EBUSY);
++	}
++	if (pk != NULL && xg_vm_kmap_insert(pk) != 0) {
++		mtx_lock(&xg_vm_mtx);
++		XG_VM_RUN_PCTRIE_REMOVE(&xg_vm_runs, r->pa);
++		mtx_unlock(&xg_vm_mtx);
++		free(pk, M_XGVM);
++		return (ENOMEM);
++	}
++	atomic_add_long(&xg_vm_npages, r->npages);
++	return (0);
++}
++
+ /* one contiguous IOKit allocation, checked against FreeBSD's low/high/boundary limits */
+ static struct xg_vm_run *
+ xg_vm_run_alloc(u_long npages, vm_paddr_t low, vm_paddr_t high, u_long alignment, vm_paddr_t boundary,
+     vm_memattr_t ma, int kind, void **kvap, unsigned long long *iokit_t)
+ {
+ 	struct xg_vm_run *r;
+-	struct xg_vm_kmap *pk = NULL;
+ 	unsigned long long pa;
+ 	void *kva;
+ 	vm_size_t size = ptoa(npages);
+-	u_long i;
+ 
+ 	xg_vm_init();
+ 	if (npages == 0 || (alignment & (alignment - 1)) != 0 || (boundary & (boundary - 1)) != 0)
+@@ -680,33 +717,12 @@
+ 	}
+ 	r->pa = pa;
+ 	r->kva = kva;
+-	/* page runs take their attribute after zeroing (pmap_page_set_memattr), kmem runs are mapped with it */
+-	for (i = 0; i < npages; i++)
+-		xg_vm_page_init(&r->pages[i], pa + ptoa(i), kind == XG_RUN_KMEM ? ma : VM_MEMATTR_DEFAULT);
+-	if (kind == XG_RUN_PAGES) {
+-		/* the run's mapping, so DMAP_TO_PHYS and VIRT_IN_DMAP find its pages' addresses */
+-		if ((pk = malloc(sizeof(*pk), M_XGVM, M_NOWAIT | M_ZERO)) == NULL)
+-			goto fail;
+-		pk->kva = (uint64_t)kva;
+-		pk->size = size;
+-		pk->kind = XG_KM_PAGES;
+-		pk->pa = pa;
+-		pk->run = r;
+-	}
+-	if (xg_vm_run_insert(r) != 0)
++	if (xg_vm_run_publish(r, ma) != 0)
+ 		goto fail;
+-	if (pk != NULL && xg_vm_kmap_insert(pk) != 0) {
+-		mtx_lock(&xg_vm_mtx);
+-		XG_VM_RUN_PCTRIE_REMOVE(&xg_vm_runs, r->pa);
+-		mtx_unlock(&xg_vm_mtx);
+-		goto fail;
+-	}
+-	atomic_add_long(&xg_vm_npages, npages);
+ 	if (kvap != NULL)
+ 		*kvap = kva;
+ 	return (r);
+ fail:
+-	free(pk, M_XGVM);
+ 	xg_vm_x_release(r->xm);
+ 	free(r, M_XGVM);
+ 	return (NULL);
+@@ -1201,7 +1217,7 @@
+  * freed one by one (nlive), as for any multi-page run.  XNU's contiguous scan can be slow when RAM is fragmented: a
+  * failed or slow (> 20 ms) run allocation turns runs off for 60 s (single pages, the old path).
+  */
+-int xg_vm_shmem_run = 16;	/* pages per run (64 KB); 0 or 1 = one IOKit allocation per page */
++int xg_vm_shmem_run = 64;	/* pages per allocation (core16: 256 KB, core15: 16); 0 or 1 = one IOKit allocation per page */
+ volatile unsigned long long xg_vm_srun_runs, xg_vm_srun_pages, xg_vm_srun_fallbacks, xg_vm_srun_backoffs;
+ /*
+  * gpu-kernel-core15: where a fresh shmem page's time goes, read by debug.xegfx_shmem_t (xg_kext.cpp); mach_absolute_time
+@@ -1215,15 +1231,89 @@
+ volatile unsigned long long xg_sp_grab_n, xg_sp_grab_t, xg_sp_iokit_t, xg_sp_setup_t, xg_sp_zero_t, xg_sp_ins_t;
+ volatile unsigned long long xg_sp_zc_runs, xg_sp_zc_dirty, xg_sp_zc_t;
+ int xg_vm_shmem_zcheck;
++/*
++ * gpu-kernel-core16.  Both are runtime switches (debug.xegfx_shmem_contig, debug.xegfx_shmem_memset):
++ * shmem_contig 0: a shmem allocation is one page-granular IOKit buffer (xg_vm_x_alloc_pages), cut into runs of
++ *   physically adjacent pages.  i915 needs no contiguity here: shmem_sg_alloc_table() starts a new sg entry at every
++ *   pfn gap and PTEs are written per page.  core15 (1) asked IOKit for contiguous runs, i.e. XNU's cpm_allocate()
++ *   scan of the vm_pages array, whose cost grew with uptime (1012 -> 1588 ns/page in 3 h, fragmentation).
++ * shmem_memset 0: no second zeroing.  Both IOKit paths zero by contract: IOBufferMemoryDescriptor with a physical
++ *   mask -> IOKernelAllocateWithPhysicalRestrict() always passes KMA_ZERO, and cpm_allocate() (contiguous) and
++ *   vm_page_alloc_list() (page-granular) pmap_zero_page() every page for KMA_ZERO (xnu-12377 iokit/Kernel/IOLib.cpp,
++ *   osfmk/vm/vm_resident.c).  core15's zcheck agreed: 39172 runs, 0 not already zero.  1 = core15's memset.
++ * xg_sp_segs: physical pieces (runs) per allocation, i.e. how fragmented the pages IOKit returned are.
++ */
++int xg_vm_shmem_contig, xg_vm_shmem_memset;
++volatile unsigned long long xg_sp_segs;
+ static volatile unsigned long long xg_vm_srun_until;	/* mach_absolute_time: no runs before this */
+ #define	XG_VM_SRUN_SLOW	20000000ull	/* mach_absolute_time units are ns on x86 */
+ #define	XG_VM_SRUN_COOL	60000000000ull
+ 
++/*
++ * core16: npages zeroed pages from one page-granular IOKit allocation, as runs of physically adjacent pages linked
++ * by r->next in page order.  The runs share the allocation through a hold (one reference per run, plus the
++ * builder's until it is done); the last freed page of the last run releases it.
++ */
++static struct xg_vm_run *
++xg_vm_run_alloc_scattered(u_long npages, unsigned long long *iokit_t)
++{
++	struct xg_vm_hold *h;
++	struct xg_vm_run *head = NULL, **tail = &head, *r, *n;
++	unsigned long long *pa;
++	char *kva;
++	u_long i, j;
++
++	xg_vm_init();
++	if ((pa = malloc(npages * sizeof(*pa), M_XGVM, M_NOWAIT)) == NULL)
++		return (NULL);
++	if ((h = malloc(sizeof(*h), M_XGVM, M_NOWAIT | M_ZERO)) == NULL) {
++		free(pa, M_XGVM);
++		return (NULL);
++	}
++	*iokit_t -= mach_absolute_time();
++	h->xm = xg_vm_x_alloc_pages((unsigned int)npages, (void **)&kva, pa);
++	*iokit_t += mach_absolute_time();
++	if (h->xm == NULL) {
++		free(h, M_XGVM);
++		free(pa, M_XGVM);
++		return (NULL);
++	}
++	h->refs = 1;
++	for (i = 0; i < npages; i = j) {
++		for (j = i + 1; j < npages && pa[j] == pa[j - 1] + PAGE_SIZE; j++)
++			;
++		if ((r = xg_vm_run_new(j - i, XG_RUN_PAGES)) == NULL)
++			goto fail;
++		r->pa = pa[i];
++		r->kva = kva + ptoa(i);
++		r->hold = h;
++		atomic_add_int(&h->refs, 1);
++		if (xg_vm_run_publish(r, VM_MEMATTR_DEFAULT) != 0) {
++			atomic_subtract_int(&h->refs, 1);
++			free(r, M_XGVM);
++			goto fail;
++		}
++		*tail = r;
++		tail = &r->next;
++	}
++	free(pa, M_XGVM);
++	xg_vm_hold_put(h);
++	return (head);
++fail:
++	for (r = head; r != NULL; r = n) {
++		n = r->next;
++		xg_vm_run_destroy(r);
++	}
++	free(pa, M_XGVM);
++	xg_vm_hold_put(h);
++	return (NULL);
++}
++
+ static vm_page_t
+ xg_vm_alloc_shmem(vm_object_t object, vm_pindex_t pindex, int req, struct pctrie_iter *pages)
+ {
+-	struct xg_vm_run *r = NULL;
+-	u_long max = (u_long)MAX(xg_vm_shmem_run, 0), hole, i, used;
++	struct xg_vm_run *r = NULL, *s, *n;
++	u_long max = (u_long)MAX(xg_vm_shmem_run, 0), hole, i, used, pieces = 0;
+ 	unsigned long long t0, t1, iokit;
+ 	vm_page_t m;
+ 
+@@ -1238,7 +1328,8 @@
+ 	t0 = mach_absolute_time();
+ 	iokit = 0;
+ 	for (; hole >= 2; hole >>= 1) {
+-		r = xg_vm_run_alloc(hole, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0, VM_MEMATTR_DEFAULT, XG_RUN_PAGES, NULL, &iokit);
++		r = xg_vm_shmem_contig ? xg_vm_run_alloc(hole, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0, VM_MEMATTR_DEFAULT,
++		    XG_RUN_PAGES, NULL, &iokit) : xg_vm_run_alloc_scattered(hole, &iokit);
+ 		if (r != NULL)
+ 			break;
+ 		atomic_add_64(&xg_vm_srun_fallbacks, 1);
+@@ -1252,8 +1343,8 @@
+ 	}
+ 	if (r == NULL)
+ 		return (xg_vm_alloc_obj(object, pindex, req, pages));
+-	if (xg_vm_shmem_zcheck) {
+-		const uint64_t *w = (const uint64_t *)r->kva, *e = w + ptoa(hole) / sizeof(*w);
++	for (s = r; s != NULL && xg_vm_shmem_zcheck; s = s->next) {
++		const uint64_t *w = (const uint64_t *)s->kva, *e = w + ptoa(s->npages) / sizeof(*w);
+ 		uint64_t acc = 0;
+ 
+ 		t0 = mach_absolute_time();
+@@ -1265,11 +1356,16 @@
+ 		atomic_add_64(&xg_sp_zc_t, mach_absolute_time() - t0);
+ 	}
+ 	t0 = mach_absolute_time();
+-	memset(r->kva, 0, ptoa(hole));
++	for (s = r; s != NULL && xg_vm_shmem_memset; s = s->next)
++		memset(s->kva, 0, ptoa(s->npages));
+ 	t1 = mach_absolute_time();
+ 	atomic_add_64(&xg_sp_zero_t, t1 - t0);
+-	for (used = 0; used < hole; used++) {
+-		m = &r->pages[used];
++	for (used = 0, s = r, i = 0; used < hole; used++) {
++		if (i == s->npages) {		/* scattered: the next physical piece */
++			s = s->next;
++			i = 0;
++		}
++		m = &s->pages[i++];
+ 		m->flags |= PG_ZERO;
+ 		if (used > 0)
+ 			m->valid = VM_PAGE_BITS_ALL;
+@@ -1280,14 +1376,23 @@
+ 		}
+ 	}
+ 	atomic_add_64(&xg_sp_ins_t, mach_absolute_time() - t1);
+-	for (i = used; i < hole; i++)
+-		xg_vm_page_release(&r->pages[i]);	/* never inserted: drops the run's live count */
++	/* never inserted: drop each run's live count; a run's last release frees it, so read next and npages first */
++	for (s = r, i = 0; s != NULL; s = n) {
++		u_long j, np = s->npages;
++
++		n = s->next;
++		pieces++;
++		for (j = 0; j < np; j++, i++)
++			if (i >= used)
++				xg_vm_page_release(&s->pages[j]);
++	}
+ 	if (pages != NULL)
+ 		pctrie_iter_reset(pages);
+ 	if (used == 0)
+ 		return (xg_vm_alloc_obj(object, pindex, req, pages));
+ 	atomic_add_64(&xg_vm_srun_runs, 1);
+ 	atomic_add_64(&xg_vm_srun_pages, used);
++	atomic_add_64(&xg_sp_segs, pieces);
+ 	m = &r->pages[0];
+ 	if ((req & VM_ALLOC_WIRED) != 0)
+ 		xg_vm_wire(m);
+--- a/gpu/xegfx/shim/src/xnu/xg_vm.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_vm.cpp
+@@ -77,6 +77,42 @@
+ 	}
+ 	*kva = bmd->getBytesNoCopy();
+ 	*pa = p;
++	return xg_vm_xnew(bmd, nullptr);
++}
++
++/*
++ * gpu-kernel-core16: npages of wired, zeroed RAM with no physical contiguity; pa[] gets each page's host physical
++ * address.  Without kIOMemoryPhysicallyContiguous, IOKernelAllocateWithPhysicalRestrict(contiguous false, maxPhys
++ * above the last page) calls kernel_memory_allocate(KMA_ZERO): vm_page_alloc_list() grabs free pages one by one and
++ * pmap_zero_page()s each.  The contiguous path (kmem_alloc_contig -> cpm_allocate) scans the vm_pages array under
++ * the global page-queue and free locks and may steal in-use pages; it gets slower as RAM fragments.  The mask keeps
++ * IOBMD on that same physical (wired, KMA_ZERO) path; MapperNone: the addresses are host physical.
++ */
++extern "C" xg_vm_xmem_t
++xg_vm_x_alloc_pages(unsigned int npages, void **kva, unsigned long long *pa)
++{
++	IOBufferMemoryDescriptor *bmd;
++	IOByteCount len;
++	addr64_t p;
++	unsigned int i = 0;
++
++	bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryMapperNone,
++	    ptoa_64(npages), 0xfffffffffffff000ULL);
++	if (bmd == nullptr)
++		return nullptr;
++	while (i < npages) {
++		len = 0;
++		p = bmd->getPhysicalSegment(ptoa_64(i), &len, kIOMemoryMapperNone);
++		if (p == 0 || (p & PAGE_MASK) != 0 || len < PAGE_SIZE) {
++			IOLog("XeGfx: vm: page %u of a %u-page buffer has no physical page (0x%llx, %llu)\n", i, npages,
++			    (unsigned long long)p, (unsigned long long)len);
++			bmd->release();
++			return nullptr;
++		}
++		for (; len >= PAGE_SIZE && i < npages; len -= PAGE_SIZE, p += PAGE_SIZE)
++			pa[i++] = p;
++	}
++	*kva = bmd->getBytesNoCopy();
+ 	return xg_vm_xnew(bmd, nullptr);
+ }
+ 
+--- a/gpu/xegfx/shim/include/xg_vm_xnu.h
++++ b/gpu/xegfx/shim/include/xg_vm_xnu.h
+@@ -30,6 +30,8 @@
+ /* wired, physically contiguous RAM below physmask (its low zero bits give the alignment) */
+ xg_vm_xmem_t xg_vm_x_alloc(unsigned long long size, unsigned long long physmask, int cache, void **kva,
+     unsigned long long *pa);
++/* core16: npages of wired, zeroed RAM, any physical layout; pa[] gets each page (xg_vm.cpp) */
++xg_vm_xmem_t xg_vm_x_alloc_pages(unsigned int npages, void **kva, unsigned long long *pa);
+ /* kernel mapping of a physical range (device memory or RAM) */
+ xg_vm_xmem_t xg_vm_x_map_phys(unsigned long long pa, unsigned long long size, int cache, void **kva);
+ /* kernel VA reserved by a pageable buffer mapping, filled later by xg_vm_x_map_at() */
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -1926,7 +1926,7 @@
+ extern "C" int xg_vm_shmem_run;	/* gemini-gpu-20261219: shmem pages per IOKit run */
+ extern "C" volatile unsigned long long xg_vm_srun_runs, xg_vm_srun_pages, xg_vm_srun_fallbacks, xg_vm_srun_backoffs;
+ SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_run, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_shmem_run, 0,
+-    "shmem GEM pages allocated per contiguous IOKit run (default 16; 0 = one allocation per page, the old path)");
++    "shmem GEM pages per IOKit allocation (core16 default 64, core15 16; 0 = one allocation per page, the old path)");
+ extern "C" unsigned long long xg_surf_imports, xg_surf_pages, xg_surf_ns, xg_surf_ranges, xg_surf_frees, xg_surf_live,
+     xg_surf_fail;
+ /* gpu-kernel-core15: IOSurface implicit-sync mode and counters (xkpi xg_i915_map.c, i915_gem_execbuffer.c) */
+@@ -1980,6 +1980,13 @@
+ extern "C" volatile unsigned long long xg_sp_grab_n, xg_sp_grab_t, xg_sp_iokit_t, xg_sp_setup_t, xg_sp_zero_t, xg_sp_ins_t,
+     xg_sp_zc_runs, xg_sp_zc_dirty, xg_sp_zc_t, xg_yield_n, xg_yield_skipped, xg_yield_t;
+ extern "C" int xg_vm_shmem_zcheck, xg_cond_resched;
++/* gpu-kernel-core16: page-granular shmem allocations and the redundant memset (fbsd/xg_vm.c) */
++extern "C" int xg_vm_shmem_contig, xg_vm_shmem_memset;
++extern "C" volatile unsigned long long xg_sp_segs;
++SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_contig, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_shmem_contig, 0,
++    "shmem allocations: 0 = page-granular, cut into physically adjacent runs (core16), 1 = physically contiguous runs (core15)");
++SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_memset, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_shmem_memset, 0,
++    "shmem allocations: 0 = rely on IOKit's KMA_ZERO zero-fill (core16), 1 = zero them again with memset (core15)");
+ extern "C" void xg_gp_stats(unsigned long long out[3]);
+ SYSCTL_INT(_debug, OID_AUTO, xegfx_cond_resched, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_cond_resched, 0,
+     "LinuxKPI cond_resched(): 0 = no voluntary thread_block (XNU preempts kernel threads itself; core15), 1 = thread_block(NULL) every call (core14)");
+@@ -1988,7 +1995,7 @@
+ static int
+ xegfx_shmem_t_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
+-	char buf[1000];
++	char buf[1200];
+ 	unsigned long long gp[3];
+ 
+ 	xg_gp_stats(gp);
+@@ -2000,17 +2007,19 @@
+ 	    "runs %llu (%llu pages): iokit %llu us (%llu ns/page), setup %llu us (%llu ns/page), zero %llu us (%llu ns/page), "
+ 	    "insert %llu us (%llu ns/page)\n"
+ 	    "cond_resched: %llu yields (%llu us, mode %d), %llu skipped\n"
+-	    "zero check (mode %d): %llu runs, %llu not already zero, %llu us",
++	    "zero check (mode %d): %llu runs, %llu not already zero, %llu us\n"
++	    "core16: contig %d, memset %d, %llu physical pieces (%llu.%02llu pages per piece)",
+ 	    gp[0], gp[1], gp[2] / 1000, gp[2] / gpp, xg_sp_grab_n, xg_sp_grab_t / 1000, xg_sp_grab_t / gn,
+ 	    xg_vm_srun_runs, xg_vm_srun_pages, xg_sp_iokit_t / 1000, xg_sp_iokit_t / sp, xg_sp_setup_t / 1000,
+ 	    xg_sp_setup_t / sp, xg_sp_zero_t / 1000, xg_sp_zero_t / sp, xg_sp_ins_t / 1000, xg_sp_ins_t / sp,
+ 	    xg_yield_n, xg_yield_t / 1000, xg_cond_resched, xg_yield_skipped, xg_vm_shmem_zcheck, xg_sp_zc_runs,
+-	    xg_sp_zc_dirty, xg_sp_zc_t / 1000);
++	    xg_sp_zc_dirty, xg_sp_zc_t / 1000, xg_vm_shmem_contig, xg_vm_shmem_memset, xg_sp_segs,
++	    xg_vm_srun_pages / (xg_sp_segs ? xg_sp_segs : 1), xg_vm_srun_pages * 100 / (xg_sp_segs ? xg_sp_segs : 1) % 100);
+ 	return SYSCTL_OUT(req, buf, (size_t)n + 1);
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xegfx_shmem_t, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+     xegfx_shmem_t_sysctl, "A", "fresh shmem pages: time per stage (get_pages, grab, IOKit, setup, zero, insert, cond_resched)");
+-static char xg_build_id[] = "core15 gpu-kernel-core15-20261219 (core14 e0bd6aaf + 61 surf-sync-all + 62 shmem-stage-timing/cond_resched)";
++static char xg_build_id[] = "core16 gpu-kernel-core16-20261219 (core15 ac64dc48 + 62 shmem page-granular/no double zero)";
+ SYSCTL_STRING(_debug, OID_AUTO, xegfx_build, CTLFLAG_RD | CTLFLAG_LOCKED, xg_build_id, sizeof(xg_build_id), "XeGfx core build");
+ 
+ /* §32.16: per-request queued->ready->done time, WindowServer vs the rest (i915_gem_execbuffer.c overlay) */
+@@ -2111,6 +2120,8 @@
+ 	&sysctl__debug_xegfx_cond_resched,
+ 	&sysctl__debug_xegfx_shmem_zcheck,
+ 	&sysctl__debug_xegfx_shmem_t,
++	&sysctl__debug_xegfx_shmem_contig,
++	&sysctl__debug_xegfx_shmem_memset,
+ 	&sysctl__debug_xegfx_build,
+ 	&sysctl__debug_xegfx_gt,
+ 	&sysctl__debug_xegfx_gt_act,
+--- a/gpu/xegfx/kext/Info.plist
++++ b/gpu/xegfx/kext/Info.plist
+@@ -13,9 +13,9 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>0.0.45</string>
++	<string>0.0.46</string>
+ 	<key>CFBundleVersion</key>
+-	<string>0.0.45</string>
++	<string>0.0.46</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>XeGfxResident</key>

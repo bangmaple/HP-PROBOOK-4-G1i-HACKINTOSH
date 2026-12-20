@@ -1,0 +1,138 @@
+diff -ru wifi-btcoex3-20261220/itlwm/hal_iwx/ItlIwx.cpp wifi-btcoex3d-trace-20261220/itlwm/hal_iwx/ItlIwx.cpp
+--- wifi-btcoex3-20261220/itlwm/hal_iwx/ItlIwx.cpp	2026-12-20 15:49:13
++++ wifi-btcoex3d-trace-20261220/itlwm/hal_iwx/ItlIwx.cpp	2026-12-20 22:17:54
+@@ -1205,6 +1205,37 @@
+     itlFwLastRestartSite = site;
+     itlFwLastRestartUS = awdlUptimeUS();
+ }
++// btcoex3d trace: a registry ring (ITLWakeTrace) of the state at enable(), disable(), power changes, firmware start,
++// each station transition and each command timeout, so one capture after a failed wake shows what differed.
++static char itlWakeRing[48][112];
++static uint32_t itlWakeSeq;
++static void itlWakeTrace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++static void itlWakeTrace(const char *fmt, ...)
++{
++    const uint32_t n = __atomic_fetch_add(&itlWakeSeq, 1, __ATOMIC_RELAXED);
++    char *e = itlWakeRing[n % 48];
++    const uint64_t ms = awdlUptimeUS() / 1000;
++    int k = snprintf(e, sizeof(itlWakeRing[0]), "#%u %llu.%03llu ", n, (unsigned long long)(ms / 1000),
++                     (unsigned long long)(ms % 1000));
++    if (k < 0 || k >= int(sizeof(itlWakeRing[0])))
++        return;
++    va_list ap;
++    va_start(ap, fmt);
++    vsnprintf(e + k, sizeof(itlWakeRing[0]) - k, fmt, ap);
++    va_end(ap);
++    static char text[48 * 113 + 8];
++    size_t used = 0;
++    const uint32_t cnt = n + 1 < 48 ? n + 1 : 48;
++    for (uint32_t i = 0; i < cnt; ++i) {
++        const uint32_t idx = (n + 1 < 48 ? i : (n + 1 + i)) % 48;
++        used += snprintf(text + used, sizeof(text) - used, "%s;", itlWakeRing[idx]);
++    }
++    IORegistryEntry::getRegistryRoot()->setProperty("ITLWakeTrace", text);
++}
++void itlWakeTraceNote(const char *tag)
++{
++    itlWakeTrace("%s sleeping %d halDown %d", tag, int(itlSystemSleeping), int(itlHalDown));
++}
+ // -itlschedhandle, followers 6 and 7: the listener stays a LISTENER (its data path works) and a
+ // second context, MAC 2, a P2P Device with its own address that never transmits, joins the listener's binding
+ // as the handle the follower's sessions are sent to. If a session on one MAC brings the binding on air, the
+@@ -2167,6 +2198,7 @@
+     }
+     ifp->if_flags |= IFF_UP;
+     com.sc_init_retried = 0;
++    itlWakeTrace("enable sleeping %d nekovar %u/%u audit 0x%x", int(itlSystemSleeping), itlNekoVar, itlNekoVarAsked, itlAuditBits());
+     iwx_activate(&com, DVACT_RESUME);
+     iwx_activate(&com, DVACT_WAKEUP);
+     return kIOReturnSuccess;
+@@ -2187,6 +2219,7 @@
+         return kIOReturnSuccess;
+     }
+     ifp->if_flags &= ~IFF_UP;
++    itlWakeTrace("disable sleeping %d nekovar %u", int(itlSystemSleeping), itlNekoVar);
+     iwx_activate(&com, DVACT_QUIESCE);
+     return kIOReturnSuccess;
+ }
+@@ -19897,6 +19930,7 @@
+                     }
+                     if (itlFwCrashRec && werr == EWOULDBLOCK) {
+                         ++itlFwCmdTimeouts;
++                        itlWakeTrace("cmd timeout 0x%x total %u", uint32_t(code), itlFwCmdTimeouts);
+                         itlFwLastTimeoutCmd = uint32_t(code);
+                         itlFwLastTimeoutUS = awdlUptimeUS();
+                     }
+@@ -32789,6 +32823,8 @@
+     int err = 0, s = splnet();
+     
+     XYLog("%s sc->sc_flags & IWX_FLAG_SHUTDOWN %s\n", __FUNCTION__, sc->sc_flags & IWX_FLAG_SHUTDOWN ? "true" : "false");
++    itlWakeTrace("newstate %d->%d arg %d flags 0x%x rssi %d ch %d", int(ostate), int(nstate), arg, (unsigned)sc->sc_flags,
++                 ic->ic_bss ? int(ic->ic_bss->ni_rssi) : 0, ic->ic_bss && ic->ic_bss->ni_chan ? int(ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan)) : 0);
+     if (sc->sc_flags & IWX_FLAG_SHUTDOWN) {
+         /* iwx_stop() is waiting for us. */
+         //        refcnt_rele_wake(&sc->task_refs);
+@@ -32983,6 +33019,7 @@
+     }
+     
+ out:
++    itlWakeTrace("newstate %d->%d done err %d gen %s", int(ostate), int(nstate), err, generation == sc->sc_generation ? "same" : "CHANGED");
+     if (generation == sc->sc_generation && (sc->sc_flags & IWX_FLAG_SHUTDOWN) == 0) {
+         if (err)
+             { itlFwNoteRestart(3); task_add(systq, &sc->init_task); }
+@@ -34111,6 +34148,9 @@
+     ifq_clr_oactive(&ifp->if_snd);
+     ifq_flush(&ifp->if_snd);
+     ifp->if_flags |= IFF_RUNNING;
++    itlWakeTrace("init ok phycfg 0x%x txant 0x%x rxant 0x%x nvm tx/rx 0x%x/0x%x smps %d fwver %u", (unsigned)sc->sc_fw_phy_config,
++                 iwx_fw_valid_tx_ant(sc), iwx_fw_valid_rx_ant(sc), sc->sc_nvm.valid_tx_ant, sc->sc_nvm.valid_rx_ant,
++                 int(itlBtSmpsSent), 0u);
+     
+     if (ic->ic_opmode == IEEE80211_M_MONITOR) {
+         // Before the channel map is refreshed below, so the reply reaches the active set.
+@@ -36144,6 +36184,7 @@
+ #endif
+         
+         XYLog("%s: fatal firmware error\n", DEVNAME(sc));
++        itlWakeTrace("FATAL firmware error state %d", int(sc->sc_ic.ic_state));
+         if (awdlMacType31 && awdlMacType31 != IWX_FW_MAC_TYPE_LISTENER) {   // awdl44: crash-safe MAC type
+             awdlMacType44Was = awdlMacType31;
+             awdlMacType31 = 0;
+diff -ru wifi-btcoex3-20261220/ForbiddenItlwm/AirportItlwmV2.cpp wifi-btcoex3d-trace-20261220/ForbiddenItlwm/AirportItlwmV2.cpp
+--- wifi-btcoex3-20261220/ForbiddenItlwm/AirportItlwmV2.cpp	2026-12-20 05:48:26
++++ wifi-btcoex3d-trace-20261220/ForbiddenItlwm/AirportItlwmV2.cpp	2026-12-20 22:17:54
+@@ -3339,6 +3339,7 @@
+ 
+ // itlwm-audit-20261216 (ItlIwx.cpp): itlaudit bits and the system-sleep marker.
+ extern bool itlSystemSleeping;
++extern void itlWakeTraceNote(const char *tag);
+ bool itlAuditSleepGuardOn();
+ void itlAuditNoteGuardIdle();
+ 
+@@ -5277,6 +5278,7 @@
+     XYLog("%s\n", __FUNCTION__);
+     pmPowerState = kPowerStateOff;
+     itlSystemSleeping = true;   // itlwm-audit: the stop that follows is a system-sleep stop
++    itlWakeTraceNote("setPowerStateOff");
+ #ifdef AIRPORT_WCL
+     if (lidWakeEnabled) {
+         sleepRadioGeneration = __atomic_load_n(&radioOffGeneration, __ATOMIC_ACQUIRE);
+@@ -5372,6 +5374,7 @@
+     XYLog("%s\n", __FUNCTION__);
+     pmPowerState = kPowerStateOn;
+     itlSystemSleeping = false;   // itlwm-audit
++    itlWakeTraceNote("setPowerStateOn");
+ #ifdef AIRPORT_WCL
+     if (lidWakeEnabled)
+         restoreLidRadio();
+--- wifi-btcoex3-20261220/tools/build.py	2026-12-20 15:49:13
++++ wifi-btcoex3d-trace-20261220/tools/build.py	2026-12-20 22:17:54
+@@ -13,7 +13,7 @@
+ NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.1'
+ # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
+ TARGETS={
+-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.1-btcoex3c',skip=('macOS15','macOS14','macOS13')),
++    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.1-btcoex3d-trace',skip=('macOS15','macOS14','macOS13')),
+     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.8.0-alpha.1-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
+     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.8.0-alpha.1-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),

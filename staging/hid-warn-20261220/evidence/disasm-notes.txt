@@ -1,0 +1,8 @@
+IOHIDFamily in /System/Library/KernelCollections/BootKernelExtensions.kc (macOS 26.7.3, x86_64), read-only analysis.
+cstring "%s:0x%llx Invalid digitizer transducer\n\n"  at va 0xffffff8002674b40, single xref 0xffffff8002660b7b
+cstring "... Invalid digitizer transducer count\n\n"   at va 0xffffff8002674b70, single xref 0xffffff8002660bc4
+cstring "... Matching has vendor %s bundleIdentifier %s ioclass %s but transport and vendorID is missing" xref 0xffffff80026568f4
+Function at 0xffffff80026608da: movq 0x100(%r14),%rax ; movq 0x60(%rax),%rdi ; testq %rdi,%rdi ; je -> log "Invalid digitizer transducer"
+  (ivars+0x60 = _digitizer.transducers; count==0 -> the "count" message). Same shape as open-source
+  IOHIDEventDriver::setDigitizerProperties() (IOHIDFamily-870.60.4): `require(_digitizer.transducers, exit);`
+  which in 26.x logs instead of exiting silently. It is called unconditionally from parseElements() for every IOHIDEventDriver.

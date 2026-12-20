@@ -1,0 +1,1195 @@
+From 167a464e2a59fea6cad4146c13e5ab0748a307d0 Mon Sep 17 00:00:00 2001
+From: labrouss <<email-redacted>>
+Date: Wed, 16 Dec 2026 01:19:51 +0200
+Subject: [PATCH 1/6] 0.10.6: SATA Slumber falls back to Partial, records the
+ port registers
+
+- -s0ixsataslumber (#30): if the Slumber request isn't taken, ask the
+  link back into Partial instead of leaving it Active for the halt (an idle
+  link only re-enters a low-power state after a command completes). Waits
+  are 50 ms; SATA Slumber records PxCMD (ICC), PxCI, PxSACT, PxTFD, PxSERR
+  and PxIS before the Slumber request and at the end of the wait.
+- CHANGELOG: 0.10.5 dated; STATUS as of 0.10.6.
+
+(cherry picked from commit 9bf5b6a7915631da7da099067359b464143679d9)
+---
+ CHANGELOG.md                | 19 +++++++++++++++--
+ S0ixStandby/S0ixSata.cpp    | 42 +++++++++++++++++++++++++++++--------
+ S0ixStandby/S0ixStandby.cpp |  8 +++++--
+ VERSION                     |  2 +-
+ docs/BOOT-ARGS.md           |  2 +-
+ docs/STATUS.md              |  2 +-
+ 6 files changed, 59 insertions(+), 16 deletions(-)
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index ee9af15..fd02cb1 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,7 +1,22 @@
+ # Changelog
+ 
+-## 0.10.5 (unreleased)
+-
++## 0.10.6 (unreleased)
++
++- `-s0ixsataslumber` (#30): on the G83/HS the link woke from Partial to
++  Active but the Slumber request wasn't taken, and the link then stayed
++  **Active** through the halt (an idle link only re-enters a low-power state
++  after a command completes). Now, if Slumber isn't taken, the link is asked
++  back into Partial. The waits are 50 ms, and `SATA Slumber` records PxCMD
++  (ICC), PxCI, PxSACT, PxTFD, PxSERR and PxIS just before the Slumber request
++  and at the end of the wait.
++
++## 0.10.5 (2026-12-15)
++
++- `-s0ixd3`: functions go to D3hot with wake disabled, as Linux does for a
++  function without a driver: PME_En cleared and a pending PME_Status cleared.
++  Left enabled, a function's PME raises the PCH's shared PME GPE right after
++  sleep entry; on the ThinkPad L13 Yoga Gen 4 every sleep ended in an `XDCI`
++  dark wake within seconds (#9).
+ - `s0ixd3skip=LIST` (#9): functions `-s0ixd3` leaves in D0, by device ID or
+   bus-0 slot (`s0ixd3skip=a76d,12.0`). On the ThinkPad L13 Yoga Gen 4,
+   `-s0ixd3` made every sleep end in an `XDCI` dark wake within seconds; this
+diff --git a/S0ixStandby/S0ixSata.cpp b/S0ixStandby/S0ixSata.cpp
+index 612beda..1fb63f8 100644
+--- a/S0ixStandby/S0ixSata.cpp
++++ b/S0ixStandby/S0ixSata.cpp
+@@ -39,6 +39,7 @@ namespace {
+ constexpr uint32_t kCap = 0x00, kGhc = 0x04, kPi = 0x0C, kCap2 = 0x24;
+ constexpr uint32_t kPortBase = 0x100, kPortStride = 0x80;
+ constexpr uint32_t kPxCmd = 0x18, kPxSsts = 0x28, kPxSctl = 0x2C, kPxDevslp = 0x44;
++constexpr uint32_t kPxIs = 0x10, kPxTfd = 0x20, kPxSerr = 0x30, kPxSact = 0x34, kPxCi = 0x38;
+ 
+ const char *ipmName(uint32_t ipm)
+ {
+@@ -110,7 +111,7 @@ void S0ixStandby::sataSlumberSleep()
+ 	if (!sataReg || !sataSlumber) return;
+ 	const uint32_t cap = sataReg[kCap / 4];
+ 	if (cap == 0xFFFFFFFF || !((cap >> 26) & 1)) return;      // not decoding / no ALPM
+-	char buf[700];
++	static char buf[1100];   // sleep action only: off the kernel stack
+ 	size_t n = 0;
+ 	buf[0] = 0;
+ 	for (uint32_t p = 0; p < 8; p++) {
+@@ -134,20 +135,43 @@ void S0ixStandby::sataSlumberSleep()
+ 		}
+ 		const uint32_t keep = c & ~0xF0000000u;                 // never echo ICC
+ 		if (!((c >> 27) & 1)) { *cmd = keep | (1u << 27); sataAspSet |= 1u << p; }
++		const uint32_t asp = keep | (1u << 27);
+ 		// Partial -> Active -> Slumber
+ 		bool act = ((st >> 8) & 0xF) == 1;
+-		if (!act) { *cmd = (keep | (1u << 27)) | (1u << 28); act = waitIpm(ssts, 1, 10000); }
+-		bool slm = false;
++		if (!act) { *cmd = asp | (1u << 28); act = waitIpm(ssts, 1, 10000); }
++		bool slm = false, back = false;
++		uint32_t pre[6] = {}, post[6] = {};                     // PxCMD, PxCI, PxSACT, PxTFD, PxSERR, PxIS
++		auto snapRegs = [&](uint32_t *v) {
++			v[0] = *cmd; v[1] = r[kPxCi / 4]; v[2] = r[kPxSact / 4];
++			v[3] = r[kPxTfd / 4]; v[4] = r[kPxSerr / 4]; v[5] = r[kPxIs / 4];
++		};
+ 		if (act) {
+-			for (int t = 0; t < 1000 && (*cmd >> 28); t++) IODelay(10);   // ICC back to idle
+-			*cmd = (keep | (1u << 27)) | (6u << 28);
+-			slm = waitIpm(ssts, 6, 10000);
++			for (int t = 0; t < 5000 && (*cmd >> 28); t++) IODelay(10);   // ICC back to idle (50 ms)
++			snapRegs(pre);
++			*cmd = asp | (6u << 28);
++			slm = waitIpm(ssts, 6, 50000);
++			snapRegs(post);
++			if (!slm) {
++				// Don't leave the link Active for the halt: an idle link only
++				// re-enters a low-power state after a command completes (#30).
++				for (int t = 0; t < 5000 && (*cmd >> 28); t++) IODelay(10);
++				*cmd = asp | (2u << 28);
++				back = waitIpm(ssts, 2, 50000);
++			}
+ 		}
+-		snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n, "%sport %u: ASP %s, %s (SSTS 0x%x -> 0x%x, PxCMD 0x%08x, ST %u)",
++		snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n, "%sport %u: ASP %s, %s%s (SSTS 0x%x -> 0x%x, PxCMD 0x%08x, ST %u)",
+ 		      n ? "; " : "", p, (sataAspSet >> p) & 1 ? "set" : "was set",
+-		      slm ? "Slumber" : act ? "Slumber request not taken" : "didn't wake from Partial", st, *ssts, c, c & 1));
++		      slm ? "Slumber" : act ? "Slumber request not taken" : "didn't wake from Partial",
++		      (act && !slm) ? (back ? ", link back to Partial" : ", Partial request not taken either") : "",
++		      st, *ssts, c, c & 1));
++		if (act)
++			snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n,
++			      " [before Slumber: ICC %u CI 0x%x SACT 0x%x TFD 0x%x SERR 0x%x IS 0x%x;"
++			      " after: ICC %u CI 0x%x SACT 0x%x TFD 0x%x SERR 0x%x IS 0x%x]",
++			      pre[0] >> 28, pre[1], pre[2], pre[3], pre[4], pre[5],
++			      post[0] >> 28, post[1], post[2], post[3], post[4], post[5]));
+ 	}
+-	char out[760];
++	static char out[1160];
+ 	snprintf(out, sizeof(out), "-s0ixsataslumber at the last sleep action: %s", n ? buf : "no implemented port");
+ 	setProperty("SATA Slumber", out);
+ 	LOG("SATA %s", out);
+diff --git a/S0ixStandby/S0ixStandby.cpp b/S0ixStandby/S0ixStandby.cpp
+index 54400e1..2ab1a75 100644
+--- a/S0ixStandby/S0ixStandby.cpp
++++ b/S0ixStandby/S0ixStandby.cpp
+@@ -1306,9 +1306,13 @@ void S0ixStandby::scanUnbound()
+ 	// before the next sleep.
+ 	IOLockLock(d3Lock);
+ 	for (uint32_t i = 0; i < d3Count; i++) {
++		// D3hot with wake off, as Linux does for a function without a driver:
++		// PME_En (bit 8) cleared and a pending PME_Status (bit 15, RW1C)
++		// cleared. Left enabled, a function's PME raises the PCH's shared PME
++		// GPE (named after XDCI on many boards) right after sleep entry (#9).
+ 		UInt16 pmcsr = d3Dev[i]->configRead16(d3Cap[i] + 4);
+-		if ((pmcsr & 3) == 0)
+-			d3Dev[i]->configWrite16(d3Cap[i] + 4, (UInt16)((pmcsr & ~3) | 3));
++		if ((pmcsr & 3) == 0 || (pmcsr & 0x8100))
++			d3Dev[i]->configWrite16(d3Cap[i] + 4, (UInt16)((pmcsr & ~(3 | 0x0100)) | 3 | 0x8000));
+ 	}
+ 	IOLockUnlock(d3Lock);
+ }
+diff --git a/VERSION b/VERSION
+index 5006430..69da6eb 100644
+--- a/VERSION
++++ b/VERSION
+@@ -1 +1 @@
+-0.10.51
++0.10.6
+diff --git a/docs/BOOT-ARGS.md b/docs/BOOT-ARGS.md
+index 7ed6e80..490dc64 100644
+--- a/docs/BOOT-ARGS.md
++++ b/docs/BOOT-ARGS.md
+@@ -8,7 +8,7 @@ app's *What to try next*) suggests them from what the kext measured.
+ |---|---|
+ | `-s0ixd3` | keep PCI devices that have no macOS driver in D3hot (recommended). A device a third-party kext binds to is skipped: that driver has to manage its link power (e.g. a Realtek card reader with RealtekCardReader keeps the package at PC3, #14) |
+ | `-s0ixsataslumber` | experimental, 0.10.3: for a **SATA boot drive** that keeps SATA powered at the halt. If the AHCI port's aggressive link PM is on but set to Partial (`PxCMD` ALPE 1, ASP 0) and the HBA allows DevSleep only from Slumber (`CAP2.DESO`), the link never reaches DevSleep. At the Deep Idle sleep action, after the drivers have slept, each port with a device gets ASP (Slumber) and its idle link is moved Active → Slumber, so aggressive DevSleep (if `PxDEVSLP.ADSE` is set) follows after DITO; ASP is set back at wake, and the HBA leaves Slumber / DevSleep by itself at the next command. As Linux's `min_power` LPM policy. `SATA Slumber` shows what happened per port; with `-s0ixpcidump`, `SATA link PM` shows the link state at the halt (#30) |
+-| `s0ixd3skip=LIST` | 0.10.5: functions `-s0ixd3` leaves in D0, by device ID (`a76d`) or bus-0 slot (`0d.3`), hex, comma separated, up to 8. For a driverless function whose D3hot causes trouble, e.g. a wake right after sleep entry: on the ThinkPad L13 Yoga Gen 4 (RPL-U) `-s0ixd3` put DPTF, the PMT/crashlog function, a Thunderbolt NHI (`a76d`) and the ISH into D3hot, and every sleep then ended in an `XDCI` dark wake within seconds ([#9](https://github.com/labrouss/S0ixStandby/issues/9)). Skipped functions are listed in `D3 devices` as "skipped" |
++| `s0ixd3skip=LIST` | 0.10.5: functions `-s0ixd3` leaves in D0, by device ID (`a76d`) or bus-0 slot (`0d.3`), hex, comma separated, up to 8. For a driverless function whose D3hot causes trouble, e.g. a wake right after sleep entry: on the ThinkPad L13 Yoga Gen 4 (RPL-U) `-s0ixd3` put DPTF, the PMT/crashlog function, a Thunderbolt NHI (`a76d`) and the ISH into D3hot, and every sleep then ended in an `XDCI` dark wake within seconds ([#9](https://github.com/labrouss/S0ixStandby/issues/9)). From 0.10.5 `-s0ixd3` also turns PME off for the functions it puts in D3hot (as Linux does), which should prevent such wakes; `s0ixd3skip` is for what remains. Skipped functions are listed in `D3 devices` as "skipped" |
+ | `-s0ixtpmidle` | experimental, 0.10.0: for a **firmware TPM (Intel PTT)**, which runs on the CSME. Once at start, as Linux `tpm_crb` does after every command: the TPM is put in idle (`CTRL_REQ` goIdle) and its locality relinquished (`LOC_CTRL`), at the CRB from the ACPI TPM2 table (start methods 6 and 7; 8 gets only the locality release). Nothing else is sent: no command, key or PCR. The CRB isn't touched again, since any access wakes the CSME. For machines where **CSE** (or SUSRAM / RTC / PSF) stays on at the halt and SLP_S0 is 0: if the firmware leaves locality 0 assigned, macOS (which has no TPM driver) never releases it and the CSME keeps its power requests. Confirmed on a Comet Lake-U Xiaoxin Pro 13 with PTT enabled: `LOC_STATE` 0x83 → 0x81, the CSME domains gated, SLP_S0 ~89 % of a 218 s sleep ([#22](https://github.com/labrouss/S0ixStandby/issues/22)). On a macOS-only machine, disabling PTT in the BIOS does the same (SLP_S0 98.7 %). `TPM CRB` shows `LOC_STATE` and `CTRL_STS` before and after; without the flag it shows only the TPM2 table, with no CRB access |
+ | `-s0ixlpssd3` | experimental: Intel LPSS functions (I2C, UART, SPI on 00:15.x / 00:19.x / 00:1e.x) that their driver left in D0 go to D3hot for the Deep Idle halt, for `LPSS_PG_STS` (in the S0i2.0 requirements on TGL / ADL / RPL). The config header and the LPSS private registers (BAR0 + 0x200, 9 dwords, as Linux intel-lpss) are saved and put back at the wake action, before the driver wakes. For VoodooI2C touchpads, which `-s0ixd3` skips because they have a driver. ThinkPad E16 Gen 3: `LPSS_PG_STS` and `IS_D3_STS` met at the halt, touchpad fine after every wake ([#7](https://github.com/labrouss/S0ixStandby/issues/7)). `LPSS PCI PM` / `LPSS PCI power state` show what it did |
+ | `-s0ixrtsxpm` | experimental, with `-s0ixd3`: for a driverless **Realtek RTS522A** (`10ec:522a`) PCIe card reader, run Linux's `rts522a_force_power_down` sequence via BAR0 `HAIMR` (`CLK_PM_EN`, `PETXCFG`, `D3_DELINK_MODE_EN`, `PME_FORCE_CTL`, `FPDCTL ALL_POWER_DOWN`) before `-s0ixd3` puts the function into D3hot. Placing RTS522A in D3hot alone can leave its root port (`SPA`) blocking `SLP_S0` at `PC10 99 %`. `RTS522A PM` reports the register transitions |
+diff --git a/docs/STATUS.md b/docs/STATUS.md
+index b5e240c..d960060 100644
+--- a/docs/STATUS.md
++++ b/docs/STATUS.md
+@@ -1,7 +1,7 @@
+ # Status and roadmap
+ 
+ Where S0ixStandby stands, what is waiting on test results, and where it goes
+-next. Updated with each release; as of **0.10.5 (2026-12-15)**. Details per
++next. Updated with each release; as of **0.10.6 (2026-12-16)**. Details per
+ machine are in [PLATFORMS](PLATFORMS.md), the measurements in
+ [FINDINGS](FINDINGS.md).
+ 
+-- 
+2.50.1 (Apple Git-155)
+
+
+From a6e65c7e619cbd3f5f424d4b65bedb46239e25ea Mon Sep 17 00:00:00 2001
+From: labrouss <<email-redacted>>
+Date: Wed, 16 Dec 2026 09:17:17 +0200
+Subject: [PATCH 2/6] 0.10.7: SATA snapshot at the start of wake, effective
+ DevSleep timeout
+
+- SATA link PM (#30): a snapshot at the wake action before anything else
+  runs (before ASP is restored and before storage I/O), with the AHCI
+  controller's PCI power state, to show whether the link reached DevSleep.
+- SATA link PM: DevSleep idle timeout shown as DITO x (DM + 1), the
+  effective value (AHCI 1.3.1 3.3.17).
+- CHANGELOG: 0.10.6 dated; STATUS as of 0.10.7.
+
+(cherry picked from commit de01e734293e5dc2c6563d8269b7f4b233c8ed51)
+---
+ CHANGELOG.md                | 13 ++++++++++++-
+ S0ixStandby/S0ixSata.cpp    | 30 ++++++++++++++++++++++++------
+ S0ixStandby/S0ixStandby.cpp |  1 +
+ S0ixStandby/S0ixStandby.hpp |  4 ++++
+ VERSION                     |  2 +-
+ docs/STATUS.md              |  2 +-
+ 6 files changed, 43 insertions(+), 9 deletions(-)
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index fd02cb1..0c16188 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,6 +1,17 @@
+ # Changelog
+ 
+-## 0.10.6 (unreleased)
++## 0.10.7 (unreleased)
++
++- `SATA link PM` (#30): a fourth snapshot, **at the wake action before
++  anything else runs** (before ASP is restored and before storage I/O), with
++  the AHCI controller's PCI power state, to show whether the link reached
++  DevSleep during the sleep (the halt snapshot is taken on entry, too early
++  for the DevSleep timeout).
++- `SATA link PM`: the DevSleep idle timeout is shown as DITO × (DM + 1), the
++  effective value (AHCI 1.3.1 §3.3.17); it showed the base DITO only (625 ms
++  where the effective timeout is 10 s on the G83/HS).
++
++## 0.10.6 (2026-12-16)
+ 
+ - `-s0ixsataslumber` (#30): on the G83/HS the link woke from Partial to
+   Active but the Slumber request wasn't taken, and the link then stayed
+diff --git a/S0ixStandby/S0ixSata.cpp b/S0ixStandby/S0ixSata.cpp
+index 1fb63f8..f7876c2 100644
+--- a/S0ixStandby/S0ixSata.cpp
++++ b/S0ixStandby/S0ixSata.cpp
+@@ -86,6 +86,7 @@ void S0ixStandby::setupSata()
+ 	}
+ 	if (!sataMap) { setProperty("SATA link PM", "AHCI registers not mappable"); return; }
+ 	sataReg = reinterpret_cast<volatile uint32_t *>(sataMap->getVirtualAddress());
++	{ UInt8 pm = 0; if (found->findPCICapability(kIOPCIPowerManagementCapability, &pm)) sataPmCap = pm; }
+ 	sataPi = sataReg[kPi / 4] & 0xFF;   // ports 0-7 fit the 2 KB mapped
+ 	sataCapture(sataAwake);
+ 	if (pciDump) publishSata();
+@@ -220,11 +221,23 @@ void S0ixStandby::sataHalt()
+ 	if (sataReg) sataCapture(sataAtHalt);
+ }
+ 
++// First thing at the wake action, before ASP is restored and before any
++// storage I/O: did the link reach DevSleep (IPM 8) during the sleep? Also the
++// controller's PCI power state. Read-only (#30).
++void S0ixStandby::sataEarlyWake()
++{
++	sataAtWake.valid = false;
++	sataPmcsrWake = 0xFFFF;
++	if (!sataReg) return;
++	if (sataDev && sataPmCap) sataPmcsrWake = sataDev->configRead16(sataPmCap + 4);
++	sataCapture(sataAtWake);
++}
++
+ void S0ixStandby::publishSata()
+ {
+ 	if (!sataReg) return;
+ 	sataCapture(sataAwake);
+-	char buf[900];
++	static char buf[1400];
+ 	size_t n = 0;
+ 	const AhciSnap &a = sataAwake;
+ 	snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n, "00:%02x.%x %04x:%04x",
+@@ -236,14 +249,14 @@ void S0ixStandby::publishSata()
+ 		      (a.cap2 >> 3) & 1 ? "yes" : "no", (a.cap2 >> 4) & 1 ? "yes" : "no", sataPi));
+ 	for (uint32_t p = 0; p < 8 && n + 1 < sizeof(buf); p++) {
+ 		if (!(sataPi & (1u << p))) continue;
+-		const AhciSnap *pts[3] = { &sataSnapSleep, &sataSnapHalt, &sataAwake };
+-		static const char *const kWhen[3] = { "sleep", "halt", "awake" };
++		const AhciSnap *pts[4] = { &sataSnapSleep, &sataSnapHalt, &sataAtWake, &sataAwake };
++		static const char *const kWhen[4] = { "sleep", "halt", "wake (before I/O)", "awake" };
+ 		// Skip ports with no device in every capture.
+ 		bool any = false;
+ 		for (const AhciSnap *s : pts) if (s->valid && (s->port[p].ssts & 0xF)) any = true;
+ 		if (!any) continue;
+ 		snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n, "; port %u:", p));
+-		for (int w = 0; w < 3; w++) {
++		for (int w = 0; w < 4; w++) {
+ 			const AhciSnap *s = pts[w];
+ 			if (!s->valid || (w < 2 && !sataSnapValid)) continue;
+ 			const uint32_t ssts = s->port[p].ssts;
+@@ -252,10 +265,15 @@ void S0ixStandby::publishSata()
+ 		}
+ 		const AhciSnap &s = sataSnapValid && sataSnapSleep.valid ? sataSnapSleep : sataAwake;
+ 		const uint32_t cmd = s.port[p].cmd, dv = s.port[p].devslp, sctl = s.port[p].sctl;
++		// Effective DevSleep idle timeout: DITO x (DM + 1) (AHCI 1.3.1, 3.3.17).
++		const uint32_t dito = (dv >> 15) & 0x3FF, dm = (dv >> 25) & 0xF;
+ 		snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n,
+-		      ", PxCMD ALPE %u ASP %u, PxSCTL IPM-disallowed 0x%x, PxDEVSLP 0x%08x (DSP %u, ADSE %u, DITO %u ms, MDAT %u)",
++		      ", PxCMD ALPE %u ASP %u, PxSCTL IPM-disallowed 0x%x, PxDEVSLP 0x%08x (DSP %u, ADSE %u, DITO %u ms x (DM %u + 1) = %u ms idle, MDAT %u)",
+ 		      (cmd >> 26) & 1, (cmd >> 27) & 1, (sctl >> 8) & 0xF, dv,
+-		      (dv >> 1) & 1, dv & 1, (dv >> 15) & 0x3FF, (dv >> 10) & 0x1F));
++		      (dv >> 1) & 1, dv & 1, dito, dm, dito * (dm + 1), (dv >> 10) & 0x1F));
+ 	}
++	if (sataPmcsrWake != 0xFFFF)
++		snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n, "; controller at wake D%u (PMCSR 0x%04x)",
++		      sataPmcsrWake & 3, sataPmcsrWake));
+ 	setProperty("SATA link PM", buf);
+ }
+diff --git a/S0ixStandby/S0ixStandby.cpp b/S0ixStandby/S0ixStandby.cpp
+index 2ab1a75..d04d9f5 100644
+--- a/S0ixStandby/S0ixStandby.cpp
++++ b/S0ixStandby/S0ixStandby.cpp
+@@ -2819,6 +2819,7 @@ void S0ixStandby::onWake()
+ {
+ 	trace(kTraceWakeStart);
+ 	ecFilterWake();
++	sataEarlyWake();   // read-only, before anything touches the SATA port (#30)
+ 	// First: give RTC wakes back before anything else runs.
+ 	if (rtcBlocked) {
+ 		(void)cmosRead(0x0C);                    // drop an alarm flag raised while blocked
+diff --git a/S0ixStandby/S0ixStandby.hpp b/S0ixStandby/S0ixStandby.hpp
+index 7b5bc46..b87258a 100644
+--- a/S0ixStandby/S0ixStandby.hpp
++++ b/S0ixStandby/S0ixStandby.hpp
+@@ -480,6 +480,10 @@ private:
+ 	uint32_t sataAspSet {0};
+ 	void sataSlumberSleep();
+ 	void sataSlumberWake();
++	AhciSnap sataAtWake {};
++	uint16_t sataPmcsrWake {0xFFFF};
++	uint8_t sataPmCap {0};
++	void sataEarlyWake();
+ 	void publishLtr();
+ 	void setupLtrIgnore();
+ 	// -s0ixtpmidle (S0ixTpm.cpp, #22)
+diff --git a/VERSION b/VERSION
+index 69da6eb..2d993c4 100644
+--- a/VERSION
++++ b/VERSION
+@@ -1 +1 @@
+-0.10.6
++0.10.7
+diff --git a/docs/STATUS.md b/docs/STATUS.md
+index d960060..0f8ca75 100644
+--- a/docs/STATUS.md
++++ b/docs/STATUS.md
+@@ -1,7 +1,7 @@
+ # Status and roadmap
+ 
+ Where S0ixStandby stands, what is waiting on test results, and where it goes
+-next. Updated with each release; as of **0.10.6 (2026-12-16)**. Details per
++next. Updated with each release; as of **0.10.7 (2026-12-16)**. Details per
+ machine are in [PLATFORMS](PLATFORMS.md), the measurements in
+ [FINDINGS](FINDINGS.md).
+ 
+-- 
+2.50.1 (Apple Git-155)
+
+
+From 571eeb7634357e7a8c55b57cac8570f361e0efe3 Mon Sep 17 00:00:00 2001
+From: labrouss <<email-redacted>>
+Date: Wed, 16 Dec 2026 15:10:44 +0200
+Subject: [PATCH 3/6] 0.10.8: NPK_VNN and Fuse non-blocking on the Cannon Point
+ maps
+
+- Cannon Point blocker maps (Comet Lake-U, Comet Lake-H/S, Cannon Lake):
+  NPK_VNN and Fuse marked non-blocking, so they no longer appear among
+  the likely SLP_S0 blockers. A Comet Lake-U machine reaches SLP_S0 ~99 %
+  with both On at the halt (Trace Hub disabled), #22.
+- CHANGELOG: 0.10.7 dated; STATUS as of 0.10.8.
+
+(cherry picked from commit 29cb0769684f976f673f54ea8292025a5ddb9cb6)
+---
+ CHANGELOG.md           |  9 ++++++++-
+ S0ixStandby/Info.plist | 21 +++++++++++++++++++++
+ VERSION                |  2 +-
+ docs/STATUS.md         |  2 +-
+ 4 files changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 0c16188..2a38a2d 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,6 +1,13 @@
+ # Changelog
+ 
+-## 0.10.7 (unreleased)
++## 0.10.8 (unreleased)
++
++- Cannon Point blocker maps (Comet Lake-U, Comet Lake-H/S, Cannon Lake):
++  `NPK_VNN` and `Fuse` are listed as non-blocking, so they no longer appear
++  among the likely SLP_S0 blockers. A Comet Lake-U machine reaches SLP_S0
++  ~99 % with both still On at the halt (Trace Hub disabled), #22.
++
++## 0.10.7 (2026-12-16)
+ 
+ - `SATA link PM` (#30): a fourth snapshot, **at the wake action before
+   anything else runs** (before ASP is restored and before storage I/O), with
+diff --git a/S0ixStandby/Info.plist b/S0ixStandby/Info.plist
+index 4c017ba..2e30987 100644
+--- a/S0ixStandby/Info.plist
++++ b/S0ixStandby/Info.plist
+@@ -51,6 +51,13 @@
+ 					<integer>1108</integer>
+ 					<key>Gating bytes</key>
+ 					<integer>8</integer>
++					<!-- Powered at the halt but not blocking: Comet Lake-U reached SLP_S0
++					     ~99 % with both On (Trace Hub disabled), #22. -->
++					<key>Non-blocking IPs</key>
++					<array>
++						<string>NPK_VNN</string>
++						<string>Fuse</string>
++					</array>
+ 					<key>IP names</key>
+ 					<array>
+ 						<string>PMC</string>
+@@ -127,6 +134,13 @@
+ 					<integer>1108</integer>
+ 					<key>Gating bytes</key>
+ 					<integer>8</integer>
++					<!-- Powered at the halt but not blocking: Comet Lake-U reached SLP_S0
++					     ~99 % with both On (Trace Hub disabled), #22. -->
++					<key>Non-blocking IPs</key>
++					<array>
++						<string>NPK_VNN</string>
++						<string>Fuse</string>
++					</array>
+ 					<key>IP names</key>
+ 					<array>
+ 						<string>PMC</string>
+@@ -203,6 +217,13 @@
+ 					<integer>1108</integer>
+ 					<key>Gating bytes</key>
+ 					<integer>8</integer>
++					<!-- Powered at the halt but not blocking: Comet Lake-U reached SLP_S0
++					     ~99 % with both On (Trace Hub disabled), #22. -->
++					<key>Non-blocking IPs</key>
++					<array>
++						<string>NPK_VNN</string>
++						<string>Fuse</string>
++					</array>
+ 					<key>IP names</key>
+ 					<array>
+ 						<string>PMC</string>
+diff --git a/VERSION b/VERSION
+index 2d993c4..1a46c7f 100644
+--- a/VERSION
++++ b/VERSION
+@@ -1 +1 @@
+-0.10.7
++0.10.8
+diff --git a/docs/STATUS.md b/docs/STATUS.md
+index 0f8ca75..06094e4 100644
+--- a/docs/STATUS.md
++++ b/docs/STATUS.md
+@@ -1,7 +1,7 @@
+ # Status and roadmap
+ 
+ Where S0ixStandby stands, what is waiting on test results, and where it goes
+-next. Updated with each release; as of **0.10.7 (2026-12-16)**. Details per
++next. Updated with each release; as of **0.10.8 (2026-12-16)**. Details per
+ machine are in [PLATFORMS](PLATFORMS.md), the measurements in
+ [FINDINGS](FINDINGS.md).
+ 
+-- 
+2.50.1 (Apple Git-155)
+
+
+From 3624f5177b888b1ae8cd553136001e12c5d85354 Mon Sep 17 00:00:00 2001
+From: labrouss <<email-redacted>>
+Date: Thu, 17 Dec 2026 21:00:59 +0200
+Subject: [PATCH 4/6] 0.10.9: early-wake SATA readout shows PCI Command, raw
+ CAP and why ports are missing
+
+- SATA link PM (#30): the early-wake entry adds the AHCI controller's PCI
+  Command register (memory decoding on/off) and the raw CAP read, says why
+  the port registers are missing (decoding off, or all-ones with decoding
+  on), and adds raw GHC and per-port PxSSTS/PxCMD/PxDEVSLP when the read
+  works.
+- CHANGELOG: 0.10.8 dated; STATUS as of 0.10.9.
+
+(cherry picked from commit 4861d3282e8b00a3d4ee8a1579dc237e42e4cbb3)
+---
+ CHANGELOG.md                | 11 ++++++++++-
+ S0ixStandby/S0ixSata.cpp    | 31 +++++++++++++++++++++++++++----
+ S0ixStandby/S0ixStandby.hpp |  3 ++-
+ VERSION                     |  2 +-
+ docs/STATUS.md              |  2 +-
+ 5 files changed, 41 insertions(+), 8 deletions(-)
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 2a38a2d..30540d5 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,6 +1,15 @@
+ # Changelog
+ 
+-## 0.10.8 (unreleased)
++## 0.10.9 (unreleased)
++
++- `SATA link PM` (#30): the early-wake entry also shows the AHCI controller's
++  PCI Command register (memory decoding on/off) and the raw `CAP` read, and
++  says why the port registers are missing when they are: memory decoding
++  off, or the AHCI registers reading all-ones with decoding on. When the read
++  works, it adds raw `GHC` and each port's `PxSSTS`, `PxCMD`, `PxDEVSLP`. On
++  the G83/HS 0.10.8 showed D0 at early wake but no port snapshot.
++
++## 0.10.8 (2026-12-16)
+ 
+ - Cannon Point blocker maps (Comet Lake-U, Comet Lake-H/S, Cannon Lake):
+   `NPK_VNN` and `Fuse` are listed as non-blocking, so they no longer appear
+diff --git a/S0ixStandby/S0ixSata.cpp b/S0ixStandby/S0ixSata.cpp
+index f7876c2..9e5b48d 100644
+--- a/S0ixStandby/S0ixSata.cpp
++++ b/S0ixStandby/S0ixSata.cpp
+@@ -228,8 +228,16 @@ void S0ixStandby::sataEarlyWake()
+ {
+ 	sataAtWake.valid = false;
+ 	sataPmcsrWake = 0xFFFF;
++	sataCmdWake = 0xFFFF;
++	sataCapWake = 0xFFFFFFFF;
+ 	if (!sataReg) return;
+-	if (sataDev && sataPmCap) sataPmcsrWake = sataDev->configRead16(sataPmCap + 4);
++	if (sataDev) {
++		sataCmdWake = sataDev->configRead16(kIOPCIConfigCommand);
++		if (sataPmCap) sataPmcsrWake = sataDev->configRead16(sataPmCap + 4);
++	}
++	// Raw CAP even if the sample turns out invalid: all-ones with memory
++	// decoding on means the AHCI registers themselves didn't answer (#30).
++	if (sataCmdWake == 0xFFFF || (sataCmdWake & 2)) sataCapWake = sataReg[kCap / 4];
+ 	sataCapture(sataAtWake);
+ }
+ 
+@@ -272,8 +280,23 @@ void S0ixStandby::publishSata()
+ 		      (cmd >> 26) & 1, (cmd >> 27) & 1, (sctl >> 8) & 0xF, dv,
+ 		      (dv >> 1) & 1, dv & 1, dito, dm, dito * (dm + 1), (dv >> 10) & 0x1F));
+ 	}
+-	if (sataPmcsrWake != 0xFFFF)
+-		snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n, "; controller at wake D%u (PMCSR 0x%04x)",
+-		      sataPmcsrWake & 3, sataPmcsrWake));
++	if (sataPmcsrWake != 0xFFFF || sataCmdWake != 0xFFFF) {
++		snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n,
++		      "; controller at wake (before I/O): D%u (PMCSR 0x%04x), Command 0x%04x (memory decoding %s), CAP 0x%08x",
++		      sataPmcsrWake & 3, sataPmcsrWake, sataCmdWake, (sataCmdWake & 2) ? "on" : "off", sataCapWake));
++		if (!(sataCmdWake & 2))
++			snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n, " -> port registers not read: memory decoding off"));
++		else if (sataCapWake == 0xFFFFFFFF)
++			snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n, " -> AHCI registers read all-ones with decoding on"));
++		else if (sataAtWake.valid) {
++			const AhciSnap &w = sataAtWake;
++			snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n, ", GHC 0x%08x", w.ghc));
++			for (uint32_t p = 0; p < 8; p++)
++				if (sataPi & (1u << p))
++					snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n,
++					      ", port %u SSTS 0x%x CMD 0x%08x DEVSLP 0x%08x",
++					      p, w.port[p].ssts, w.port[p].cmd, w.port[p].devslp));
++		}
++	}
+ 	setProperty("SATA link PM", buf);
+ }
+diff --git a/S0ixStandby/S0ixStandby.hpp b/S0ixStandby/S0ixStandby.hpp
+index b87258a..2397a03 100644
+--- a/S0ixStandby/S0ixStandby.hpp
++++ b/S0ixStandby/S0ixStandby.hpp
+@@ -481,7 +481,8 @@ private:
+ 	void sataSlumberSleep();
+ 	void sataSlumberWake();
+ 	AhciSnap sataAtWake {};
+-	uint16_t sataPmcsrWake {0xFFFF};
++	uint16_t sataPmcsrWake {0xFFFF}, sataCmdWake {0xFFFF};
++	uint32_t sataCapWake {0xFFFFFFFF};
+ 	uint8_t sataPmCap {0};
+ 	void sataEarlyWake();
+ 	void publishLtr();
+diff --git a/VERSION b/VERSION
+index 1a46c7f..f314d02 100644
+--- a/VERSION
++++ b/VERSION
+@@ -1 +1 @@
+-0.10.8
++0.10.9
+diff --git a/docs/STATUS.md b/docs/STATUS.md
+index 06094e4..66c4c60 100644
+--- a/docs/STATUS.md
++++ b/docs/STATUS.md
+@@ -1,7 +1,7 @@
+ # Status and roadmap
+ 
+ Where S0ixStandby stands, what is waiting on test results, and where it goes
+-next. Updated with each release; as of **0.10.8 (2026-12-16)**. Details per
++next. Updated with each release; as of **0.10.9 (2026-12-17)**. Details per
+ machine are in [PLATFORMS](PLATFORMS.md), the measurements in
+ [FINDINGS](FINDINGS.md).
+ 
+-- 
+2.50.1 (Apple Git-155)
+
+
+From 42ba7cc93283661fbe13a59def2ec4514ba8498f Mon Sep 17 00:00:00 2001
+From: labrouss <<email-redacted>>
+Date: Sat, 19 Dec 2026 10:04:27 +0200
+Subject: [PATCH 5/6] 0.10.10: no bogus residency after a hibernation resume;
+ E16 reaches SLP_S0
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Residency (#14): the PMC counter restarts in S4, so wake - sleep wrapped
+  after a resume from hibernation (~513,000 s). Counted for Deep Idle cycles
+  only; a cycle that resumed from hibernation (IOHibernateState 2, or sleep
+  types 3-6) reports 0 and isn't added to the total. New property: Last
+  cycle resumed from hibernation.
+- docs: FINDINGS §16 confirmed on RPL-H (ForbiddenItlwm 0.5.3 keeps the CNVi
+  firmware live, 0.7.0-beta.4 stops it: SLP_S0 99.6 % over 3 h on the
+  ThinkPad E16 Gen 3); PLATFORMS E16 row updated.
+- CHANGELOG: 0.10.9 dated; STATUS as of 0.10.10.
+
+(cherry picked from commit 6d0bb16be7938ba8acad209c4674cf27691d534e)
+---
+ CHANGELOG.md                | 15 ++++++++++++++-
+ S0ixStandby/S0ixStandby.cpp | 22 +++++++++++++++++++---
+ S0ixStandby/S0ixStandby.hpp |  1 +
+ VERSION                     |  2 +-
+ docs/FINDINGS.md            | 12 ++++++++++++
+ docs/PLATFORMS.md           |  2 +-
+ docs/STATUS.md              |  2 +-
+ 7 files changed, 49 insertions(+), 7 deletions(-)
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 30540d5..a421bb3 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,6 +1,19 @@
+ # Changelog
+ 
+-## 0.10.9 (unreleased)
++## 0.10.10 (unreleased)
++
++- Residency after a hibernation resume (#14): the PMC counter restarts in
++  S4, so across a resume from hibernation `wake - sleep` wrapped to a huge
++  value (~513,000 s on the E16). The residency is now counted only for Deep
++  Idle cycles, and a cycle that resumed from hibernation (`IOHibernateState`
++  2, or sleep types 3-6) reports 0 and isn't added to the total. New
++  `Last cycle resumed from hibernation` property.
++- docs: FINDINGS §16 confirmed on Raptor Lake-H (ThinkPad E16 Gen 3, #14):
++  ForbiddenItlwm 0.5.3 kept the CNVi firmware live (SLP_S0 0), 0.7.0-beta.4
++  stops it, SLP_S0 99.6 % over 3 h; PLATFORMS E16 row updated (I219 driver
++  path works from 0.9.1, ~0.95 W asleep).
++
++## 0.10.9 (2026-12-17)
+ 
+ - `SATA link PM` (#30): the early-wake entry also shows the AHCI controller's
+   PCI Command register (memory decoding on/off) and the raw `CAP` read, and
+diff --git a/S0ixStandby/S0ixStandby.cpp b/S0ixStandby/S0ixStandby.cpp
+index d04d9f5..8fe406b 100644
+--- a/S0ixStandby/S0ixStandby.cpp
++++ b/S0ixStandby/S0ixStandby.cpp
+@@ -2917,9 +2917,13 @@ void S0ixStandby::onWake()
+ 	if (pmcHaltValid)
+ 		for (uint32_t i = 0; i < 1024; i++) pmcSnap[i] = pmcAtHalt[i];
+ 	haltValid = gatingValid = pmcHaltValid = pmcActiveValid = false;   // consumed by this cycle
+-	if (counter && counterFreq) {
++	// Deep Idle only: the PMC counter restarts in S4, so across a hibernation
++	// resume (sleep types 3-6) wake - sleep wraps to a huge value (#14).
++	snap.residencyAddedUs = 0;
++	if (counter && counterFreq && lastSleepType == kSleepTypeDeepIdle) {
+ 		uint64_t mask = counterBits == 64 ? ~0ULL : 0xFFFFFFFFULL;
+-		totalResidencyUs += ((counterAtWake - counterAtSleep) & mask) * 1000000ULL / counterFreq;
++		snap.residencyAddedUs = ((counterAtWake - counterAtSleep) & mask) * 1000000ULL / counterFreq;
++		totalResidencyUs += snap.residencyAddedUs;
+ 	}
+ 	pendingPublish = true;
+ 	trace(kTraceWakeEnd);
+@@ -2969,13 +2973,25 @@ void S0ixStandby::publish()
+ 		setProperty("Deep Idle CPUs off last sleep", ib);
+ 	}
+ 
++	// A cycle that resumed from hibernation has no meaningful residency: the
++	// PMC counter restarted in S4 (IOHibernateState 2 = waking from hibernation,
++	// or a hibernation sleep type), #14.
++	bool hibResume = snap.sleepType >= 3 && snap.sleepType <= 6;
++	if (IOPMrootDomain *root = getPMRootDomain())
++		if (OSData *hs = OSDynamicCast(OSData, root->getProperty("IOHibernateState")))
++			if (hs->getLength() >= 4 && *static_cast<const uint32_t *>(hs->getBytesNoCopy()) == 2) hibResume = true;
+ 	uint64_t ticks = 0, residencyUs = 0;
+-	if (counter) {
++	if (counter && !hibResume) {
+ 		uint64_t mask = counterBits == 64 ? ~0ULL : 0xFFFFFFFFULL;
+ 		ticks = (snap.counterAtWake - snap.counterAtSleep) & mask;   // handles one wrap
+ 		if (counterFreq)
+ 			residencyUs = ticks * 1000000ULL / counterFreq;
+ 	}
++	if (hibResume && snap.residencyAddedUs) {
++		totalResidencyUs -= snap.residencyAddedUs;   // undo onWake's addition
++		snap.residencyAddedUs = 0;
++	}
++	setProperty("Last cycle resumed from hibernation", hibResume);
+ 
+ 	// Note: XNU rebases mach_absolute_time over Deep Idle (deep_idle_rebase),
+ 	// so this is NOT the wall-clock sleep length; it is reported for reference.
+diff --git a/S0ixStandby/S0ixStandby.hpp b/S0ixStandby/S0ixStandby.hpp
+index 2397a03..0e2bce4 100644
+--- a/S0ixStandby/S0ixStandby.hpp
++++ b/S0ixStandby/S0ixStandby.hpp
+@@ -205,6 +205,7 @@ private:
+ 	struct Snapshot {
+ 		uint32_t sleepCount, sleepType;
+ 		uint64_t counterAtSleep, counterAtWake, timeAtSleep, timeAtWake;
++		uint64_t residencyAddedUs;   // what onWake added to totalResidencyUs
+ 		uint64_t csAtSleep[kCStateCount], csAtWake[kCStateCount], tscAtSleep, tscAtWake, e2AtSleep;
+ 		bool haltValid;
+ 		uint64_t haltAtQuiesce[kHaltCount], haltAtActive[kHaltCount], tscAtQuiesce, tscAtActive;
+diff --git a/VERSION b/VERSION
+index f314d02..ddf1d4a 100644
+--- a/VERSION
++++ b/VERSION
+@@ -1 +1 @@
+-0.10.9
++0.10.10
+diff --git a/docs/FINDINGS.md b/docs/FINDINGS.md
+index 363b11b..b5f68b5 100644
+--- a/docs/FINDINGS.md
++++ b/docs/FINDINGS.md
+@@ -687,6 +687,18 @@ ThinkPad L13 Yoga Gen 4 (same platform) with ForbiddenItlwm, connected: 97.8 %
+ S0i2.0. `Last SLP_S0 blockers at halt` still lists CNVI there, so that list
+ is not a reliable verdict for the Wi-Fi.
+ 
++**Confirmed on Raptor Lake-H (2026-12-19, #14):** ThinkPad E16 Gen 3 (CNVi,
++I219-V on the driver path). With GBE, XHCI, HDA and LPSS gated at the halt
++and PC10 91 %, SLP_S0 stayed 0 on **ForbiddenItlwm 0.5.3**: `LPM_STATUS_3[8]`
++= 1, `LPM_STATUS_0[30]` = 0, `LPM_STATUS_1[17]` = 0, the pattern above. Only
++the Wi-Fi kext changed to **ForbiddenItlwm 0.7.0-beta.4** (connected before
++sleep): `LPM_STATUS_3[8]` = 0, `CNVI_REQ_STS_6` gone, `LPM_STATUS_1[30]` = 1;
++SLP_S0 219.4 s of a 239 s halt, and **99.6 % over a 3 h lid-closed battery
++sleep** (PC10 99 %). AirportItlwm 2.4.0 with `-s0ixwifipm` was enough on the
++ThinkBook 14 G6 (RPL-H, 8086:51f1, #28). So on CNVi machines: itlwm and
++ForbiddenItlwm 0.5.x keep the firmware live; AirportItlwm 2.4.0 and
++ForbiddenItlwm 0.7.0-beta.3 or later stop it.
++
+ Open: a real `setPowerStateOff()` in itlwm. The fix belongs in the
+ Wi-Fi driver. Since 0.6.11 the status output names the Wi-Fi driver
+ (`Wi-Fi driver`), with a note when it is itlwm.
+diff --git a/docs/PLATFORMS.md b/docs/PLATFORMS.md
+index 4316d19..530f94a 100644
+--- a/docs/PLATFORMS.md
++++ b/docs/PLATFORMS.md
+@@ -11,7 +11,7 @@ open are in [STATUS](STATUS.md); setups that work in [SETUP](SETUP.md).
+ | Intel Raptor Lake-U, vPro (report) | Lenovo ThinkPad X1 Carbon Gen 11, i7-1365U, 8086:A7A1 ([#13](https://github.com/labrouss/S0ixStandby/issues/13)), WhateverXe: **real SLP_S0 98–99 %** with 0.5.16's defaults (HPET fix, AMT SOL 00:16.3 in D3hot) plus `-s0ixhdapm`, no SSDT or extra kext; without SOL in D3hot SLP_S0 stays 0. The serial port works after wake. **S0i3.0** for all of the SLP_S0 time with `-s0ixhdapm s0ixhdapg=0` (HDA only: this machine has no ISH, so no `-s0ixishpm`); sound works after wake |
+ | Alder / Raptor Lake package stuck at PC2/PC3 | One known cause: the Intel `_DSM` fn 5 sets the Type-C IOM's DPOF bit, which on some ADL/RPL machines holds the package at PC2/PC3 until a reboot ([FINDINGS §13](FINDINGS.md), #7). Try `s0ixfn=0x198` from a fresh boot, or rename the TCSS SSDT's `DPOF` field. Fixed it on a ThinkPad X1 Yoga Gen 7 (ADL-P), **not** on a ThinkPad E16 Gen 3 (RPL-H), where the PMC counters point to a PCH-side device active during the halt (FINDINGS §13.1). To see which side blocks on your machine, use the PMC telemetry diff in [TESTING.md](TESTING.md#finding-what-blocks-pc10-pmc-telemetry-diff). Tiger Lake isn't affected |
+ | Alder Lake-P, itlwm (report) | ASUS VivoBook K3402ZA, i5-12500H ([#19](https://github.com/labrouss/S0ixStandby/issues/19), williamleecn): PC10 99 % but SLP_S0 0 while **itlwm** (Ethernet build) was loaded, also with `-s0ixwifipm`: its sleep leaves the AX211 firmware running. Without itlwm: SLP_S0 99.9 %. Use AirportItlwm, or no Wi-Fi kext ([FINDINGS §16](FINDINGS.md)). `Wi-Fi driver` in the status output names the driver |
+-| Raptor Lake-H, NootedGreen (report) | Lenovo ThinkPad E16 Gen 3, Core 7 240H, iGPU 8086:A7AB, ADP PCH ([#7](https://github.com/labrouss/S0ixStandby/issues/7), keenerdavid18), macOS 26.7.1, NootedGreen (drives the display as ADL-P, same display IP): package **PC3 99 % → PC10 99 %** in Deep Idle, whole-system drain on battery **~3.5–4 W → 1.70 W** (Ubuntu s2idle on the same laptop: 0.78 W with SLP_S0, 3.65 W without). Four display-side changes in NootedGreen were needed, each alone left PC2/PC3: DC6 instead of DC9 with the eDP chain off; the real ADL-P DMC (`adlp_dmc.bin`) loaded at sleep, as Apple's routine overwrites it with its Ice Lake program (check: the program word at 0x80000 is `0x0b004040` when it is Apple's); the eDP hotplug interrupt (SDE IIR bit 16) masked for the sleep, which had fired 30–60 times a second; the NVMe kept in D0 / PS4 (a local build, not an S0ixStandby flag). `PC2R_WAKE_TCSS` was a symptom of the display, not a Type-C problem. **SLP_S0** still 0: Linux's `substate_requirements` leaves only `GBE_PG`, `LPSS_PG` and `IS_D3` required and unmet; LPSS and ISH clear with the LPSS I2C functions in D3hot for the halt (`-s0ixlpssd3`, 0.9.1); GbE is the I219 PHY ([#14](https://github.com/labrouss/S0ixStandby/issues/14)). EC battery events dark-waking with the lid GPE armed: `-s0ixecfilter` (0.9.0) |
++| Raptor Lake-H, NootedGreen (report) | Lenovo ThinkPad E16 Gen 3, Core 7 240H, iGPU 8086:A7AB, ADP PCH ([#7](https://github.com/labrouss/S0ixStandby/issues/7), keenerdavid18), macOS 26.7.1, NootedGreen (drives the display as ADL-P, same display IP): package **PC3 99 % → PC10 99 %** in Deep Idle, whole-system drain on battery **~3.5–4 W → 1.70 W** (Ubuntu s2idle on the same laptop: 0.78 W with SLP_S0, 3.65 W without). Four display-side changes in NootedGreen were needed, each alone left PC2/PC3: DC6 instead of DC9 with the eDP chain off; the real ADL-P DMC (`adlp_dmc.bin`) loaded at sleep, as Apple's routine overwrites it with its Ice Lake program (check: the program word at 0x80000 is `0x0b004040` when it is Apple's); the eDP hotplug interrupt (SDE IIR bit 16) masked for the sleep, which had fired 30–60 times a second; the NVMe kept in D0 / PS4 (a local build, not an S0ixStandby flag). `PC2R_WAKE_TCSS` was a symptom of the display, not a Type-C problem. **SLP_S0 99.6 %** over a 3 h lid-closed battery sleep (2026-12-19, [#14](https://github.com/labrouss/S0ixStandby/issues/14)): LPSS and ISH clear with `-s0ixlpssd3` (0.9.1); GBE with `-s0ixlans0ix -s0ixlanphyreach` (no valid ME firmware, the PHY answers only with SMBus forced; works from 0.9.1, entry and exit, Ethernet fine after wake); CNVI with **ForbiddenItlwm 0.7.0-beta.4** instead of 0.5.3 ([FINDINGS §16](FINDINGS.md)). 176 mAh for 3 h asleep plus a hibernation entry and resume, against 373 mAh before SLP_S0 (~0.95 W; Ubuntu s2idle 0.78 W). PC10 on this machine still needs the Type-C D3cold and NVMe handling from the owner's local build; plain upstream stays at PC3. EC battery events dark-waking with the lid GPE armed: `-s0ixecfilter` (0.9.0) |
+ | Intel Raptor Lake-U, WhateverXe (report) | Dell Latitude 5540, i5-1335U, 8086:A7A1, I219-LM 0dc5, GL9755 ([#9](https://github.com/labrouss/S0ixStandby/issues/9), Emobility1040), macOS 26: **SLP_S0 / S0i2.0** (180 s of a 240 s test; BIOS enables S0i2.0 only) with the Ice Lake CPUID spoof, WhateverXe 0.8.7 with the display sleep wells patch ([WhateverXe #286](https://github.com/b00t0x/WhateverXe/issues/286): the wells had held the package at PC2), the HPET fix, AppleSDXC for the card reader and `-s0ixlans0ix -s0ixlanulp`; with **Wi-Fi on**: ForbiddenItlwm 0.7.0-beta.3 (AX211), connected before sleep and reconnecting after wake, internal display back (S0i2.0 156 s of a 240 s test, PC10 96 %); with itlwm 2.3.0 SLP_S0 stayed 0, also with four patched itlwm builds (§16). The last missing requirements were found from the BIOS LPM table (FINDINGS §17) |
+ | Intel Raptor Lake-U, WhateverXe (report) | Lenovo ThinkPad L13 Yoga Gen 4, i5-1335U, 8086:A7A1, AX211 CNVi ([#9](https://github.com/labrouss/S0ixStandby/issues/9), ann0see), macOS 26.7.3: the kext loads only with [SSDT-PEPFWD](../acpi/SSDT-PEPFWD.dsl) (`PEPD._STA` 0 under macOS). **SLP_S0 / S0i2.0** with the Ice Lake spoof, WhateverXe 0.8.7 + both #299 patches (`-wex-d13-sleep-wells`), `-s0ixwifipm -s0ixhdapm s0ixhdapg=0 -s0ixpwrbtnwake`, ForbiddenItlwm (associated to an AP): 254 s of a 260 s sleep (97.8 %), CC7 / PC10 99 %, display wells 0 / DC9, WakeTime 1.3 s. S0i3.0 0 (`LPM_EN 0x9`; ISH and CNVi still listed). The power button is control method; with `-s0ixpwrbtnwake` it gives a real `PWRBTN` wake and the **internal panel relights natively**. Lid wake with [SSDT-LID-PRW0](../acpi/SSDT-LID-PRW0.dsl) (EC GPE 0x6E; `LID._PRW` is GPE 0x17, never armed): 35 min clamshell on battery, no dark wakes, S0i2.0 99.2 %; on AC and while charging only RTC maintenance dark wakes; no `-s0ixecwake` needed. USB / XDCI-triggered wakes can leave the panel black (power and mode fine, no scanout) until a modeset (dock, refresh-rate toggle). The **fan keeps running for a while** after the panel goes off and the LED starts breathing; it isn't a sign the halt failed (check `pmset -g log` and `Last LPM substates`) |
+ | Intel Raptor Lake-H, WhateverXe (report) | Lenovo ThinkBook 14 G6, i5-13500H, 8086:A7A0, I219 (no valid ME firmware), CNVi 8086:51f1 ([#28](https://github.com/labrouss/S0ixStandby/issues/28), feifei28912; EFI: [feifei28912/ThinkBook-14-G6-OC-EFI](https://github.com/feifei28912/ThinkBook-14-G6-OC-EFI), serials cleared: generate your own before the first boot), macOS 26.7.3: **SLP_S0 99.4 %, S0i3.0 97 %**, PC10 / CC7 99 % over a 25 min sleep; an 11 h 20 min battery sleep used ~73 mAh of raw capacity (~1.9 %, roughly 70–90 mW), one maintenance dark wake. Ice Lake spoof, WhateverXe 0.8.6 with `-wex-d13-dc9-pwroff -wex-s0-csb-resync`, AirportItlwm with `-s0ixwifipm` (first report on the RPL CNVi), IntelMausi. The sequence: **`-s0ixd3`** (PC2 99 % → PC10 97 %: DPTF, GNA, Type-C xHCI and an O2Micro SD reader had no driver and stayed in D0), then `-s0ixlans0ix -s0ixlanphyreach` (GBE cleared; the PHY answers only with SMBus forced), then `-s0ixhdapm s0ixhdapg=0` (HDA cleared, most likely what reached SLP_S0; `-s0ixlanulp` is set but does nothing on the driver path). CNVI stays listed at the halt without blocking. Lid wake not working yet (the device is `_SB.LID0`; the sample SSDT targets `LID`, `wake-ssdt-gen.sh` writes one for the real path). Boot-args: `-s0ixpwrbtnwake -s0ixecwake -s0ixl12 -s0ixclkpm -s0ixacnortc -s0ixlpssd3 -s0ixd3 -s0ixpcidump -s0ixlans0ix -s0ixlanphyreach -s0ixlanulp -s0ixwifipm -s0ixhdapm s0ixhdapg=0` ([FINDINGS §19](FINDINGS.md)) |
+diff --git a/docs/STATUS.md b/docs/STATUS.md
+index 66c4c60..5c49dc7 100644
+--- a/docs/STATUS.md
++++ b/docs/STATUS.md
+@@ -1,7 +1,7 @@
+ # Status and roadmap
+ 
+ Where S0ixStandby stands, what is waiting on test results, and where it goes
+-next. Updated with each release; as of **0.10.9 (2026-12-17)**. Details per
++next. Updated with each release; as of **0.10.10 (2026-12-19)**. Details per
+ machine are in [PLATFORMS](PLATFORMS.md), the measurements in
+ [FINDINGS](FINDINGS.md).
+ 
+-- 
+2.50.1 (Apple Git-155)
+
+
+From ac8794399add1a1c4d35ecfa631f4f62922d9df4 Mon Sep 17 00:00:00 2001
+From: labrouss <<email-redacted>>
+Date: Sat, 19 Dec 2026 12:20:55 +0200
+Subject: [PATCH 6/6] 0.10.11: EC filter drains and replays pending EC queries
+ on non-EC wakes
+
+- S0ixEcFilter (PR #31, #24): when the EC GPE is disabled by macOS or
+  another source wakes the system with an EC query pending, read the queued
+  queries (up to 32, within the previous 8-transaction delay budget) and
+  replay them after wake instead of leaving them unexecuted; a lid-open _Q38
+  was lost on the Dynabook G83/HS. Stop filtering (exit "EC pending") if a
+  drain can't finish. Fix multi-query logging, fail setup if the replay
+  thread call can't be allocated, new EC replay result property.
+- tests/ec_replay.py: host unit tests for the EC loop (20 cases), run in CI.
+- CHANGELOG: 0.10.10 dated; STATUS as of 0.10.11.
+
+Co-authored-by: pengpengli <<email-redacted>>
+(cherry picked from commit 3c0864ce9020927a9e06a62a3382adbe4f4ff8f7)
+---
+ .github/workflows/build.yml  |   2 +
+ CHANGELOG.md                 |  17 +++-
+ S0ixStandby/S0ixEcFilter.cpp | 118 +++++++++++++++++++---------
+ VERSION                      |   2 +-
+ docs/STATUS.md               |   2 +-
+ tests/ec_replay.py           | 148 +++++++++++++++++++++++++++++++++++
+ 6 files changed, 251 insertions(+), 38 deletions(-)
+ create mode 100644 tests/ec_replay.py
+
+diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
+index 27645ad..ea505de 100644
+--- a/.github/workflows/build.yml
++++ b/.github/workflows/build.yml
+@@ -130,6 +130,8 @@ jobs:
+     runs-on: macos-15
+     steps:
+       - uses: actions/checkout@v5
++      - name: Unit tests (host)
++        run: python3 tests/ec_replay.py
+       - name: Build tools/pmtel.c
+         run: |
+           # Universal: Intel for the laptops, arm64 so the runner can run it.
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index a421bb3..db585ac 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,6 +1,21 @@
+ # Changelog
+ 
+-## 0.10.10 (unreleased)
++## 0.10.11 (unreleased)
++
++- EC filter (`-s0ixecfilter`, PR #31 by lppsuixn, #24): pending EC queries
++  are now read and replayed after wake also when the wake isn't an EC event
++  (power button / RTC, another GPE) or macOS left the EC GPE disabled during
++  Deep Idle. Before, the filter exited before reading `QR_EC`, so such
++  queries were never executed: on the Dynabook G83/HS a lid-open `_Q38` was
++  lost, `\_SB.LID` stayed closed and the backlight stayed off. Up to 32
++  queries within the previous 8-transaction delay budget; if a drain can't
++  finish, filtering stops (exit `EC pending`). Multi-query logging fixed,
++  setup fails cleanly if the replay thread call can't be allocated, new
++  `EC replay result` property, failed `_Qxx` evaluations logged.
++- `tests/ec_replay.py`: host unit tests for the EC filter loop (20 cases),
++  run in CI.
++
++## 0.10.10 (2026-12-19)
+ 
+ - Residency after a hibernation resume (#14): the PMC counter restarts in
+   S4, so across a resume from hibernation `wake - sleep` wrapped to a huge
+diff --git a/S0ixStandby/S0ixEcFilter.cpp b/S0ixStandby/S0ixEcFilter.cpp
+index e9a3181..6702d31 100644
+--- a/S0ixStandby/S0ixEcFilter.cpp
++++ b/S0ixStandby/S0ixEcFilter.cpp
+@@ -91,9 +91,11 @@ uint32_t gIgnore[8];
+ char gIgnoreText[96] = "";
+ // per sleep / totals
+ uint32_t gSleeps, gLoops, gLoopsTotal, gQIgnored, gEmpty, gExit, gSwallowFail;
+-uint8_t gVector, gLastQ, gSeq[24], gSeqN, gOrder[32], gOrderN;
++constexpr unsigned kQueryLimit = 32;
++uint8_t gVector, gSeq[kQueryLimit], gSeqN, gOrder[kQueryLimit], gOrderN;
++bool gDrainIncomplete;
+ uint32_t gQMap[8];
+-char gHist[16][120];
++char gHist[16][256];
+ uint32_t gHistN;
+ 
+ inline uint64_t rdmsr64(uint32_t m) { uint32_t lo, hi; asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(m)); return ((uint64_t)hi << 32) | lo; }
+@@ -112,9 +114,14 @@ bool irrHas(uint8_t v, bool &others)
+ }
+ bool irrAny() { for (unsigned i = 0; i < 8; i++) if (lapicRd(0x200 + 0x10 * i)) return true; return false; }
+ // ACPI EC status (command port): bit 0 OBF, bit 1 IBF, bit 5 SCI_EVT. Up to ~20 ms.
+-bool ecWait(uint8_t mask, uint8_t want)
++constexpr unsigned kWaitPolls = 2000;
++bool ecWait(uint8_t mask, uint8_t want, unsigned &budget)
+ {
+-	for (int i = 0; i < 2000; i++) { if ((inb(gEcCmd) & mask) == want) return true; IODelay(10); }
++	for (unsigned i = 0; i < kWaitPolls && budget; i++) {
++		if ((inb(gEcCmd) & mask) == want) return true;
++		--budget;
++		IODelay(10);
++	}
+ 	return false;
+ }
+ bool swallow(uint8_t v)
+@@ -153,8 +160,38 @@ bool parseList(const char *s, uint32_t *out)
+ 	memcpy(out, m, sizeof(m));
+ 	return true;
+ }
+-const char *const kExit[10] = { "-", "PWRBTN/RTC", "other GPE", "not the EC", "EC event that wakes", "other vector",
+-                                "SCI still pending", "loop limit", "no IDT copy", "not ready" };
++const char *const kExit[] = { "-", "PWRBTN/RTC", "other GPE", "not the EC", "EC event that wakes", "other vector",
++                                "SCI still pending", "loop limit", "no IDT copy", "not ready", "EC pending" };
++// A failed or incomplete drain must leave the SCI to the normal wake path.
++bool drainEcQueries(bool countIgnored, bool &wake, bool &any)
++{
++	wake = false;
++	any = false;
++	// With interrupts off, keep the original eight transactions' total
++	// delay budget. Reserve both waits before starting another QR_EC.
++	unsigned budget = 8 * 2 * kWaitPolls;
++	for (unsigned i = 0; i < kQueryLimit; i++) {
++		if (!(inb(gEcCmd) & 0x20)) return true;
++		// Do not consume another query without room to replay it.
++		if (gOrderN >= sizeof(gOrder) || budget < 2 * kWaitPolls) return false;
++		if (!ecWait(0x02, 0, budget)) return false;
++		outb(gEcCmd, 0x84);
++		if (!ecWait(0x01, 0x01, budget)) return false;
++		const uint8_t q = inb(gEcData);
++		if (!q) continue;
++		any = true;
++		const uint32_t mask = 1u << (q & 31);
++		if (!(gQMap[q >> 5] & mask)) {
++			gQMap[q >> 5] |= mask;
++			gOrder[gOrderN++] = q;
++		}
++		if (gSeqN < sizeof(gSeq)) gSeq[gSeqN++] = q;
++		if (gIgnore[q >> 5] & mask) {
++			if (countIgnored) gQIgnored++;
++		} else wake = true;
++	}
++	return !(inb(gEcCmd) & 0x20);
++}
+ } // namespace
+ 
+ // Thread context (start / the 60 s timer), once the EC GPE is known.
+@@ -209,7 +246,10 @@ void S0ixStandby::ecFilterSetup()
+ 	gEcCmd = ecCmdPort;
+ 	gEcData = ecDataPort;
+ 	gReady = (base & 0x800) && mwait && (x2 || gLapic) && gIoapic && gEcDev;
+-	if (gReady && !gReplay) gReplay = thread_call_allocate(ecFilterReplay, this);
++	if (gReady && !gReplay) {
++		gReplay = thread_call_allocate(ecFilterReplay, this);
++		if (!gReplay) gReady = false;
++	}
+ 	snprintf(t, sizeof(t), "%s: EC GPE 0x%x, EC ports 0x%x/0x%x (%s), SCI GSI %u, %s, MWAIT %d, I/O APIC %d, EC device %d; ignore %s (s0ixecignore)",
+ 	         gReady ? "on (-s0ixecfilter)" : "NOT ready", ecGpe, gEcCmd, gEcData, ecPortsFromEcdt ? "ECDT" : "default",
+ 	         sciGsi, x2 ? "x2APIC" : "xAPIC", mwait, gIoapic != nullptr,
+@@ -221,7 +261,7 @@ void S0ixStandby::ecFilterSetup()
+ // Active action, interrupts off, before anything else reads the wake status.
+ void S0ixStandby::ecFilterLoop()
+ {
+-	gLoops = 0; gSeqN = 0; gExit = 9;
++	gLoops = 0; gSeqN = 0; gExit = 9; gDrainIncomplete = false;
+ 	if (!gReady || !ecFilter || ecGpe == 0xFFFFFFFF) return;
+ 	gIoapic[0] = 0x10 + 2u * sciGsi;                                 // RTE low of the SCI's GSI (FADT SCI_INT)
+ 	const uint8_t v = (uint8_t)(gIoapic[4] & 0xFF);
+@@ -231,29 +271,25 @@ void S0ixStandby::ecFilterLoop()
+ 	const uint32_t grp = (ecGpe / 32) * 4, bit = 1u << (ecGpe % 32);
+ 	for (;;) {
+ 		const uint16_t pm1 = pm1StsPort ? inw(pm1StsPort) : 0;
+-		if (pm1 & ((1u << 8) | (1u << 10))) { gExit = 1; break; }     // PWRBTN_STS, RTC_STS
+ 		bool other = false, ec = false;
+-		for (uint32_t i = 0; i + 4 <= gpe0Half; i += 4) {
+-			uint32_t act = inl((uint16_t)(gpe0StsPort + i)) & inl((uint16_t)(gpe0EnPort + i));
+-			if (i == grp) { ec = act & bit; act &= ~bit; }
+-			if (act) other = true;
+-		}
+-		if (other) { gExit = 2; break; }
+-		if (!ec) { gExit = 3; break; }
+-		bool wake = false, any = false;
+-		for (int i = 0; i < 8 && (inb(gEcCmd) & 0x20); i++) {          // SCI_EVT: read the queued events
+-			if (!ecWait(0x02, 0)) break;
+-			outb(gEcCmd, 0x84);                                       // QR_EC
+-			if (!ecWait(0x01, 0x01)) break;
+-			const uint8_t q = inb(gEcData);
+-			if (!q) continue;
+-			any = true;
+-			gLastQ = q;
+-			if (!(gQMap[q >> 5] & (1u << (q & 31)))) { gQMap[q >> 5] |= 1u << (q & 31); if (gOrderN < sizeof(gOrder)) gOrder[gOrderN++] = q; }
+-			const bool ign = gIgnore[q >> 5] & (1u << (q & 31));
+-			if (gSeqN < sizeof(gSeq)) gSeq[gSeqN++] = ign ? q : 0;
+-			if (ign) gQIgnored++; else wake = true;
++		if (pm1 & ((1u << 8) | (1u << 10))) {
++			gExit = 1;                                                // PWRBTN_STS, RTC_STS
++		} else {
++			for (uint32_t i = 0; i + 4 <= gpe0Half; i += 4) {
++				uint32_t act = inl((uint16_t)(gpe0StsPort + i)) & inl((uint16_t)(gpe0EnPort + i));
++				if (i == grp) { ec = act & bit; act &= ~bit; }
++				if (act) other = true;
++			}
++			if (other) gExit = 2;
++			else if (!ec) gExit = 3;
+ 		}
++		// A simultaneous wake may have a queued query even with EC GPE
++		// disabled. Leave raw status for IOPlatformActiveAction and ACPI.
++		const bool ecOnly = gExit != 1 && !other && ec;
++		bool wake, any;
++		gDrainIncomplete = !drainEcQueries(ecOnly, wake, any);
++		if (!ecOnly) break;
++		if (gDrainIncomplete) { gExit = 10; break; }
+ 		if (!any) gEmpty++;
+ 		if (wake) { gExit = 4; break; }
+ 		outl((uint16_t)(gpe0StsPort + grp), bit);                    // EC GPE status: write 1 to clear
+@@ -289,22 +325,34 @@ void S0ixStandby::ecFilterWake()
+ void S0ixStandby::ecFilterReplay(thread_call_param_t self, thread_call_param_t)
+ {
+ 	S0ixStandby *me = static_cast<S0ixStandby *>(self);
+-	uint8_t q[32];
++	uint8_t q[kQueryLimit];
+ 	const uint8_t n = gOrderN;
+ 	for (uint8_t i = 0; i < n; i++) q[i] = gOrder[i];
+ 	gOrderN = 0;
+ 	for (auto &m : gQMap) m = 0;
++	uint32_t failures = 0;
+ 	for (uint8_t i = 0; i < n && gEcDev; i++) {
+ 		char name[8]; snprintf(name, sizeof(name), "_Q%02X", q[i]);
+-		gEcDev->evaluateObject(name);
++		const auto rc = gEcDev->evaluateObject(name);
++		if (rc != kIOReturnSuccess) {
++			failures++;
++			LOG("EC replay %s failed: 0x%x", name, (unsigned)rc);
++		}
+ 	}
++	char replay[96];
++	snprintf(replay, sizeof(replay), "#%u: %u methods, %u failed%s", gSleeps, n, failures,
++	         gDrainIncomplete ? ", drain incomplete" : "");
++	me->setProperty("EC replay result", replay);
+ 	clock_sec_t sec; clock_usec_t us; clock_get_calendar_microtime(&sec, &us);
+-	char h[120];
++	char h[sizeof(gHist[0])];
+ 	int k = snprintf(h, sizeof(h), "#%u %02lu:%02lu:%02lu UTC %s, %u ignored wakes, queries:", gSleeps,
+ 	                 (unsigned long)((sec / 3600) % 24), (unsigned long)((sec / 60) % 60), (unsigned long)(sec % 60),
+-	                 gExit < 10 ? kExit[gExit] : "?", gLoops);
+-	for (uint8_t i = 0; i < gSeqN && k > 0 && k < (int)sizeof(h) - 6; i++)
+-		k += gSeq[i] ? snprintf(h + k, sizeof(h) - (size_t)k, " %02X", gSeq[i]) : snprintf(h + k, sizeof(h) - (size_t)k, " [%02X]", gLastQ);
++	                 gExit < sizeof(kExit) / sizeof(kExit[0]) ? kExit[gExit] : "?", gLoops);
++	for (uint8_t i = 0; i < gSeqN && k > 0 && k < (int)sizeof(h) - 6; i++) {
++		const uint8_t code = gSeq[i];
++		const bool ignored = gIgnore[code >> 5] & (1u << (code & 31));
++		k += snprintf(h + k, sizeof(h) - (size_t)k, ignored ? " %02X" : " [%02X]", code);
++	}
+ 	if (!gSeqN && k > 0 && k < (int)sizeof(h) - 6) snprintf(h + k, sizeof(h) - (size_t)k, " none");
+ 	snprintf(gHist[gHistN % 16], sizeof(gHist[0]), "%s", h);
+ 	gHistN++;
+diff --git a/VERSION b/VERSION
+index ddf1d4a..223df19 100644
+--- a/VERSION
++++ b/VERSION
+@@ -1 +1 @@
+-0.10.10
++0.10.11
+diff --git a/docs/STATUS.md b/docs/STATUS.md
+index 5c49dc7..8488089 100644
+--- a/docs/STATUS.md
++++ b/docs/STATUS.md
+@@ -1,7 +1,7 @@
+ # Status and roadmap
+ 
+ Where S0ixStandby stands, what is waiting on test results, and where it goes
+-next. Updated with each release; as of **0.10.10 (2026-12-19)**. Details per
++next. Updated with each release; as of **0.10.11 (2026-12-19)**. Details per
+ machine are in [PLATFORMS](PLATFORMS.md), the measurements in
+ [FINDINGS](FINDINGS.md).
+ 
+diff --git a/tests/ec_replay.py b/tests/ec_replay.py
+new file mode 100644
+index 0000000..fd8425e
+--- /dev/null
++++ b/tests/ec_replay.py
+@@ -0,0 +1,148 @@
++"""Run the production EC loop and replay formatting with simulated ports.
++
++No actual interrupts, MWAIT, ACPI interpreter or timing are exercised.
++Run with python3 tests/ec_replay.py on a host with clang++.
++"""
++from pathlib import Path
++import subprocess
++import tempfile
++
++src = (Path(__file__).resolve().parents[1] / 'S0ixStandby/S0ixEcFilter.cpp').read_text()
++def section(start, end):
++    a = src.index(start)
++    return src[a:src.index(end, a)]
++
++code = r'''
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <vector>
++using namespace std;
++uint32_t gIgnore[8];
++''' + section('uint32_t gSleeps', 'inline uint64_t') + r'''
++uint32_t apic[5]={0,0,0,0,73}, *gIoapic=apic;
++int gEcCmd=1,gEcData=2,sciGsi=9;
++bool gReady=true,ecFilter=true;
++uint32_t ecGpe=110,gpe0Half=16,gpe0StsPort=32,gpe0EnPort=48,pm1StsPort=7;
++uint32_t status,enabled,pm1,clears,reads;
++constexpr unsigned EC=1u<<14,OTHER=1u<<15;
++vector<unsigned> pending;
++bool busy,timeout,awaitingResponse,slow;
++unsigned delays,remaining;
++void IODelay(unsigned us){
++    assert(us==10);delays++;
++    if(remaining)remaining--;
++}
++unsigned inw(int){return pm1;}
++unsigned inl(int port){return port==44?status:port==60?enabled:0;}
++void outl(int port,unsigned value){assert(port==44 && value==EC);clears++;}
++unsigned inb(int port){
++    if(port==1){
++        unsigned status=pending.empty()?0:0x20;
++        if(awaitingResponse)return status | ((timeout || remaining)?0:1);
++        return status | ((busy || remaining)?2:0);
++    }
++    assert(awaitingResponse);
++    awaitingResponse=false;
++    remaining=slow?1999:0;
++    assert(port==2 && !pending.empty());
++    auto q=pending.front();pending.erase(pending.begin());return q;
++}
++''' + section('constexpr unsigned kWaitPolls','bool swallow') + r'''
++void outb(int port,int value){assert(port==1 && value==0x84 && !awaitingResponse);
++    awaitingResponse=true;remaining=slow?1999:0;reads++;}
++bool irrHas(int,bool &others){others=true;return false;}
++''' + section('const char *const kExit','} // namespace') + '''
++void run()
++''' + section('{\n\tgLoops = 0;', '\t\tif (pend)') + r'''
++        assert(false);
++    }
++}
++constexpr int kIOReturnSuccess=0;
++#define LOG(...) ((void)0)
++struct Report {
++    string result;
++    void setProperty(const char *key,const char *value){result=value;}
++} report,*me=&report;
++struct Device {
++    string methods;
++    int evaluateObject(const char *q){methods+=q;return strcmp(q,"_Q11")==0?-1:0;}
++} device, *gEcDev=&device;
++string replay(){
++    unsigned long sec=0;
++''' + section('uint8_t q[kQueryLimit];', 'clock_sec_t sec;') + section('char h[sizeof(gHist[0])];','snprintf(gHist') + r'''
++    return h;
++}
++int main(int argc,char **argv){
++    int id=atoi(argv[1]);
++    gIgnore[0]=1u<<17;
++    status=enabled=EC;
++    pending={0x38,0x11,0x39,0x38};
++    switch(id){
++    case 0: enabled=0;break;
++    case 1: status=enabled=EC|OTHER;break;
++    case 2: pm1=256;break;
++    case 3: status=0;break;
++    case 4: busy=true;break;
++    case 5: timeout=true;break;
++    case 6: pending.assign(33,17);break;
++    case 7: gOrderN=32;break;
++    case 8: pending={17};break;
++    case 9: pending.clear();break;
++    case 10: break;
++    case 11: ecFilter=false;break;
++    case 12: enabled=0;pending.assign(8,17);pending.push_back(0x38);break;
++    case 13: enabled=0;pending.assign(31,17);pending.push_back(0x38);break;
++    case 14: enabled=0;pending.assign(32,17);pending.push_back(0x38);break;
++    case 15: pending.assign(32,17);break;
++    case 16: pending.assign(8,17);pending.push_back(0x38);break;
++    case 18: slow=true;remaining=1999;pending.assign(32,17);break;
++    case 19: enabled=0;timeout=true;break;
++    case 17: pending.clear();for(unsigned i=1;i<=32;i++)pending.push_back(i);break;
++    }
++    run();
++    if(id==18){
++        assert(!clears && gExit==10 && reads==8 && delays==31984);
++        assert(!awaitingResponse && pending.size()==24);
++    }else if(id==19){
++        assert(!clears && gExit==3 && reads==1 && delays==2000);
++        replay();assert(report.result.find("drain incomplete")!=string::npos);
++    }else if(id==12 || id==13 || id==16){
++        assert(!clears && pending.empty() && reads==(id==13?32:9));
++        assert(gExit==(id==16?4:3));
++        assert(replay().find("[38]")!=string::npos && device.methods=="_Q11_Q38");
++    }else if(id==14){
++        assert(!clears && reads==32 && pending.size()==1 && pending.front()==0x38);
++        assert(gExit==3);
++        replay();assert(report.result.find("drain incomplete")!=string::npos);
++    }else if(id==15){
++        assert(clears==1 && reads==32 && pending.empty() && gQIgnored==32);
++    }else if(id==17){
++        assert(!clears && gOrderN==32 && replay().find("[20]")!=string::npos);
++        assert(device.methods.size()==32*4);
++    }else if(id<=3 || id==10){
++        assert(!clears && reads==4 && gOrderN==3);
++        assert(gExit==(id==10?4:id==2?1:id==1?2:3));
++        assert(replay().find("queries: [38] 11 [39] [38]")!=string::npos);
++        assert(device.methods=="_Q38_Q11_Q39");
++        assert(report.result=="#1: 3 methods, 1 failed");
++    }else if(id<=7){
++        assert(!clears && gExit==10 && !pending.empty());
++        assert(reads==(id==6?32:id==5?1:0));
++    }else if(id==11){
++        assert(!reads && !clears);
++    }else{
++        assert(clears==1 && gExit==5 && gEmpty==(id==9));
++        assert(gQIgnored==(id==8));
++        if(id==9){replay();assert(report.result=="#1: 0 methods, 0 failed");}
++    }
++}
++'''
++with tempfile.TemporaryDirectory() as tmp:
++    binary = Path(tmp) / 'ec'
++    subprocess.run(['clang++', '-std=c++17', '-x', 'c++', '-', '-o', binary],
++                   input=code, text=True, check=True)
++    for case in range(20):
++        subprocess.run([binary, str(case)], check=True)
+-- 
+2.50.1 (Apple Git-155)
+

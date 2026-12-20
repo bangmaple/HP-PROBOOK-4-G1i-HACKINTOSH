@@ -1,0 +1,403 @@
+diff -ruN -x out gate16c/gpu/xegfx/kext/Info.plist tree17/gpu/xegfx/kext/Info.plist
+--- gate16c/gpu/xegfx/kext/Info.plist	2026-12-19 22:28:37
++++ tree17/gpu/xegfx/kext/Info.plist	2026-12-19 22:31:22
+@@ -13,9 +13,9 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>0.0.48</string>
++	<string>0.0.49</string>
+ 	<key>CFBundleVersion</key>
+-	<string>0.0.48</string>
++	<string>0.0.49</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>XeGfxResident</key>
+diff -ruN -x out gate16c/gpu/xegfx/shim/src/fbsd/xg_kern.c tree17/gpu/xegfx/shim/src/fbsd/xg_kern.c
+--- gate16c/gpu/xegfx/shim/src/fbsd/xg_kern.c	2026-12-19 22:28:38
++++ tree17/gpu/xegfx/shim/src/fbsd/xg_kern.c	2026-12-19 22:32:06
+@@ -33,7 +33,18 @@
+ static xg_lck_grp_t *xg_lck_grp;
+ 
+ /* thread shadows: open addressing on the XNU thread pointer, entries are never removed (see xg_thread_reap) */
+-#define XG_TD_SLOTS 4096
++#define XG_TD_BITS 12
++#define XG_TD_SLOTS (1u << XG_TD_BITS)
++/*
++ * gpu-kernel-core17: the home slot is a 64-bit Fibonacci hash of the whole pointer (top XG_TD_BITS bits).  core16c used
++ * ((k >> 4) * 2654435761u) % 4096, i.e. only address bits 4..15.  XNU thread structs are 2744-byte elements of the
++ * "threads" zone, packed from page-aligned chunks, so bits 4..15 take at most 16 x (elements per chunk) <= 176 of the
++ * 4096 values: every shadow piled into a few clusters and a lookup walked them linearly (offline model of the exact
++ * hash, tools/tdsim.py: 4-54 probes per hit at 1000-3247 shadows, vs 1.1-2.9 with this hash).  xg_curthread() runs
++ * for every FreeBSD lock, unlock and cond_resched: 3 times per page in i915's shmem get_pages loop alone.
++ * xg_td_count / xg_td_long / xg_td_long_probes: shadows made, and lookups that needed more than 8 probes.
++ */
++volatile u_long xg_td_count, xg_td_long, xg_td_long_probes;
+ static struct { void *key; struct thread *td; } xg_td[XG_TD_SLOTS];
+ static volatile u_int xg_td_lock;
+ static lwpid_t xg_next_tid = 100000;
+@@ -61,7 +72,7 @@
+ xg_curthread(void)
+ {
+ 	void *k = current_thread();
+-	u_int h = (u_int)(((uintptr_t)k >> 4) * 2654435761u) % XG_TD_SLOTS;
++	u_int h = (u_int)(((uint64_t)(uintptr_t)k * 0x9E3779B97F4A7C15ull) >> (64 - XG_TD_BITS));
+ 	struct thread *td;
+ 	int en;
+ 
+@@ -69,8 +80,13 @@
+ 	for (u_int i = 0; i < XG_TD_SLOTS; i++) {
+ 		u_int s = (h + i) % XG_TD_SLOTS;
+ 		void *sk = atomic_load_acq_ptr((volatile uintptr_t *)&xg_td[s].key) ? xg_td[s].key : NULL;
+-		if (sk == k)
++		if (sk == k) {
++			if (i >= 8) {
++				atomic_add_64(&xg_td_long, 1);
++				atomic_add_64(&xg_td_long_probes, i + 1);
++			}
+ 			return (xg_td[s].td);
++		}
+ 		if (sk == NULL)
+ 			break;
+ 	}
+@@ -108,6 +124,7 @@
+ 	xg_spin_unlock(&xg_td_lock);
+ 	ml_set_interrupts_enabled(en);
+ 	xg_sched_td_register(td);	/* tid lookup (tdfind) and proc0's thread list */
++	atomic_add_64(&xg_td_count, 1);
+ 	return (td);
+ }
+ 
+diff -ruN -x out gate16c/gpu/xegfx/shim/src/fbsd/xg_vm.c tree17/gpu/xegfx/shim/src/fbsd/xg_vm.c
+--- gate16c/gpu/xegfx/shim/src/fbsd/xg_vm.c	2026-12-19 22:28:38
++++ tree17/gpu/xegfx/shim/src/fbsd/xg_vm.c	2026-12-19 22:30:50
+@@ -62,6 +62,7 @@
+ #include <dev/vt/vt.h>
+ #include "xg_vm_xnu.h"
+ #include "xg_vmap.h"
++#include "xg_xnu.h"
+ 
+ static MALLOC_DEFINE(M_XGVM, "xgvm", "XeGfx VM shim");
+ 
+@@ -111,7 +112,9 @@
+ 	xg_vm_xmem_t	xm;
+ 	char		*kva;		/* the IOKit allocation's kernel mapping */
+ 	struct xg_vm_hold *hold;	/* USER; PAGES runs cut from one scattered allocation (core16) */
+-	struct xg_vm_run *next;		/* core16: the next run of a scattered allocation, used while it is set up */
++	struct xg_vm_run *next;		/* core16: the next run of a scattered allocation, used while it is set up;
++					   core17: the next run in the shmem pool */
++	int		pool;		/* core17: a shmem run, kept in the pool when its last page is freed */
+ 	struct vm_page	pages[];
+ };
+ 
+@@ -175,6 +178,9 @@
+ };
+ PCTRIE_DEFINE(XG_VM_PMAP, xg_vm_pmap, pa, xg_vm_node_alloc, xg_vm_node_free);
+ static struct pctrie xg_vm_pmaps;
++static struct mtx xg_vm_pool_mtx;	/* core17 shmem pool, below xg_vm_page_release() */
++static xg_call_t xg_vm_pool_call;
++static void xg_vm_pool_drain(void *p0, void *p1);
+ static int xg_vm_kmap_insert(struct xg_vm_kmap *k);
+ static struct xg_vm_kmap *xg_vm_kmap_find_locked(vm_offset_t va);
+ static struct xg_vm_kmap *xg_vm_kmap_take(vm_offset_t kva, int kind);
+@@ -227,6 +233,8 @@
+ xg_vm_setup(void)
+ {
+ 	mtx_init(&xg_vm_mtx, "xgvm", NULL, MTX_DEF);
++	mtx_init(&xg_vm_pool_mtx, "xgvmpool", NULL, MTX_DEF);
++	xg_vm_pool_call = thread_call_allocate_with_options(xg_vm_pool_drain, NULL, XG_TC_PRIORITY_KERNEL, 0);
+ 	sx_init(&xg_vm_devsx, "xgvmdev");
+ 	pctrie_init(&xg_vm_runs);
+ 	pctrie_init(&xg_vm_kmaps);
+@@ -728,10 +736,111 @@
+ 	return (NULL);
+ }
+ 
++/*
++ * gpu-kernel-core17: a pool of freed shmem runs.  core16c measured (newbo 64 MB, agebench): IOKit 787-1051 ns per
++ * fresh page plus 214-603 ns of run setup, 60-70 % of get_pages, and it grows when XNU's free list is low (vm_stat:
++ * ~5000 free pages; every IOBufferMemoryDescriptor is kernel_memory_allocate(KMA_ZERO) + an IO-wire UPL of the same
++ * pages).  GPU clients free and reallocate the same sizes every frame (Graphite MSAA targets, newbo), so each freed
++ * byte went back to XNU and came straight back through that path.  Now a shmem run whose last page is freed stays
++ * published (trie, DMAP range, IOKit buffer) in this pool, up to debug.xegfx_shmem_pool MB; xg_vm_alloc_shmem takes
++ * pooled runs first, re-initialises their page records and zeroes them with memset (the pages held another
++ * client's data, so the memset is required here).  The pool drains (runs go back to IOKit) 1 s after its last put
++ * or take, from a thread call (sleepable).  debug.xegfx_shmem_pool=0: no new puts or takes, the rest drains in
++ * 1 s = core16c.
++ */
++int xg_vm_shmem_pool = 128;	/* MB */
++volatile unsigned long long xg_sp_pool_hits, xg_sp_pool_pages, xg_sp_pool_t, xg_sp_pool_zero_t, xg_sp_pool_ins_t;
++volatile unsigned long long xg_sp_pool_puts, xg_sp_pool_drops, xg_sp_pool_drains;
++u_long xg_vm_pool_npages;		/* xg_vm_pool_mtx */
++static struct xg_vm_run *xg_vm_pool;	/* xg_vm_pool_mtx, linked by next */
++static unsigned long long xg_vm_pool_used;	/* xg_vm_pool_mtx: mach_absolute_time of the last put or take */
++static int xg_vm_pool_armed;		/* xg_vm_pool_mtx: the drain call is scheduled */
++#define	XG_VM_POOL_IDLE	1000000000ull	/* ns */
++
++/* true when the run went to the pool; otherwise the caller destroys it.  Takes a mutex only (free paths may sleep) */
++static bool
++xg_vm_pool_put(struct xg_vm_run *r)
++{
++	u_long cap = (u_long)MAX(xg_vm_shmem_pool, 0) * (1024 * 1024 / PAGE_SIZE);
++	bool arm;
++
++	if (!r->pool || xg_vm_pool_call == NULL)
++		return (false);
++	mtx_lock(&xg_vm_pool_mtx);
++	if (xg_vm_pool_npages + r->npages > cap) {
++		mtx_unlock(&xg_vm_pool_mtx);
++		atomic_add_64(&xg_sp_pool_drops, 1);
++		return (false);
++	}
++	r->next = xg_vm_pool;
++	xg_vm_pool = r;
++	xg_vm_pool_npages += r->npages;
++	xg_vm_pool_used = mach_absolute_time();
++	arm = !xg_vm_pool_armed;
++	xg_vm_pool_armed = 1;
++	mtx_unlock(&xg_vm_pool_mtx);
++	if (arm)
++		thread_call_enter1_delayed(xg_vm_pool_call, NULL, mach_absolute_time() + XG_VM_POOL_IDLE);
++	atomic_add_64(&xg_sp_pool_puts, 1);
++	return (true);
++}
++
++/* pooled runs holding at least want pages if the pool has them (the last one may go past want), linked by next */
++static struct xg_vm_run *
++xg_vm_pool_take(u_long want, u_long *got)
++{
++	struct xg_vm_run *head = NULL, **tail = &head, *r;
++	u_long n = 0;
++
++	mtx_lock(&xg_vm_pool_mtx);
++	while (n < want && (r = xg_vm_pool) != NULL) {
++		xg_vm_pool = r->next;
++		xg_vm_pool_npages -= r->npages;
++		n += r->npages;
++		*tail = r;
++		tail = &r->next;
++	}
++	*tail = NULL;
++	if (head != NULL)
++		xg_vm_pool_used = mach_absolute_time();
++	mtx_unlock(&xg_vm_pool_mtx);
++	*got = n;
++	return (head);
++}
++
++/* thread call: once the pool has been idle for XG_VM_POOL_IDLE (or is switched off), its runs go back to IOKit */
+ static void
++xg_vm_pool_drain(void *p0, void *p1)
++{
++	struct xg_vm_run *list, *r;
++	unsigned long long now, idle;
++
++	mtx_lock(&xg_vm_pool_mtx);
++	now = mach_absolute_time();
++	idle = now - xg_vm_pool_used;
++	if (xg_vm_pool != NULL && xg_vm_shmem_pool > 0 && idle < XG_VM_POOL_IDLE) {
++		mtx_unlock(&xg_vm_pool_mtx);
++		thread_call_enter1_delayed(xg_vm_pool_call, NULL, now + XG_VM_POOL_IDLE - idle);
++		return;
++	}
++	list = xg_vm_pool;
++	xg_vm_pool = NULL;
++	xg_vm_pool_npages = 0;
++	xg_vm_pool_armed = 0;
++	mtx_unlock(&xg_vm_pool_mtx);
++	if (list != NULL)
++		atomic_add_64(&xg_sp_pool_drains, 1);
++	while ((r = list) != NULL) {
++		list = r->next;
++		xg_vm_run_destroy(r);
++	}
++}
++
++static void
+ xg_vm_page_release(vm_page_t m)
+ {
+ 	struct xg_vm_run *r = xg_vm_run_find(m->phys_addr);
++	u_long old;
+ 
+ 	if (r == NULL)
+ 		panic("xegfx: vm: free of page %p (pa 0x%lx) the shim does not own", m, (u_long)m->phys_addr);
+@@ -745,7 +854,10 @@
+ 			printf("xegfx: vm: page_release on USER page %p (pa 0x%lx)\n", m, (u_long)m->phys_addr);
+ 		return;
+ 	}
+-	if (atomic_fetchadd_long(&r->nlive, -1) == 1)
++	/* a pooled run is still findable with nlive 0: a second free of its page must not wrap nlive */
++	if ((old = atomic_fetchadd_long(&r->nlive, -1)) == 0)
++		panic("xegfx: vm: free of page %p (pa 0x%lx) that is already free", m, (u_long)m->phys_addr);
++	if (old == 1 && !xg_vm_pool_put(r))
+ 		xg_vm_run_destroy(r);
+ }
+ 
+@@ -1313,8 +1425,9 @@
+ xg_vm_alloc_shmem(vm_object_t object, vm_pindex_t pindex, int req, struct pctrie_iter *pages)
+ {
+ 	struct xg_vm_run *r = NULL, *s, *n;
+-	u_long max = (u_long)MAX(xg_vm_shmem_run, 0), hole, i, used, pieces = 0;
++	u_long max = (u_long)MAX(xg_vm_shmem_run, 0), hole, i, used, pieces = 0, got;
+ 	unsigned long long t0, t1, iokit;
++	bool pooled = false;
+ 	vm_page_t m;
+ 
+ 	if (max < 2 || (object->flags & OBJ_SWAP) == 0 || object->memattr != VM_MEMATTR_DEFAULT ||
+@@ -1327,23 +1440,40 @@
+ 		return (xg_vm_alloc_obj(object, pindex, req, pages));
+ 	t0 = mach_absolute_time();
+ 	iokit = 0;
+-	for (; hole >= 2; hole >>= 1) {
+-		r = xg_vm_shmem_contig ? xg_vm_run_alloc(hole, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0, VM_MEMATTR_DEFAULT,
+-		    XG_RUN_PAGES, NULL, &iokit) : xg_vm_run_alloc_scattered(hole, &iokit);
+-		if (r != NULL)
+-			break;
+-		atomic_add_64(&xg_vm_srun_fallbacks, 1);
++	if (xg_vm_shmem_pool > 0 && (r = xg_vm_pool_take(hole, &got)) != NULL) {
++		/* core17: freed runs, still published; fresh page records as xg_vm_run_publish() makes them */
++		pooled = true;
++		hole = MIN(hole, got);
++		for (s = r; s != NULL; s = s->next) {
++			for (i = 0; i < s->npages; i++) {
++				bzero(&s->pages[i], sizeof(s->pages[i]));
++				xg_vm_page_init(&s->pages[i], s->pa + ptoa(i), VM_MEMATTR_DEFAULT);
++			}
++			s->nlive = s->npages;
++		}
++		t1 = mach_absolute_time();
++		atomic_add_64(&xg_sp_pool_t, t1 - t0);
++	} else {
++		for (; hole >= 2; hole >>= 1) {
++			r = xg_vm_shmem_contig ? xg_vm_run_alloc(hole, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0,
++			    VM_MEMATTR_DEFAULT, XG_RUN_PAGES, NULL, &iokit) : xg_vm_run_alloc_scattered(hole, &iokit);
++			if (r != NULL)
++				break;
++			atomic_add_64(&xg_vm_srun_fallbacks, 1);
++		}
++		t1 = mach_absolute_time();
++		atomic_add_64(&xg_sp_iokit_t, iokit);
++		atomic_add_64(&xg_sp_setup_t, t1 - t0 - iokit);
++		if (r == NULL || t1 - t0 > XG_VM_SRUN_SLOW) {
++			xg_vm_srun_until = t1 + XG_VM_SRUN_COOL;
++			atomic_add_64(&xg_vm_srun_backoffs, 1);
++		}
++		if (r == NULL)
++			return (xg_vm_alloc_obj(object, pindex, req, pages));
++		for (s = r; s != NULL; s = s->next)
++			s->pool = 1;
+ 	}
+-	t1 = mach_absolute_time();
+-	atomic_add_64(&xg_sp_iokit_t, iokit);
+-	atomic_add_64(&xg_sp_setup_t, t1 - t0 - iokit);
+-	if (r == NULL || t1 - t0 > XG_VM_SRUN_SLOW) {
+-		xg_vm_srun_until = t1 + XG_VM_SRUN_COOL;
+-		atomic_add_64(&xg_vm_srun_backoffs, 1);
+-	}
+-	if (r == NULL)
+-		return (xg_vm_alloc_obj(object, pindex, req, pages));
+-	for (s = r; s != NULL && xg_vm_shmem_zcheck; s = s->next) {
++	for (s = r; s != NULL && xg_vm_shmem_zcheck && !pooled; s = s->next) {
+ 		const uint64_t *w = (const uint64_t *)s->kva, *e = w + ptoa(s->npages) / sizeof(*w);
+ 		uint64_t acc = 0;
+ 
+@@ -1356,10 +1486,10 @@
+ 		atomic_add_64(&xg_sp_zc_t, mach_absolute_time() - t0);
+ 	}
+ 	t0 = mach_absolute_time();
+-	for (s = r; s != NULL && xg_vm_shmem_memset; s = s->next)
++	for (s = r; s != NULL && (xg_vm_shmem_memset || pooled); s = s->next)
+ 		memset(s->kva, 0, ptoa(s->npages));
+ 	t1 = mach_absolute_time();
+-	atomic_add_64(&xg_sp_zero_t, t1 - t0);
++	atomic_add_64(pooled ? &xg_sp_pool_zero_t : &xg_sp_zero_t, t1 - t0);
+ 	for (used = 0, s = r, i = 0; used < hole; used++) {
+ 		if (i == s->npages) {		/* scattered: the next physical piece */
+ 			s = s->next;
+@@ -1375,7 +1505,7 @@
+ 			break;
+ 		}
+ 	}
+-	atomic_add_64(&xg_sp_ins_t, mach_absolute_time() - t1);
++	atomic_add_64(pooled ? &xg_sp_pool_ins_t : &xg_sp_ins_t, mach_absolute_time() - t1);
+ 	/* never inserted: drop each run's live count; a run's last release frees it, so read next and npages first */
+ 	for (s = r, i = 0; s != NULL; s = n) {
+ 		u_long j, np = s->npages;
+@@ -1390,9 +1520,14 @@
+ 		pctrie_iter_reset(pages);
+ 	if (used == 0)
+ 		return (xg_vm_alloc_obj(object, pindex, req, pages));
+-	atomic_add_64(&xg_vm_srun_runs, 1);
+-	atomic_add_64(&xg_vm_srun_pages, used);
+-	atomic_add_64(&xg_sp_segs, pieces);
++	if (pooled) {
++		atomic_add_64(&xg_sp_pool_hits, 1);
++		atomic_add_64(&xg_sp_pool_pages, used);
++	} else {
++		atomic_add_64(&xg_vm_srun_runs, 1);
++		atomic_add_64(&xg_vm_srun_pages, used);
++		atomic_add_64(&xg_sp_segs, pieces);
++	}
+ 	m = &r->pages[0];
+ 	if ((req & VM_ALLOC_WIRED) != 0)
+ 		xg_vm_wire(m);
+diff -ruN -x out gate16c/gpu/xegfx/shim/src/xnu/xg_kext.cpp tree17/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+--- gate16c/gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-19 22:28:38
++++ tree17/gpu/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-19 22:32:06
+@@ -1988,6 +1988,14 @@
+ SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_memset, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_shmem_memset, 0,
+     "shmem allocations: 0 = rely on IOKit's KMA_ZERO zero-fill (core16), 1 = zero them again with memset (core15)");
+ extern "C" void xg_gp_stats(unsigned long long out[3]);
++/* gpu-kernel-core17: pool of freed shmem runs (fbsd/xg_vm.c), thread shadow lookups (fbsd/xg_kern.c) */
++extern "C" int xg_vm_shmem_pool;
++extern "C" unsigned long xg_vm_pool_npages;
++extern "C" volatile unsigned long long xg_sp_pool_hits, xg_sp_pool_pages, xg_sp_pool_t, xg_sp_pool_zero_t, xg_sp_pool_ins_t,
++    xg_sp_pool_puts, xg_sp_pool_drops, xg_sp_pool_drains;
++extern "C" volatile unsigned long xg_td_count, xg_td_long, xg_td_long_probes;
++SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_pool, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_shmem_pool, 0,
++    "MB of freed shmem runs kept for reuse (drained 1 s after the last use); 0 = every run goes back to IOKit (core16c)");
+ SYSCTL_INT(_debug, OID_AUTO, xegfx_cond_resched, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_cond_resched, 0,
+     "LinuxKPI cond_resched(): 0 = no voluntary thread_block (XNU preempts kernel threads itself; core15), 1 = thread_block(NULL) every call (core14)");
+ SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_zcheck, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_shmem_zcheck, 0,
+@@ -1995,7 +2003,7 @@
+ static int
+ xegfx_shmem_t_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
+-	char buf[1200];
++	char buf[1600];
+ 	unsigned long long gp[3];
+ 
+ 	xg_gp_stats(gp);
+@@ -2015,11 +2023,23 @@
+ 	    xg_yield_n, xg_yield_t / 1000, xg_cond_resched, xg_yield_skipped, xg_vm_shmem_zcheck, xg_sp_zc_runs,
+ 	    xg_sp_zc_dirty, xg_sp_zc_t / 1000, xg_vm_shmem_contig, xg_vm_shmem_memset, xg_sp_segs,
+ 	    xg_vm_srun_pages / (xg_sp_segs ? xg_sp_segs : 1), xg_vm_srun_pages * 100 / (xg_sp_segs ? xg_sp_segs : 1) % 100);
++	const unsigned long long pp = xg_sp_pool_pages ? xg_sp_pool_pages : 1;
++	if (n > 0 && n < (int)sizeof buf)
++		n += snprintf(buf + n, sizeof buf - (size_t)n,
++		    "\ncore17 pool: %d MB, holds %lu pages; hits %llu (%llu pages): take %llu us (%llu ns/page), zero %llu us "
++		    "(%llu ns/page), insert %llu us (%llu ns/page); puts %llu, drops %llu, drains %llu"
++		    "\ncore17 thread shadows: %lu, lookups over 8 probes %lu (%lu probes)",
++		    xg_vm_shmem_pool, xg_vm_pool_npages, xg_sp_pool_hits, xg_sp_pool_pages, xg_sp_pool_t / 1000,
++		    xg_sp_pool_t / pp, xg_sp_pool_zero_t / 1000, xg_sp_pool_zero_t / pp, xg_sp_pool_ins_t / 1000,
++		    xg_sp_pool_ins_t / pp, xg_sp_pool_puts, xg_sp_pool_drops, xg_sp_pool_drains, xg_td_count, xg_td_long,
++		    xg_td_long_probes);
++	if (n >= (int)sizeof buf)
++		n = (int)sizeof buf - 1;
+ 	return SYSCTL_OUT(req, buf, (size_t)n + 1);
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xegfx_shmem_t, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+     xegfx_shmem_t_sysctl, "A", "fresh shmem pages: time per stage (get_pages, grab, IOKit, setup, zero, insert, cond_resched)");
+-static char xg_build_id[] = "core16c gpu-kernel-core16-20261219 (core15 ac64dc48 + 62 shmem page-granular/no double zero + 63 vmap write-prefault)";
++static char xg_build_id[] = "core17 gpu-kernel-core17-20261219 (core16c 0561531a + 64 shmem run pool, thread shadow hash)";
+ SYSCTL_STRING(_debug, OID_AUTO, xegfx_build, CTLFLAG_RD | CTLFLAG_LOCKED, xg_build_id, sizeof(xg_build_id), "XeGfx core build");
+ 
+ /* §32.16: per-request queued->ready->done time, WindowServer vs the rest (i915_gem_execbuffer.c overlay) */
+@@ -2122,6 +2142,7 @@
+ 	&sysctl__debug_xegfx_shmem_t,
+ 	&sysctl__debug_xegfx_shmem_contig,
+ 	&sysctl__debug_xegfx_shmem_memset,
++	&sysctl__debug_xegfx_shmem_pool,
+ 	&sysctl__debug_xegfx_build,
+ 	&sysctl__debug_xegfx_gt,
+ 	&sysctl__debug_xegfx_gt_act,

@@ -1,0 +1,498 @@
+From 0c77cf329eac2b18180473cc906e8a985c58598f Mon Sep 17 00:00:00 2001
+From: bangmaple <9635615+bangmaple@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:08:22 +0700
+Subject: [PATCH] translator: lower program-scope sampler tables
+
+translator: lower program-scope sampler tables (apps that build render shaders at start-up opened no document). Refs #511
+
+(picked from WTLNvidiaGfx 839327fa, translator/ paths only)
+---
+ translator/translator/src/native/mod.rs       |  12 +-
+ .../translator/src/native/sampler_table.rs    | 230 ++++++++++++++++++
+ .../gl/global_sampler_table_constant_index.ll |  58 +++++
+ .../gl/global_sampler_table_dynamic_index.ll  |  79 ++++++
+ .../translator/tests/global_sampler_table.rs  |  50 ++++
+ 5 files changed, 427 insertions(+), 2 deletions(-)
+ create mode 100644 translator/translator/src/native/sampler_table.rs
+ create mode 100644 translator/translator/tests/fixtures/gl/global_sampler_table_constant_index.ll
+ create mode 100644 translator/translator/tests/fixtures/gl/global_sampler_table_dynamic_index.ll
+ create mode 100644 translator/translator/tests/global_sampler_table.rs
+
+diff --git a/translator/translator/src/native/mod.rs b/translator/translator/src/native/mod.rs
+index 3ed002ae..d41419fa 100644
+--- a/translator/translator/src/native/mod.rs
++++ b/translator/translator/src/native/mod.rs
+@@ -12,6 +12,7 @@ mod emit_tiers;
+ mod imageblock;
+ mod inline;
+ mod inline_sampler;
++mod sampler_table;
+ pub(crate) mod ir;
+ mod lex;
+ mod opaque_image_select;
+@@ -43,8 +44,11 @@ use crate::spirv_module::Operand;
+ pub(crate) fn lower_air_text(san_ll: &str) -> std::borrow::Cow<'_, str> {
+     // first: older toolchains write a constexpr sampler as an integer in the call, which reflection and the sampler pass
+     // only know in the metadata form
+-    match inline_sampler::lower_inline_sampler_constants(san_ll) {
+-        std::borrow::Cow::Borrowed(borrowed) => lower_air_text_rest(borrowed),
++    let san_ll = sampler_table::lower_global_sampler_tables(san_ll);
++    match inline_sampler::lower_inline_sampler_constants(&san_ll) {
++        std::borrow::Cow::Borrowed(borrowed) => {
++            std::borrow::Cow::Owned(lower_air_text_rest(borrowed).into_owned())
++        }
+         std::borrow::Cow::Owned(owned) => {
+             std::borrow::Cow::Owned(lower_air_text_rest(&owned).into_owned())
+         }
+@@ -99,6 +103,10 @@ fn lower_air_text_rest(san_ll: &str) -> std::borrow::Cow<'_, str> {
+ }
+ 
+ pub(crate) fn lower_air_text_owned(san_ll: String) -> String {
++    let san_ll = match sampler_table::lower_global_sampler_tables(&san_ll) {
++        std::borrow::Cow::Borrowed(_) => san_ll,
++        std::borrow::Cow::Owned(lowered) => lowered,
++    };
+     let san_ll = match inline_sampler::lower_inline_sampler_constants(&san_ll) {
+         std::borrow::Cow::Borrowed(_) => san_ll,
+         std::borrow::Cow::Owned(lowered) => lowered,
+diff --git a/translator/translator/src/native/sampler_table.rs b/translator/translator/src/native/sampler_table.rs
+new file mode 100644
+index 00000000..06a557ee
+--- /dev/null
++++ b/translator/translator/src/native/sampler_table.rs
+@@ -0,0 +1,230 @@
++//! A program-scope array of samplers.
++//!
++//! `constexpr constant sampler table[N] = {...}` becomes a module constant holding one struct per element, each naming
++//! the element's `@__air_sampler_state.K` global, and the shader loads a sampler pointer out of it:
++//!
++//! ```llvm
++//! @table = internal addrspace(2) constant [2 x %"struct.metal::sampler"] [ { ptr addrspace(2) @__air_sampler_state.1 }, ... ]
++//! %g = getelementptr inbounds [2 x %"struct.metal::sampler"], ptr addrspace(2) @table, i64 0, i64 %i, i32 0
++//! %s = load ptr addrspace(2), ptr addrspace(2) %g
++//! ```
++//!
++//! The emitter has no initializer for an array of such structs and refused the module ("unsupported global initializer"),
++//! which is how an application that builds its render shaders at start-up (Goodnotes) failed to open any document. Every
++//! element is already a static sampler, so the load is replaced by the element's global: a constant index names it
++//! directly, and a computed index becomes a chain of selects over the element globals. The table is then unused and removed.
++//! A module that uses the table any other way keeps it, and keeps the refusal.
++
++use std::borrow::Cow;
++
++const SAMPLER_TYPE: &str = "%\"struct.metal::sampler\"";
++
++struct Table {
++    name: String,
++    elements: Vec<String>,
++}
++
++pub(crate) fn lower_global_sampler_tables(san_ll: &str) -> Cow<'_, str> {
++    if !san_ll.contains(SAMPLER_TYPE) || !san_ll.contains("x %\"struct.metal::sampler\"]") {
++        return Cow::Borrowed(san_ll);
++    }
++    let tables: Vec<Table> = san_ll.lines().filter_map(parse_table).collect();
++    if tables.is_empty() {
++        return Cow::Borrowed(san_ll);
++    }
++    let mut text = san_ll.to_string();
++    let mut changed = false;
++    for table in &tables {
++        if let Some(lowered) = lower_one_table(&text, table) {
++            text = lowered;
++            changed = true;
++        }
++    }
++    if changed {
++        Cow::Owned(text)
++    } else {
++        Cow::Borrowed(san_ll)
++    }
++}
++
++/// `@name = ... constant [N x %"struct.metal::sampler"] [ %"struct.metal::sampler" { ptr addrspace(2) @g }, ...`
++fn parse_table(line: &str) -> Option<Table> {
++    let name = line.strip_prefix('@')?.split_once(" = ")?.0;
++    let (head, body) = line.split_once(" constant [")?;
++    if !head.contains("addrspace(2)") {
++        return None;
++    }
++    let (count, rest) = body.split_once(" x ")?;
++    let count: usize = count.parse().ok()?;
++    let rest = rest.strip_prefix(SAMPLER_TYPE)?.strip_prefix("] [")?;
++    let mut elements = Vec::new();
++    let mut tail = rest;
++    while let Some(at) = tail.find("ptr addrspace(2) @") {
++        let after = &tail[at + "ptr addrspace(2) ".len()..];
++        let end = after.find([' ', '}', ',']).unwrap_or(after.len());
++        elements.push(after[..end].to_string());
++        tail = &after[end..];
++    }
++    (count > 0 && elements.len() == count).then(|| Table { name: name.to_string(), elements })
++}
++
++fn is_ident_char(c: char) -> bool {
++    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$' | '-')
++}
++
++/// `text` with every whole-token `from` replaced by `to`.
++fn replace_token(text: &str, from: &str, to: &str) -> String {
++    let mut out = String::with_capacity(text.len());
++    let mut rest = text;
++    while let Some(at) = rest.find(from) {
++        let before_ok = !rest[..at].chars().next_back().is_some_and(is_ident_char);
++        let after = &rest[at + from.len()..];
++        let after_ok = !after.chars().next().is_some_and(is_ident_char);
++        out.push_str(&rest[..at]);
++        out.push_str(if before_ok && after_ok { to } else { from });
++        rest = after;
++    }
++    out.push_str(rest);
++    out
++}
++
++fn count_token(text: &str, token: &str) -> usize {
++    let mut count = 0;
++    let mut rest = text;
++    while let Some(at) = rest.find(token) {
++        let before_ok = !rest[..at].chars().next_back().is_some_and(is_ident_char);
++        let after = &rest[at + token.len()..];
++        count += usize::from(before_ok && !after.chars().next().is_some_and(is_ident_char));
++        rest = after;
++    }
++    count
++}
++
++fn lower_one_table(text: &str, table: &Table) -> Option<String> {
++    let global = format!("@{}", table.name);
++    let type_array = format!("[{} x {SAMPLER_TYPE}]", table.elements.len());
++    // address of an element's pointer field: (result, index operand)
++    let mut addresses: Vec<(String, String)> = Vec::new();
++    let mut lines: Vec<String> = Vec::new();
++    for line in text.lines() {
++        let t = line.trim();
++        if t.starts_with(&format!("{global} = ")) {
++            continue;
++        }
++        if let Some((result, index)) = parse_element_address(t, &global, &type_array) {
++            addresses.push((result, index));
++            continue;
++        }
++        lines.push(line.to_string());
++    }
++    if addresses.is_empty() {
++        return None;
++    }
++    let mut out: Vec<String> = Vec::with_capacity(lines.len());
++    let mut renames: Vec<(String, String)> = Vec::new();
++    let mut dynamic: Vec<(String, String)> = Vec::new();
++    for line in &lines {
++        let t = line.trim();
++        let loaded = t.split_once(" = load ptr addrspace(2), ptr addrspace(2) ").and_then(|(result, rest)| {
++            let address = rest.split([',', ' ']).next()?;
++            let (_, index) = addresses.iter().find(|(a, _)| a == address)?;
++            Some((result.to_string(), index.clone()))
++        });
++        let Some((result, index)) = loaded else {
++            out.push(line.clone());
++            continue;
++        };
++        if let Ok(constant) = index.parse::<usize>() {
++            let element = table.elements.get(constant)?;
++            renames.push((result, element.clone()));
++            continue;
++        }
++        dynamic.push((result, index));
++    }
++    // a sampler picked at run time has no one state for a call to carry, so each sampling call that reads it is made
++    // once per element and its result picked by the index; a sample has no side effect
++    let mut expanded: Vec<String> = Vec::with_capacity(out.len());
++    for line in out {
++        let Some((result, index)) = dynamic.iter().find(|(r, _)| replace_token(&line, r, "") != line) else {
++            expanded.push(line);
++            continue;
++        };
++        let t = line.trim();
++        let call = t.split_once(" = ").filter(|(_, c)| {
++            let c = c.strip_prefix("tail ").unwrap_or(c);
++            c.starts_with("call ") && (c.contains(" @air.sample_") || c.contains(" @air.gather_"))
++        });
++        let Some((value, call)) = call.filter(|_| count_token(t, result) == 1) else {
++            return None;
++        };
++        let ty = call.strip_prefix("tail ").unwrap_or(call).strip_prefix("call ")?.split_once(" @air.")?.0.to_string();
++        let indent = &line[..line.len() - line.trim_start().len()];
++        let base = value.trim_start_matches('%');
++        for (k, element) in table.elements.iter().enumerate() {
++            expanded.push(format!("{indent}%{base}.t{k} = {}", replace_token(call, result, element)));
++        }
++        let mut current = format!("%{base}.t{}", table.elements.len() - 1);
++        for k in (0..table.elements.len() - 1).rev() {
++            let cond = format!("%{base}.c{k}");
++            let pick = if k == 0 { value.to_string() } else { format!("%{base}.m{k}") };
++            expanded.push(format!("{indent}{cond} = icmp eq i64 {index}, {k}"));
++            expanded.push(format!("{indent}{pick} = select i1 {cond}, {ty} %{base}.t{k}, {ty} {current}"));
++            current = pick;
++        }
++        if table.elements.len() == 1 {
++            return None;
++        }
++    }
++    let out = expanded;
++    let mut joined = out.join("\n");
++    joined.push('\n');
++    for (from, to) in &renames {
++        joined = replace_token(&joined, from, to);
++    }
++    // any other use of the table, or of an address that is still read some other way, leaves the module as it was
++    if joined.contains(&global) {
++        return None;
++    }
++    for (address, _) in &addresses {
++        let used = joined.lines().any(|l| {
++            let t = l.trim();
++            !t.starts_with(&format!("{address} = ")) && replace_token(t, address, "") != t
++        });
++        if used {
++            return None;
++        }
++    }
++    Some(joined)
++}
++
++/// `%r = getelementptr [inbounds] [N x sampler], ptr addrspace(2) @table, i64 0, i64 IDX, i32 0`, or the flat spelling.
++fn parse_element_address(line: &str, global: &str, type_array: &str) -> Option<(String, String)> {
++    let (result, rest) = line.split_once(" = getelementptr ")?;
++    let rest = rest.strip_prefix("inbounds ").unwrap_or(rest);
++    let pieces: Vec<&str> = rest.split(", ").map(str::trim).collect();
++    let base_ty = if pieces.first() == Some(&type_array) {
++        true
++    } else if pieces.first() == Some(&SAMPLER_TYPE) {
++        false
++    } else {
++        return None;
++    };
++    if pieces.get(1) != Some(&format!("ptr addrspace(2) {global}").as_str()) {
++        return None;
++    }
++    let indices = pieces.get(2..)?;
++    let (index, field) = match (base_ty, indices) {
++        (true, [zero, index, field]) if *zero == "i64 0" || *zero == "i32 0" => (index, field),
++        (false, [index, field]) => (index, field),
++        _ => return None,
++    };
++    if *field != "i32 0" {
++        return None;
++    }
++    // the compares written for a computed index are 64-bit
++    let index = index.strip_prefix("i64 ")?;
++    if !index.chars().all(|c| c.is_ascii_digit()) && !index.starts_with('%') {
++        return None;
++    }
++    Some((result.trim().to_string(), index.to_string()))
++}
+diff --git a/translator/translator/tests/fixtures/gl/global_sampler_table_constant_index.ll b/translator/translator/tests/fixtures/gl/global_sampler_table_constant_index.ll
+new file mode 100644
+index 00000000..67a77faa
+--- /dev/null
++++ b/translator/translator/tests/fixtures/gl/global_sampler_table_constant_index.ll
+@@ -0,0 +1,58 @@
++; The same table sampled only at constant indices 0 and 1.
++source_filename = "f"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "spirv-unknown-vulkan1.2"
++
++@__air_sampler_state.1 = internal addrspace(2) constant [2 x i64] [i64 34901797601018002, i64 0], align 8
++@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 34901797601020489, i64 0], align 8
++
++; Function Attrs: convergent mustprogress nofree nounwind willreturn memory(argmem: read)
++define <4 x float> @f(<4 x float> %0, <2 x float> %1, ptr addrspace(1) readonly captures(none) %2) local_unnamed_addr #0 {
++  %4 = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) readonly captures(none) %2, ptr addrspace(2) readonly captures(none) @__air_sampler_state, <2 x float> %1, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0) #2
++  %5 = extractvalue { <4 x float>, i8 } %4, 0
++  %6 = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) readonly captures(none) %2, ptr addrspace(2) readonly captures(none) @__air_sampler_state.1, <2 x float> %1, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0) #2
++  %7 = extractvalue { <4 x float>, i8 } %6, 0
++  %8 = fadd fast <4 x float> %7, %5
++  ret <4 x float> %8
++}
++
++; Function Attrs: convergent mustprogress nofree nounwind willreturn memory(argmem: read)
++declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) readonly captures(none), ptr addrspace(2) readonly captures(none), <2 x float>, i1, <2 x i32>, i1, float, float, i32) local_unnamed_addr #1
++
++attributes #0 = { convergent mustprogress nofree nounwind willreturn memory(argmem: read) "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="128" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
++attributes #1 = { convergent mustprogress nofree nounwind willreturn memory(argmem: read) }
++attributes #2 = { convergent nounwind willreturn memory(argmem: read) }
++
++!llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8}
++!llvm.ident = !{!9}
++!air.version = !{!10}
++!air.language_version = !{!11}
++!air.compile_options = !{!12, !13, !14}
++!air.fragment = !{!15}
++!air.sampler_states = !{!22, !23}
++
++!0 = !{i32 2, !"SDK Version", [2 x i32] [i32 27, i32 0]}
++!1 = !{i32 1, !"wchar_size", i32 4}
++!2 = !{i32 7, !"frame-pointer", i32 2}
++!3 = !{i32 7, !"air.max_device_buffers", i32 31}
++!4 = !{i32 7, !"air.max_constant_buffers", i32 31}
++!5 = !{i32 7, !"air.max_threadgroup_buffers", i32 31}
++!6 = !{i32 7, !"air.max_textures", i32 128}
++!7 = !{i32 7, !"air.max_read_write_textures", i32 8}
++!8 = !{i32 7, !"air.max_samplers", i32 16}
++!9 = !{!"Apple metal version 32023.917 (metalfe-32023.917.2)"}
++!10 = !{i32 2, i32 7, i32 0}
++!11 = !{!"Metal", i32 3, i32 2, i32 0}
++!12 = !{!"air.compile.denorms_disable"}
++!13 = !{!"air.compile.fast_math_enable"}
++!14 = !{!"air.compile.framebuffer_fetch_enable"}
++!15 = !{ptr @f, !16, !18}
++!16 = !{!17}
++!17 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
++!18 = !{!19, !20, !21}
++!19 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"p", !"air.arg_unused"}
++!20 = !{i32 1, !"air.fragment_input", !"generated(2uvDv2_f)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float2", !"air.arg_name", !"uv"}
++!21 = !{i32 2, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
++!22 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state.1}
++!23 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
++
+diff --git a/translator/translator/tests/fixtures/gl/global_sampler_table_dynamic_index.ll b/translator/translator/tests/fixtures/gl/global_sampler_table_dynamic_index.ll
+new file mode 100644
+index 00000000..e9b7fcf0
+--- /dev/null
++++ b/translator/translator/tests/fixtures/gl/global_sampler_table_dynamic_index.ll
+@@ -0,0 +1,79 @@
++; A program-scope `constexpr constant sampler table[2]` (linear/clamp, nearest/repeat) in a fragment shader that samples with table[k], k read from a buffer, and with table[1].
++; Metal gives the table one struct per element, each naming the static sampler state of that element.
++source_filename = "f"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "spirv-unknown-vulkan1.2"
++
++%"struct.metal::sampler" = type { ptr addrspace(2) }
++
++@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 34901797601018002, i64 0], align 8
++@__air_sampler_state.1 = internal addrspace(2) constant [2 x i64] [i64 34901797601020489, i64 0], align 8
++@_ZL2kS = internal unnamed_addr addrspace(2) constant [2 x %"struct.metal::sampler"] [%"struct.metal::sampler" { ptr addrspace(2) @__air_sampler_state.1 }, %"struct.metal::sampler" { ptr addrspace(2) @__air_sampler_state }], align 8
++
++; Function Attrs: convergent mustprogress nofree nounwind willreturn memory(read)
++define <4 x float> @f(<4 x float> %0, <2 x float> %1, ptr addrspace(1) %2, ptr addrspace(2) noundef readonly align 4 captures(none) dereferenceable(4) "air-buffer-no-alias" %3) local_unnamed_addr #0 {
++  %5 = load i32, ptr addrspace(2) %3, align 4, !tbaa !25, !alias.scope !29, !noalias !32
++  %6 = sext i32 %5 to i64
++  %7 = getelementptr inbounds [2 x %"struct.metal::sampler"], ptr addrspace(2) @_ZL2kS, i64 0, i64 %6, i32 0
++  %8 = load ptr addrspace(2), ptr addrspace(2) %7, align 8, !tbaa.struct !34
++  %9 = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) readonly captures(none) %2, ptr addrspace(2) readonly captures(none) %8, <2 x float> %1, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0) #2
++  %10 = extractvalue { <4 x float>, i8 } %9, 0
++  %11 = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) readonly captures(none) %2, ptr addrspace(2) readonly captures(none) @__air_sampler_state, <2 x float> %1, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0) #2
++  %12 = extractvalue { <4 x float>, i8 } %11, 0
++  %13 = fadd fast <4 x float> %12, %10
++  ret <4 x float> %13
++}
++
++; Function Attrs: convergent mustprogress nofree nounwind willreturn memory(argmem: read)
++declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) readonly captures(none), ptr addrspace(2) readonly captures(none), <2 x float>, i1, <2 x i32>, i1, float, float, i32) local_unnamed_addr #1
++
++attributes #0 = { convergent mustprogress nofree nounwind willreturn memory(read) "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="128" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
++attributes #1 = { convergent mustprogress nofree nounwind willreturn memory(argmem: read) }
++attributes #2 = { convergent nounwind willreturn memory(argmem: read) }
++
++!llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8}
++!llvm.ident = !{!9}
++!air.version = !{!10}
++!air.language_version = !{!11}
++!air.compile_options = !{!12, !13, !14}
++!air.fragment = !{!15}
++!air.sampler_states = !{!23, !24}
++
++!0 = !{i32 2, !"SDK Version", [2 x i32] [i32 27, i32 0]}
++!1 = !{i32 1, !"wchar_size", i32 4}
++!2 = !{i32 7, !"frame-pointer", i32 2}
++!3 = !{i32 7, !"air.max_device_buffers", i32 31}
++!4 = !{i32 7, !"air.max_constant_buffers", i32 31}
++!5 = !{i32 7, !"air.max_threadgroup_buffers", i32 31}
++!6 = !{i32 7, !"air.max_textures", i32 128}
++!7 = !{i32 7, !"air.max_read_write_textures", i32 8}
++!8 = !{i32 7, !"air.max_samplers", i32 16}
++!9 = !{!"Apple metal version 32023.917 (metalfe-32023.917.2)"}
++!10 = !{i32 2, i32 7, i32 0}
++!11 = !{!"Metal", i32 3, i32 2, i32 0}
++!12 = !{!"air.compile.denorms_disable"}
++!13 = !{!"air.compile.fast_math_enable"}
++!14 = !{!"air.compile.framebuffer_fetch_enable"}
++!15 = !{ptr @f, !16, !18}
++!16 = !{!17}
++!17 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
++!18 = !{!19, !20, !21, !22}
++!19 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"p", !"air.arg_unused"}
++!20 = !{i32 1, !"air.fragment_input", !"generated(2uvDv2_f)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float2", !"air.arg_name", !"uv"}
++!21 = !{i32 2, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
++!22 = !{i32 3, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"k"}
++!23 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
++!24 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state.1}
++!25 = !{!26, !26, i64 0}
++!26 = !{!"int", !27, i64 0}
++!27 = !{!"omnipotent char", !28, i64 0}
++!28 = !{!"Simple C++ TBAA"}
++!29 = !{!30}
++!30 = distinct !{!30, !31, !"air-alias-scope-arg(3)"}
++!31 = distinct !{!31, !"air-alias-scopes(f)"}
++!32 = !{!33}
++!33 = distinct !{!33, !31, !"air-alias-scope-textures"}
++!34 = !{i64 0, i64 8, !35}
++!35 = !{!36, !36, i64 0}
++!36 = !{!"__metal_sampler_t", !27, i64 0}
++
+diff --git a/translator/translator/tests/global_sampler_table.rs b/translator/translator/tests/global_sampler_table.rs
+new file mode 100644
+index 00000000..8e1f7a5c
+--- /dev/null
++++ b/translator/translator/tests/global_sampler_table.rs
+@@ -0,0 +1,50 @@
++//! A program-scope array of samplers (`constexpr constant sampler table[N]`) is a module constant with one struct per
++//! element. The emitter refused it ("unsupported global initializer"), so an application that builds such a render shader
++//! at start-up (Goodnotes) crashed when it opened any document.
++use metal2vulkan::passes::Stage;
++use metal2vulkan::{disassemble, translate_sanitized_native};
++
++fn tmp() -> std::path::PathBuf {
++    let d = std::env::temp_dir().join(format!("m2v_global_sampler_table_{}", std::process::id()));
++    let _ = std::fs::create_dir_all(&d);
++    d
++}
++
++fn sampler_bindings_used(asm: &str) -> Vec<u32> {
++    // OpSampledImage %t %image %sampler where the sampler is an OpLoad of a decorated variable
++    let mut bindings = Vec::new();
++    for line in asm.lines() {
++        let Some(rest) = line.trim().strip_prefix("OpDecorate ") else { continue };
++        let mut it = rest.split_whitespace();
++        let (_var, kind) = (it.next(), it.next());
++        if kind == Some("Binding") {
++            if let Some(n) = it.next().and_then(|n| n.parse::<u32>().ok()) {
++                if n >= 160 && n < 176 {
++                    bindings.push(n);
++                }
++            }
++        }
++    }
++    bindings.sort();
++    bindings
++}
++
++#[test]
++fn a_table_of_static_samplers_indexed_by_constants_samples_with_each_element() {
++    let ll = include_str!("fixtures/gl/global_sampler_table_constant_index.ll");
++    let spv = translate_sanitized_native(ll, Stage::Fragment, &tmp()).expect("the table must translate");
++    let asm = disassemble(&spv).expect("disassemble");
++    assert_eq!(asm.matches("OpImageSampleImplicitLod").count(), 2, "{asm}");
++    assert_eq!(sampler_bindings_used(&asm), vec![160, 161], "one sampler per element:\n{asm}");
++}
++
++#[test]
++fn a_table_of_static_samplers_indexed_at_run_time_samples_once_per_element_and_picks_by_index() {
++    let ll = include_str!("fixtures/gl/global_sampler_table_dynamic_index.ll");
++    let spv = translate_sanitized_native(ll, Stage::Fragment, &tmp()).expect("the table must translate");
++    let asm = disassemble(&spv).expect("disassemble");
++    // table[k] is sampled once per element (2) and table[1] once
++    assert_eq!(asm.matches("OpImageSampleImplicitLod").count(), 3, "{asm}");
++    assert!(asm.contains("OpSelect"), "the element is picked by the index:\n{asm}");
++    assert_eq!(sampler_bindings_used(&asm), vec![160, 161], "{asm}");
++}

@@ -1,0 +1,78 @@
+--- a/itlwm/hal_iwx/ItlIwx.cpp	2026-12-20 23:05:19
++++ b/itlwm/hal_iwx/ItlIwx.cpp	2026-12-20 23:56:01
+@@ -1240,6 +1240,14 @@
+ static uint32_t itlFwCrashCount, itlFwRestartSites[16], itlFwLastRestartSite, itlFwDisables, itlFwCmdTimeouts,
+     itlFwLastTimeoutCmd, itlFwPublishedStamp;
+ static uint64_t itlFwLastRestartUS, itlFwLastDisableUS, itlFwLastTimeoutUS, itlFwNextPublishUS;
++// 0.7.3: the generation in which the firmware reported a fatal error. The error interrupt used to queue the restart
++// and nothing else, so every host command a running task still sent (AWDL link/MAC/queue configuration, flushes) went
++// to dead firmware and waited its full 2 s: 14 of them in a row held the restart back for 28 s (ITLWakeTrace of the
++// 2026-12-20 boot: FATAL at 105.6 s, init ok at 133.5 s). With the generation marked, those commands fail at once with
++// ENXIO. iwx_stop() advances sc_generation, so the mark clears itself when the restart begins; it is not IWX_FLAG_HW_ERR,
++// which would make iwx_init_task() skip the restart.
++static int itlFwDeadGen = -1;
++static uint32_t itlFwFastFails;
+ // wifiperf5q -itlcmdreclaim: a synchronous host command whose wait timed out keeps IWX_TXDATA_FLAG_CMD_PENDING until
+ // the firmware acks it. One it never acks (the var 12 GO's BEACON_TEMPLATE_CMD, error 35 at every GO start) left its
+ // slot pending forever: when ring->cur wrapped back to it, iwx_send_cmd returned ENOSPC without advancing cur, so every
+@@ -19852,7 +19860,11 @@
+         return ENXIO;
+     if ((sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR)) ||
+         ring->ring_count == 0)
++        return ENXIO;
++    if (itlFwDeadGen == sc->sc_generation) {   // 0.7.3: fatal firmware error, restart pending
++        ++itlFwFastFails;
+         return ENXIO;
++    }
+     // itlwm-audit backstop: no host command to a stopped (possibly D3) device; it could only time out.
+     if (itlGuard() && itlDevStopped) {
+         ++itlAuditGuardCmdRefused;
+@@ -20049,6 +20061,15 @@
+         (void)deadline;
+         while (generation == sc->sc_generation &&
+             (txdata->flags & IWX_TXDATA_FLAG_CMD_PENDING)) {
++            if (itlFwDeadGen == generation) {   // the firmware died while this command waited: no answer will come
++                err = ENXIO;
++                ++itlFwFastFails;
++                if (itlCmdReclaim) {
++                    txdata->flags |= IWX_TXDATA_FLAG_CMD_ABANDONED;
++                    ++itlCmdAbandoned;
++                }
++                break;
++            }
+             int werr = iwx_gate_sleep(sc, desc, &budget, IWX_GATE_WAIT_CMD);
+             if (werr) {
+                 if (txdata->flags & IWX_TXDATA_FLAG_CMD_PENDING) {
+@@ -27696,7 +27717,7 @@
+     }
+     if (!itlFwCrashRec)
+         return;
+-    const uint32_t stamp = itlFwCrashCount * 131 + itlFwDisables * 31 + itlFwCmdTimeouts * 7 + itlFwLastRestartSite +
++    const uint32_t stamp = itlFwCrashCount * 131 + itlFwDisables * 31 + itlFwCmdTimeouts * 7 + itlFwFastFails * 3 + itlFwLastRestartSite +
+         uint32_t(itlFwLastRestartUS);
+     if (stamp == itlFwPublishedStamp && itlFwPublishedStamp)
+         return;
+@@ -27710,6 +27731,7 @@
+                   itlFwLastTimeoutCmd, (unsigned long long)(itlFwLastTimeoutUS / 1000));
+     for (unsigned i = 1; i < 13 && used + 1 < sizeof(text); ++i)
+         awdlAppendFmt(text, sizeof(text), used, " %u", itlFwRestartSites[i]);
++    awdlAppendFmt(text, sizeof(text), used, "; failed fast after fatal %u", itlFwFastFails);
+     root->setProperty("ITLFwRestarts", text);
+     char rec[1400] = {};
+     used = 0;
+@@ -36225,6 +36247,7 @@
+ #endif
+         
+         XYLog("%s: fatal firmware error\n", DEVNAME(sc));
++        itlFwDeadGen = sc->sc_generation;
+         if ((sc->sc_flags & IWX_FLAG_SHUTDOWN) == 0)
+             { itlFwNoteRestart(7); task_add(systq, &sc->init_task); }
+         rv = 1;
+@@ -36359,6 +36382,7 @@
+         
+         XYLog("%s: fatal firmware error\n", DEVNAME(sc));
+         itlWakeTrace("FATAL firmware error state %d", int(sc->sc_ic.ic_state));
++        itlFwDeadGen = sc->sc_generation;
+         if (awdlMacType31 && awdlMacType31 != IWX_FW_MAC_TYPE_LISTENER) {   // awdl44: crash-safe MAC type
+             awdlMacType44Was = awdlMacType31;
+             awdlMacType31 = 0;

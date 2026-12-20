@@ -1,0 +1,151 @@
+# simulator (VoodooInputSimulatorDevice, Magic Trackpad 2 spoof)
+=== 05010902a1010901a1000509190129031500250185029503750181029501750581010501093009311581257f750895028106950475088101c0c0050d0905a1010600ff090c150026ff0075089510853f8122c00600ff090ca1010600ff090c150026ff0085447508966b058100c0
+UsagePage GenericDesktop
+Usage Mouse(0x2)
+Collection Application
+  Usage Pointer(0x1)
+  Collection Physical
+    UsagePage Button
+    UsageMin 0x1
+    UsageMax 0x3
+    LogMin 0
+    LogMax 1
+    ReportID 2
+    ReportCount 3
+    ReportSize 1
+    Input 0x02
+    ReportCount 1
+    ReportSize 5
+    Input 0x01
+    UsagePage GenericDesktop
+    Usage X(0x30)
+    Usage Y(0x31)
+    LogMin -127
+    LogMax 127
+    ReportSize 8
+    ReportCount 2
+    Input 0x06
+    ReportCount 4
+    ReportSize 8
+    Input 0x01
+  End
+End
+UsagePage Digitizer
+Usage TouchPad(0x5)
+Collection Application
+  UsagePage Vendor-ff00
+  Usage 0xc(0xc)
+  LogMin 0
+  LogMax 255
+  ReportSize 8
+  ReportCount 16
+  ReportID 63
+  Input 0x22
+End
+UsagePage Vendor-ff00
+Usage 0xc(0xc)
+Collection Application
+  UsagePage Vendor-ff00
+  Usage 0xc(0xc)
+  LogMin 0
+  LogMax 255
+  ReportID 68
+  ReportSize 8
+  ReportCount 1387
+  Input 0x00
+End
+
+# TrackpointDevice 'Mouse' (IOHIDEventDriver logs too)
+=== 05010902a1010509190129081500250195087501810295007501810005010901a1000930093116018026ff7f3600004600006500550009327510950381069501751016018026ff7f09388106c0c0
+UsagePage GenericDesktop
+Usage Mouse(0x2)
+Collection Application
+  UsagePage Button
+  UsageMin 0x1
+  UsageMax 0x8
+  LogMin 0
+  LogMax 1
+  ReportCount 8
+  ReportSize 1
+  Input 0x02
+  ReportCount 0
+  ReportSize 1
+  Input 0x00
+  UsagePage GenericDesktop
+  Usage Pointer(0x1)
+  Collection Physical
+    Usage X(0x30)
+    Usage Y(0x31)
+    LogMin -32767
+    LogMax 32767
+    PhysMin 0
+    PhysMax 0
+    Unit 0
+    UnitExp 0
+    Usage Z(0x32)
+    ReportSize 16
+    ReportCount 3
+    Input 0x06
+    ReportCount 1
+    ReportSize 16
+    LogMin -32767
+    LogMax 32767
+    Usage Wheel(0x38)
+    Input 0x06
+  End
+End
+
+# dongle keyboard 0x623 (AppleHIDKeyboardEventDriver logs)
+UsagePage GenericDesktop
+Usage Keyboard(0x6)
+Collection Application
+
+# dongle 0x630 (has Digitizer Puck w/ X: NOT logged)
+UsagePage GenericDesktop
+Usage 0xe(0xe)
+Collection Application
+  ReportID 6
+  UsagePage Digitizer
+  Usage Puck(0x21)
+  Collection Physical
+    UsagePage Button
+    Usage 0x1(0x1)
+    ReportCount 1
+    ReportSize 1
+    LogMin 0
+    LogMax 1
+    Input 0x02
+    UsagePage GenericDesktop
+    Usage 0x37(0x37)
+    ReportCount 1
+    ReportSize 15
+    UnitExp 15
+    Unit 20
+    PhysMin -3600
+    PhysMax 3600
+    LogMin -3600
+    LogMax 3600
+    Input 0x06
+    Usage X(0x30)
+    ReportSize 16
+    UnitExp 13
+    Unit 19
+    PhysMin 0
+    PhysMax 24000
+    LogMin 0
+    LogMax 32767
+    Input 0x02
+    Usage Y(0x31)
+    PhysMax 14000
+    Input 0x02
+    UsagePage Digitizer
+    Usage Width(0x48)
+    PhysMin 3000
+    PhysMax 3000
+    LogMin 3000
+    LogMax 3000
+    Input 0x03
+  End
+End
+UsagePage 0xffff
+Usage 0x1(0x1)

@@ -1,0 +1,268 @@
+From e21eab34ef83f098a589fbe4bbc601d1dbdcfeed Mon Sep 17 00:00:00 2001
+From: bangmaple <9635615+bangmaple@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:08:20 +0700
+Subject: [PATCH] translator: handle instruction metadata in AIR parsing
+
+(picked from WTLNvidiaGfx ccf176da, translator/ paths only)
+---
+ translator/translator/src/native/lex.rs       | 39 +++++++++++++++
+ translator/translator/src/native/parse.rs     |  6 +--
+ translator/translator/src/native/tir/lower.rs |  7 ++-
+ translator/translator/src/native/tir/mod.rs   | 33 +++++++++++-
+ .../translator/src/native/tir/operands.rs     |  8 +--
+ .../translator/tests/instruction_metadata.rs  | 50 +++++++++++++++++++
+ 6 files changed, 134 insertions(+), 9 deletions(-)
+ create mode 100644 translator/translator/tests/instruction_metadata.rs
+
+diff --git a/translator/translator/src/native/lex.rs b/translator/translator/src/native/lex.rs
+index 0995bc77..2b6ed1a7 100644
+--- a/translator/translator/src/native/lex.rs
++++ b/translator/translator/src/native/lex.rs
+@@ -33,6 +33,31 @@ pub(super) fn split_top_level(s: &str, sep: char) -> Vec<&str> {
+     out
+ }
+ 
++// Attachments are not operands. Leave the original instruction and all module
++// metadata intact; only skip attachments in comma-separated operand parsers.
++pub(super) fn split_instruction_operands(s: &str) -> Vec<&str> {
++    split_top_level(instruction_without_attachments(s), ',')
++}
++
++pub(super) fn instruction_without_attachments(s: &str) -> &str {
++    let s = strip_comment(s);
++    for part in split_top_level(s, ',') {
++        let Some((kind, node)) = part.split_once(char::is_whitespace) else {
++            continue;
++        };
++        if kind.starts_with('!')
++            && kind.len() > 1
++            && kind[1..].chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
++            && node.trim_start().starts_with('!')
++        {
++            let offset = part.as_ptr() as usize - s.as_ptr() as usize;
++            let prefix = s[..offset].trim_end();
++            return prefix.strip_suffix(',').unwrap_or(prefix).trim_end();
++        }
++    }
++    s
++}
++
+ pub(super) fn split_top_level_whitespace(s: &str) -> Vec<&str> {
+     let mut depth = 0i32;
+     let mut start = None;
+@@ -218,6 +243,20 @@ mod tests {
+         assert_eq!(parse_float32_hex_literal("f0x1234567g"), None);
+     }
+ 
++    #[test]
++    fn instruction_operands_exclude_only_top_level_attachments() {
++        assert_eq!(
++            split_instruction_operands("[ %a, %entry ], [ %b, %loop ], !dbg !41, !custom !{i32 1}"),
++            vec!["[ %a, %entry ]", "[ %b, %loop ]"]
++        );
++        assert_eq!(
++            split_instruction_operands(r#"{ i32, i8 } %"v, !dbg !41", 1, !dbg !42 ; note"#),
++            vec![r#"{ i32, i8 } %"v, !dbg !41""#, "1"]
++        );
++        assert_eq!(split_instruction_operands("i32 %v, not_an_index"), vec!["i32 %v", "not_an_index"]);
++        assert_eq!(split_instruction_operands("i32 %v, !malformed"), vec!["i32 %v", "!malformed"]);
++    }
++
+     #[test]
+     fn split_top_level_respects_nesting_and_strings() {
+         assert_eq!(split_top_level("a, b, c", ','), vec!["a", "b", "c"]);
+diff --git a/translator/translator/src/native/parse.rs b/translator/translator/src/native/parse.rs
+index fe76a2a0..1563195a 100644
+--- a/translator/translator/src/native/parse.rs
++++ b/translator/translator/src/native/parse.rs
+@@ -2,7 +2,7 @@ use super::ir::{LlDeclaration, LlFunction, LlGep, LlGlobal, LlType, LlValue, Typ
+ pub(super) use super::lex::{
+     matching_angle, matching_paren, parse_bfloat_literal, parse_float32_hex_literal,
+     parse_float_literal, parse_float_special_literal, parse_half_literal, parse_hex_literal,
+-    parse_i64_literal, parse_u32, parse_u64_literal, split_top_level, split_top_level_whitespace,
++    parse_i64_literal, parse_u32, parse_u64_literal, split_instruction_operands, split_top_level, split_top_level_whitespace,
+     strip_comment,
+ };
+ use crate::spirv_module::Operand;
+@@ -730,7 +730,7 @@ pub(super) fn parse_memory_alignment(parts: &[&str]) -> Result<Option<u64>, Stri
+ 
+ pub(super) fn parse_phi(rest: &str) -> Result<(LlType, Vec<(LlValue, String)>), String> {
+     let (phi_ty, incoming_text) = split_phi_type_and_incoming(rest)?;
+-    let incoming = split_top_level(&incoming_text, ',')
++    let incoming = split_instruction_operands(&incoming_text)
+         .into_iter()
+         .map(|incoming| {
+             let incoming = incoming
+@@ -916,7 +916,7 @@ pub(super) fn parse_identity_ptr_bitcast(line: &str) -> Option<(String, String)>
+ 
+ pub(super) fn parse_phi_incoming_values(rest: &str) -> Result<Vec<LlValue>, String> {
+     let (_, incoming_text) = split_phi_type_and_incoming(rest)?;
+-    split_top_level(&incoming_text, ',')
++    split_instruction_operands(&incoming_text)
+         .into_iter()
+         .map(|incoming| {
+             let incoming = incoming
+diff --git a/translator/translator/src/native/tir/lower.rs b/translator/translator/src/native/tir/lower.rs
+index 4ad70def..65e2ed22 100644
+--- a/translator/translator/src/native/tir/lower.rs
++++ b/translator/translator/src/native/tir/lower.rs
+@@ -7,7 +7,8 @@ use crate::native::parse::{
+ use std::collections::{HashMap, HashSet};
+ 
+ pub(in crate::native) fn ret_emit(terminator_text: &str) -> RetEmit {
+-    let cleaned = strip_comment(terminator_text).trim();
++    let fields = crate::native::lex::split_instruction_operands(terminator_text);
++    let cleaned = fields.first().copied().unwrap_or("").trim();
+     let Some(rest) = cleaned.strip_prefix("ret ") else {
+         return RetEmit::FromText;
+     };
+@@ -343,6 +344,10 @@ pub(in crate::native) fn push_inst_line(
+     pointer_pointees: &mut HashMap<String, LlType>,
+     cur_insts: &mut Vec<TirInst>,
+ ) {
++    // Parse operands and result types without treating LLVM attachments as
++    // values (including cast destinations and GEP indices). The module text
++    // remains unchanged for reflection and loop-control metadata readers.
++    let line = crate::native::lex::instruction_without_attachments(line);
+     let mut pointer_pointee: Option<LlType> = None;
+     let (result, result_ty) = match resolve_result(line, named_types) {
+         Some((name, ty)) => {
+diff --git a/translator/translator/src/native/tir/mod.rs b/translator/translator/src/native/tir/mod.rs
+index 9b6e3190..c1552347 100644
+--- a/translator/translator/src/native/tir/mod.rs
++++ b/translator/translator/src/native/tir/mod.rs
+@@ -2105,7 +2105,38 @@ mod tests {
+             })
+         ));
+         assert!(matches!(ret_emit("br label %x"), RetEmit::FromText));
+-        assert!(matches!(ret_emit("ret void, !dbg !9"), RetEmit::FromText));
++        assert!(matches!(ret_emit("ret void, !dbg !9"), RetEmit::Void));
++        assert!(matches!(ret_emit("ret i32 7, !dbg !9"), RetEmit::Value(TypedValue { ty: LlType::Int(32), .. })));
++    }
++
++    #[test]
++    fn aggregate_indices_ignore_instruction_metadata() {
++        assert_eq!(
++            resolve_aggregate_indices("%v = extractvalue { <4 x float>, i8 } %sample, 0, !dbg !48", "extractvalue"),
++            Some(vec![0])
++        );
++        assert_eq!(
++            resolve_aggregate_indices("%v = insertvalue { i32, { float, i32 } } %a, i32 %b, 1, 1, !dbg !49, !custom !{i32 1}", "insertvalue"),
++            Some(vec![1, 1])
++        );
++        assert_eq!(
++            resolve_aggregate_indices("%v = extractvalue { i32, i8 } %a, invalid, !dbg !1", "extractvalue"),
++            None
++        );
++    }
++
++    #[test]
++    fn phi_incomings_ignore_instruction_metadata() {
++        let line = "%7 = phi <4 x float> [ zeroinitializer, %3 ], [ %17, %12 ], !dbg !41";
++        let (incoming, error) = phi_incoming_parse(line);
++        assert!(error.is_none(), "{error:?}");
++        let (ty, incoming) = incoming.expect("debug attachment is not a phi incoming");
++        assert_eq!(ty, LlType::Vector(Box::new(LlType::Float), 4));
++        assert_eq!(incoming.len(), 2);
++        assert_eq!(incoming[0].1, "%3");
++        assert_eq!(incoming[1].1, "%12");
++        assert_eq!(resolve_phi_incoming_values(line, "phi").unwrap().len(), 2);
++        assert!(phi_incoming_parse("%r = phi i32 [ %a %entry ], !dbg !1").0.is_none());
+     }
+ 
+     #[test]
+diff --git a/translator/translator/src/native/tir/operands.rs b/translator/translator/src/native/tir/operands.rs
+index 3ac11f86..280265f0 100644
+--- a/translator/translator/src/native/tir/operands.rs
++++ b/translator/translator/src/native/tir/operands.rs
+@@ -1,6 +1,6 @@
+ use super::*;
+ use crate::native::ir::{LlGep, LlType, LlValue, TypedValue};
+-use crate::native::lex::{matching_paren, strip_comment};
++use crate::native::lex::{matching_paren, split_instruction_operands, strip_comment};
+ use crate::native::parse::{
+     parse_call, parse_constant_vector, parse_identity_ptr_bitcast, parse_load,
+     parse_phi_incoming_values, parse_type, parse_typed_value, parse_value, parse_vector_i32_values,
+@@ -129,7 +129,7 @@ pub(in crate::native) fn resolve_aggregate_indices(line: &str, opcode: &str) ->
+     };
+     let rest = line.split_once(" = ")?.1.trim();
+     let after_opcode = rest[opcode.len()..].trim_start();
+-    let parts = split_top_level(after_opcode, ',');
++    let parts = split_instruction_operands(after_opcode);
+     if parts.len() <= skip {
+         return None;
+     }
+@@ -143,7 +143,7 @@ pub(in crate::native) fn resolve_shuffle_mask(line: &str) -> Option<(u32, Vec<u3
+     let rest = line.split_once(" = ")?.1.trim();
+     let opcode = rest.split_whitespace().next().unwrap_or("");
+     let after_opcode = rest[opcode.len()..].trim_start();
+-    let parts = split_top_level(after_opcode, ',');
++    let parts = split_instruction_operands(after_opcode);
+     if parts.len() != 3 {
+         return None;
+     }
+@@ -233,7 +233,7 @@ pub(in crate::native) fn resolve_operands(line: &str) -> Vec<TirOperand> {
+             }
+         }
+         "phi" => resolve_phi_operands(after_opcode),
+-        "extractelement" | "insertelement" | "shufflevector" => split_top_level(after_opcode, ',')
++        "extractelement" | "insertelement" | "shufflevector" => split_instruction_operands(after_opcode)
+             .iter()
+             .map(|c| operand_from_chunk(c.trim()))
+             .collect(),
+diff --git a/translator/translator/tests/instruction_metadata.rs b/translator/translator/tests/instruction_metadata.rs
+new file mode 100644
+index 00000000..aece5050
+--- /dev/null
++++ b/translator/translator/tests/instruction_metadata.rs
+@@ -0,0 +1,50 @@
++use metal2vulkan::passes::{Stage, TransformOptions};
++use metal2vulkan::{disassemble, translate_native_no_retry_constructed_with_options};
++
++const KERNEL: &str = r#"
++target triple = "air64-apple-macosx11.0.0"
++define void @metadata_probe(ptr addrspace(1) %out) {
++entry:
++  %input = load i32, ptr addrspace(1) %out
++  %condition = icmp eq i32 %input, 0
++  br i1 %condition, label %left, label %right
++left:
++  br label %merge
++right:
++  br label %merge
++merge:
++  %value = phi i32 [ 7, %left ], [ %input, %right ]ATTACHMENT
++  %pair = insertvalue { i32, i32 } undef, i32 %value, 0ATTACHMENT
++  %result = extractvalue { i32, i32 } %pair, 0ATTACHMENT
++  %wide = zext i32 %result to i64ATTACHMENT
++  %narrow = trunc i64 %wide to i32ATTACHMENT
++  %vector = insertelement <2 x i32> undef, i32 %narrow, i32 0ATTACHMENT
++  %splat = shufflevector <2 x i32> %vector, <2 x i32> undef, <2 x i32> zeroinitializerATTACHMENT
++  %scalar = extractelement <2 x i32> %splat, i32 1ATTACHMENT
++  store i32 %scalar, ptr addrspace(1) %out
++  ret voidATTACHMENT
++}
++!air.kernel = !{!0}
++!0 = !{ptr @metadata_probe, !1, !2}
++!1 = !{}
++!2 = !{!3}
++!3 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
++!20 = !{}
++!21 = !{i32 1}
++"#;
++
++#[test]
++fn phi_and_aggregate_metadata_preserve_translated_instructions() {
++    let translate = |attachment| {
++        let source = KERNEL.replace("ATTACHMENT", attachment);
++        let spv = translate_native_no_retry_constructed_with_options(
++            &source, Stage::Kernel, TransformOptions::default(),
++        ).expect("instruction metadata must not become an operand");
++        disassemble(&spv).expect("SPIR-V disassembles")
++    };
++    let baseline = translate("");
++    assert!(baseline.contains("OpStore"));
++    assert!(baseline.contains("OpPhi"));
++    assert_eq!(translate(", !dbg !20"), baseline);
++    assert_eq!(translate(", !dbg !20, !custom !21"), baseline);
++}

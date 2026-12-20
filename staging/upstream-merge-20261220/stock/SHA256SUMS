@@ -1,0 +1,6 @@
+c35d818b19efeb0c75cf8a38786e24224c73ea720b941d02896b9bbddb370d74  ./Lilu/Lilu.kext/Contents/Info.plist
+5ef86d5b44df5a8dcd12d406830c1bb45acaaec2ddbef3d64d5ac3e158ca2936  ./Lilu/Lilu.kext/Contents/MacOS/Lilu
+497be1345c277df6cd131715e39c12c834ad22237b94a82d50b2039e10549d67  ./NVMeFix/NVMeFix.kext/Contents/Info.plist
+fd6e1047f257dd492ca9636abd36a08569cb5fe3c0b7111d39373fabcb529263  ./NVMeFix/NVMeFix.kext/Contents/MacOS/NVMeFix
+332234697a5353dcbc697ba9d90eef1ec381b1fd72e5134399880eedb00d9e58  ./VirtualSMC/VirtualSMC.kext/Contents/Info.plist
+21413d7868ebbac56d915f4d79808b0da813230b70e05dbf044ba3db6e621197  ./VirtualSMC/VirtualSMC.kext/Contents/MacOS/VirtualSMC

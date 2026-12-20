@@ -1,0 +1,101 @@
+commit 3052b8ead84f8d5bc807e25b73857102563322a2
+Author: watchthelight <<email-redacted>>
+Date:   Tue Oct 27 14:36:10 2026 -0400
+
+    xegfx 0.0.45: xegfx.gtawake=1 holds every gt's wakeref, =2 adds forcewake on all domains (zep245's freeze cure), to a/b against i-116
+
+diff --git a/gpu/xegfx/kext/Info.plist b/gpu/xegfx/kext/Info.plist
+index 3f240f11..82bd7e62 100644
+--- a/gpu/xegfx/kext/Info.plist
++++ b/gpu/xegfx/kext/Info.plist
+@@ -13,9 +13,9 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>0.0.44</string>
++	<string>0.0.45</string>
+ 	<key>CFBundleVersion</key>
+-	<string>0.0.44</string>
++	<string>0.0.45</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>XeGfxResident</key>
+diff --git a/gpu/xegfx/shim/include/xg_i915.h b/gpu/xegfx/shim/include/xg_i915.h
+index 8b09eb27..e708a3ae 100644
+--- a/gpu/xegfx/shim/include/xg_i915.h
++++ b/gpu/xegfx/shim/include/xg_i915.h
+@@ -40,6 +40,8 @@ struct xg_i915_store {
+ 
+ /* all return 0 with the report filled, or -ENODEV when no i915 device is bound */
+ int xg_i915_state(struct xg_i915_state *st);
++/* I-116 A/B: 1 keeps every GT awake (wakeref), 2 also holds forcewake on all domains; the GT count, or -ENODEV */
++int xg_i915_gtawake(int level);
+ /* one kernel-context request per uabi engine, each waited for at most timeout_ms; sleeps */
+ int xg_i915_exec(struct xg_i915_exec *ex, int timeout_ms);
+ /* install the GEM map ioctls ('N' 0x40/0x41, NullMoth's Darwin libdrm ABI) on the DRM nodes */
+diff --git a/gpu/xegfx/shim/src/xnu/xg_kext.cpp b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+index 5cef9bf2..3c016bd2 100644
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -357,6 +357,8 @@ xg_gt_check(void)
+ 		rc = -5;
+ 	else if (rc == 1 && (st.guc_status != 10 || !st.guc_submission))
+ 		rc = -62;	/* 10 is INTEL_UC_FIRMWARE_RUNNING */
++	/* xegfx.gtawake=1|2: zep245's whole-Mac freezes stopped only with forcewake held on all domains (I-116) */
++	int awake = rc != 1 ? 0 : xg_i915_gtawake(xg_env_has("xegfx.gtawake=2") ? 2 : xg_env_has("xegfx.gtawake=1") ? 1 : 0);
+ 	if (d) {
+ 		xg_put(d, "gts", st.gts, 8);
+ 		xg_put(d, "wedged", st.wedged, 8);
+@@ -367,6 +369,7 @@ xg_gt_check(void)
+ 		xg_put(d, "gsc-fw-status", (uint32_t)st.gsc_status);
+ 		xg_put(d, "engines", st.engines, 8);
+ 		xg_put(d, "render-minor", (uint32_t)st.render_minor);
++		xg_put(d, "gtawake-gts", (uint32_t)awake);
+ 		xg_put(d, "result", (uint32_t)rc);
+ 		if (gResident)
+ 			gResident->setProperty("XeGfxGt", d);
+diff --git a/gpu/xkpi/src/i915/xg_i915_exec.c b/gpu/xkpi/src/i915/xg_i915_exec.c
+index 6b03cc19..916fcfc4 100644
+--- a/gpu/xkpi/src/i915/xg_i915_exec.c
++++ b/gpu/xkpi/src/i915/xg_i915_exec.c
+@@ -12,6 +12,7 @@
+ #include "i915_request.h"
+ #include "gt/intel_engine.h"
+ #include "gt/intel_engine_pm.h"
++#include "gt/intel_gt_pm.h"
+ #include "gt/intel_gpu_commands.h"
+ #include "gt/intel_ring.h"
+ #include "gt/intel_gt.h"
+@@ -68,6 +69,32 @@ xg_i915_state(struct xg_i915_state *st)
+ 	return (0);
+ }
+ 
++int
++xg_i915_gtawake(int level)
++{
++	struct drm_i915_private *i915;
++	struct pci_dev *pdev;
++	struct intel_gt *gt;
++	unsigned int id;
++	int n = 0;
++
++	if (level <= 0)
++		return (0);
++	if ((i915 = xg_i915_find(&pdev)) == NULL)
++		return (-ENODEV);
++	/* what i915's forcewake_user debugfs file does on open; never released, the A/B runs to the next restart */
++	for_each_gt(gt, i915, id) {
++		atomic_inc(&gt->user_wakeref);
++		intel_gt_pm_get_untracked(gt);
++		if (level >= 2)
++			intel_uncore_forcewake_user_get(gt->uncore);
++		n++;
++	}
++	pci_dev_put(pdev);
++	printf("xegfx: gtawake %d held on %d GTs\n", level, n);
++	return (n);
++}
++
+ int
+ xg_i915_exec(struct xg_i915_exec *ex, int timeout_ms)
+ {

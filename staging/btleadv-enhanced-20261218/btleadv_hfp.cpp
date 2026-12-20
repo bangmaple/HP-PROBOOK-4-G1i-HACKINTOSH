@@ -1,0 +1,111 @@
+// Host test for BTLEAdvHfp.hpp and BTLEAdvSwIrk.hpp (0.9.13e1).
+// c++ -std=c++17 -I BTLEAdvFixup tests/btleadv_hfp.cpp -o /tmp/t && /tmp/t [x86_64 bluetoothd slice]
+#include <assert.h>
+#include <stdio.h>
+#include <vector>
+#include "BTLEAdvHfp.hpp"
+#include "BTLEAdvSwIrk.hpp"
+using namespace BTLEAdv;
+
+static void testSwIrkVector() {
+    // Core spec v5.x Vol 3 Part H, D.7 (ah): k = ec0234a357c8ad05341010a60a397d9b, prand 708194 -> hash 0dfbaa.
+    const uint8_t kBe[16] = {0xec,0x02,0x34,0xa3,0x57,0xc8,0xad,0x05,0x34,0x10,0x10,0xa6,0x0a,0x39,0x7d,0x9b};
+    uint8_t irkLe[16];
+    for (int i = 0; i < 16; ++i) irkLe[i] = kBe[15 - i];
+    const uint8_t rpaLe[6] = {0xaa,0xfb,0x0d,0x94,0x81,0x70};
+    assert(matchRpa(irkLe, rpaLe));
+    uint8_t bad[6]; memcpy(bad, rpaLe, 6); bad[0] ^= 1;
+    assert(!matchRpa(irkLe, bad));
+    SwIrkTable t {}; const uint8_t id[6] = {1,2,3,4,5,6};
+    assert(t.add(0, id, irkLe) && t.count() == 1);
+    bool fresh = false;
+    assert(t.resolveRpa(rpaLe, &fresh) && fresh);
+    assert(t.resolveRpa(rpaLe, &fresh) && !fresh);   // cached
+    // LE Enhanced Connection Complete from that RPA is rewritten to the identity (public identity -> type 0x02).
+    uint8_t ev[31] = {0x3e, 29, 0x0a, 0x00, 0x40, 0x00, 0x00, 0x01};
+    memcpy(ev + 8, rpaLe, 6);
+    assert(t.rewriteEnhancedConnComplete(ev, sizeof(ev)));
+    assert(ev[7] == 0x02 && memcmp(ev + 8, id, 6) == 0 && memcmp(ev + 20, rpaLe, 6) == 0);
+}
+
+static void testSetupSync() {
+    uint8_t cmd[20] = {0x28, 0x04, 17, 0x01, 0x00, 0x40,0x1f,0,0, 0x40,0x1f,0,0, 0x0d,0x00, 0x63,0x00, 0x02, 0x3f,0x03};
+    uint16_t o = 0, n = 0;
+    assert(rewriteTransparentSetupSync(cmd, &o, &n));
+    assert(o == 0x033f && n == ((0x033f & ~0x0040) | 0x0380) && cmd[18] == (n & 0xff) && cmd[19] == (n >> 8));
+    cmd[13] = 0x20; assert(rewriteTransparentSetupSync(cmd, &o, &n) && cmd[13] == 13 && cmd[14] == 0);
+    cmd[15] = 0x60;   // CVSD air coding: untouched
+    assert(!rewriteTransparentSetupSync(cmd, &o, &n));
+}
+
+static void testAnswers() {
+    uint8_t ev[6] = {0x0e, 4, 1, 0x01, 0x10, 0x00};
+    assert(isMarkerComplete(ev, 6));
+    assert(answerForOp(ev, kOpBrcmVsc7E) == 6);
+    const uint8_t vsc[6] = {0x0e, 4, 1, 0x7e, 0xfc, 0x00};
+    assert(memcmp(ev, vsc, 6) == 0);
+    uint8_t ev2[6] = {0x0e, 4, 1, 0x01, 0x10, 0x00};
+    answerForOp(ev2, kOpSetupSync);
+    const uint8_t st[6] = {0x0f, 4, 0x0c, 0x01, 0x28, 0x04};
+    assert(memcmp(ev2, st, 6) == 0);
+    OpQueue q {}; uint16_t op;
+    assert(q.push(1) && q.push(2)); q.dropNewest(); assert(q.pop(op) && op == 1 && !q.pop(op));
+    uint8_t rbs[14] = {0x0e, 0x0b, 1, 0x05, 0x10, 0x00, 0xfd, 0x03, 0x60, 0x08, 0x00, 0x08, 0x00};
+    assert(clampScoBufferSize(rbs, 14) && rbs[8] == 60 && !clampScoBufferSize(rbs, 14));
+}
+
+static void testReframer() {
+    // Five 60-byte frames (sequence byte k+5, length byte 30), carried in HCI SCO packets of 96-byte payload.
+    std::vector<uint8_t> frames;
+    for (int k = 0; k < 8; ++k) {
+        uint8_t f[60]; memset(f, 0xa0 + k, sizeof(f)); f[0] = uint8_t(5 + k); f[1] = 30;
+        frames.insert(frames.end(), f, f + 60);
+    }
+    std::vector<uint8_t> stream;
+    for (size_t off = 0; off < frames.size(); off += 96) {
+        const size_t n = std::min<size_t>(96, frames.size() - off);
+        stream.push_back(0x2a); stream.push_back(0x20); stream.push_back(uint8_t(n));
+        stream.insert(stream.end(), frames.begin() + long(off), frames.begin() + long(off + n));
+    }
+    ScoReframer r {};
+    for (size_t off = 0; off < stream.size(); off += 9)   // Alt 1: 9 bytes per isochronous frame
+        r.feed(stream.data() + off, uint32_t(std::min<size_t>(9, stream.size() - off)));
+    r.reframe();
+    assert(r.active && r.synced && r.outPkts == 8 && r.outLen == 8 * 63);
+    uint8_t out[63];
+    for (int k = 0; k < 8; ++k) {
+        assert(r.take(out, 63) == 63);
+        assert(out[0] == 0x2a && out[1] == 0x00 && out[2] == 60 && memcmp(out + 3, frames.data() + 60 * k, 60) == 0);
+    }
+    // 60-byte payloads (mSBC at the expected size) pass untouched: the re-framer stays inactive.
+    ScoReframer p {};
+    uint8_t pkt[63] = {0x2a, 0x20, 60};
+    p.feed(pkt, sizeof(pkt)); p.reframe();
+    assert(!p.active && p.outLen == 0);
+}
+
+static void testBluetoothd(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { printf("skip bluetoothd scan (no %s)\n", path); return; }
+    std::vector<uint8_t> b; uint8_t buf[65536]; size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) b.insert(b.end(), buf, buf + n);
+    fclose(f);
+    unsigned gates = 0, bm3Pages = 0;
+    for (size_t off = 0; off + 4096 <= b.size(); off += 4096) {
+        unsigned bm3 = 0;
+        gates += applyHfpPagePatches(b.data() + off, 4096, &bm3);
+        bm3Pages += bm3;
+    }
+    printf("bluetoothd: %u codec gates, %u bm3 Alt sites\n", gates, bm3Pages);
+    assert(gates == 2 && bm3Pages == 1);
+}
+
+int main(int argc, char **argv) {
+    testSwIrkVector();
+    testSetupSync();
+    testAnswers();
+    testReframer();
+    if (argc > 1) testBluetoothd(argv[1]);
+    printf("btleadv_hfp: all passed\n");
+    return 0;
+}

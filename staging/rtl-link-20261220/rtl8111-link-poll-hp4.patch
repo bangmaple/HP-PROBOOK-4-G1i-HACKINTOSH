@@ -1,0 +1,95 @@
+diff -u -r rtl8111-hp3/RealtekRTL8111/RealtekRTL8111.cpp rtl8111-hp4/RealtekRTL8111/RealtekRTL8111.cpp
+--- rtl8111-hp3/RealtekRTL8111/RealtekRTL8111.cpp	2026-12-18 16:44:23
++++ rtl8111-hp4/RealtekRTL8111/RealtekRTL8111.cpp	2026-12-20 15:21:55
+@@ -395,8 +395,8 @@
+     isEnabled = true;
+     polling = false;
+ 
+-    if (!revisionC)
+-        timerSource->setTimeoutMS(kTimeoutMS);
++    /* hp4: revisionC also starts the timer; while the link is down it polls PHYstatus (see timerActionRTL8111C). */
++    timerSource->setTimeoutMS(kTimeoutMS);
+     
+     result = kIOReturnSuccess;
+     
+@@ -1318,6 +1318,8 @@
+         /* Stop watchdog and statistics updates. */
+         timerSource->cancelTimeout();
+         setLinkDown();
++        if (revisionC && isEnabled)
++            timerSource->setTimeoutMS(kTimeoutMS);    /* hp4: keep polling for link-up. */
+         
+ 		if (tp->mcfg == CFG_METHOD_23) {
+ 			WriteReg32(ERIDR, 0x00000001);
+@@ -1707,7 +1709,20 @@
+ void RTL8111::timerActionRTL8111C(IOTimerEventSource *timer)
+ {
+     if (!linkUp) {
+-        DebugLog("Timer fired while link down.\n");
++        /* hp4: link-up watchdog. Do not rely on the LinkChg interrupt alone. */
++        UInt8 phy;
++        if (powerState != kPowerStateOn || !isEnabled) {
++            timerSource->setTimeoutMS(kTimeoutMS);    /* chip may be in D3: no MMIO. */
++            goto done;
++        }
++        hpLinkPoll();
++        phy = ReadReg8(PHYstatus);
++        if (phy != 0xFF && (phy & LinkStatus)) {
++            hpPollHits++;
++            IOLog("RTL8111: link-up found by poll (LinkChg interrupt missed), #%u\n", hpPollHits);
++            checkLinkStatus();
++        } else
++            timerSource->setTimeoutMS(kTimeoutMS);
+         goto done;
+     }
+     /* Check for tx deadlock. */
+diff -u -r rtl8111-hp3/RealtekRTL8111/RealtekRTL8111.hpp rtl8111-hp4/RealtekRTL8111/RealtekRTL8111.hpp
+--- rtl8111-hp3/RealtekRTL8111/RealtekRTL8111.hpp	2026-12-18 16:44:23
++++ rtl8111-hp4/RealtekRTL8111/RealtekRTL8111.hpp	2026-12-20 15:21:46
+@@ -513,4 +513,7 @@
+     UInt16 hpSavedE0A2, hpSavedE034, hpSavedE02C, hpSavedE02E, hpSavedCDD8, hpSavedCDDA, hpSavedCDDC, hpSavedCDD2, hpSavedCDD4, hpSavedCDD6, hpSavedE032, hpSavedE038;
+     UInt8 hpSavedB6;
+     UInt32 hpL12Count;
++    /* hp4: link watchdog counters (8168H link detection was LinkChg-interrupt only). */
++    UInt32 hpPolls, hpPollHits;
++    void hpLinkPoll();
+ };
+diff -u -r rtl8111-hp3/RealtekRTL8111/RealtekRTL8111Hardware.cpp rtl8111-hp4/RealtekRTL8111/RealtekRTL8111Hardware.cpp
+--- rtl8111-hp3/RealtekRTL8111/RealtekRTL8111Hardware.cpp	2026-12-18 16:44:23
++++ rtl8111-hp4/RealtekRTL8111/RealtekRTL8111Hardware.cpp	2026-12-20 15:21:46
+@@ -140,6 +140,24 @@
+  * this chip. Armed right before the D3hot write, restored right after D0.
+  * LnkCtl ASPM stays off: S0ixStandby -s0ixl12 sets PCI-PM L1.2 on both ends.
+  */
++/* hp4: publish PHY/link registers to ioreg while the link is down (no sudo needed: ioreg -rn RTL8111). */
++void RTL8111::hpLinkPoll()
++{
++    struct rtl8168_private *tp = &linuxData;
++    char buf[128];
++    UInt16 bmsr, anlpar, gbsr;
++    
++    hpPolls++;
++    rtl8168_mdio_write(tp, 0x1F, 0x0000);
++    bmsr = rtl8168_mdio_read(tp, MII_BMSR);
++    bmsr = rtl8168_mdio_read(tp, MII_BMSR);    /* link status bit is latched-low: read twice */
++    anlpar = rtl8168_mdio_read(tp, MII_LPA);
++    gbsr = rtl8168_mdio_read(tp, MII_STAT1000);
++    snprintf(buf, sizeof(buf), "polls %u hits %u PHYstatus 0x%02x BMSR 0x%04x ANLPAR 0x%04x GBSR 0x%04x IntrSt 0x%04x",
++             hpPolls, hpPollHits, ReadReg8(PHYstatus), bmsr, anlpar, gbsr, ReadReg16(IntrStatus));
++    setProperty("HP link poll", buf);
++}
++
+ void RTL8111::hpSleepL12(bool arm)
+ {
+     struct rtl8168_private *tp = &linuxData;
+@@ -257,8 +275,9 @@
+         hpL12 = PE_parse_boot_argn("-rtlsleepl12", &dummy, sizeof(dummy));
+         hpL12Armed = false;
+         hpL12Count = 0;
++        hpPolls = hpPollHits = 0;
+         /* hp2: no register access at start (the 0xC0B2 read is gone); the patch touches the chip only in the sleep/wake actions. */
+-        snprintf(buf, sizeof(buf), "%s; mcfg %u; hp2",
++        snprintf(buf, sizeof(buf), "%s; mcfg %u; hp4",
+                  hpL12 ? ((tp->mcfg == CFG_METHOD_29 || tp->mcfg == CFG_METHOD_30) ? "on (-rtlsleepl12)" : "off (chip not 8168H)") : "off",
+                  tp->mcfg + 1);
+         setProperty("HP sleep L1.2", buf);

@@ -1,0 +1,36 @@
+From 352168028e660da7fa23017123f74018288fbf21 Mon Sep 17 00:00:00 2001
+From: bangmaple <9635615+bangmaple@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:08:21 +0700
+Subject: [PATCH] Translator: NVMTL_NO_PTR_PHI_LOAD skips the pointer-phi load
+ sink
+
+Translator: NVMTL_NO_PTR_PHI_LOAD skips the pointer-phi load sink (diagnostic switch)
+
+(picked from WTLNvidiaGfx 5edbac51, translator/ paths only)
+---
+ translator/translator/src/native/mod.rs | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/translator/translator/src/native/mod.rs b/translator/translator/src/native/mod.rs
+index 32ed9c66..3f24cb2b 100644
+--- a/translator/translator/src/native/mod.rs
++++ b/translator/translator/src/native/mod.rs
+@@ -79,12 +79,16 @@ fn lower_air_text_rest(san_ll: &str) -> std::borrow::Cow<'_, str> {
+     };
+     // a Function-storage pointer phi has no legal form under Logical addressing, so the input is rewritten
+     // instead: the phi's single load is hoisted into each predecessor and the phi carries the VALUES
+-    let lowered = match lowered {
++    // NVMTL_NO_PTR_PHI_LOAD=1 skips this rewrite (diagnostic: it changes 46 Cyberpunk material shaders against the
++    // translator that renders the game correctly).
++    let lowered = if std::env::var_os("NVMTL_NO_PTR_PHI_LOAD").is_some() {
++        lowered
++    } else { match lowered {
+         std::borrow::Cow::Borrowed(borrowed) => ptr_phi_load::sink_pointer_phi_loads(borrowed),
+         std::borrow::Cow::Owned(owned) => {
+             std::borrow::Cow::Owned(ptr_phi_load::sink_pointer_phi_loads_owned(owned))
+         }
+-    };
++    } };
+     match lowered {
+         std::borrow::Cow::Borrowed(borrowed) => inline::forward_builder_pointer_fields(borrowed),
+         std::borrow::Cow::Owned(owned) => match inline::forward_builder_pointer_fields(&owned) {

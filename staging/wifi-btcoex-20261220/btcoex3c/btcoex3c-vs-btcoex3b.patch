@@ -1,0 +1,56 @@
+diff --git a/itlwm/hal_iwx/ItlIwx.cpp b/itlwm/hal_iwx/ItlIwx.cpp
+index c1e34b1..62b6615 100644
+--- a/itlwm/hal_iwx/ItlIwx.cpp
++++ b/itlwm/hal_iwx/ItlIwx.cpp
+@@ -26529,6 +26529,19 @@ iwx_mld_run(struct iwx_softc *sc, struct iwx_node *in)
+     uint32_t step;
+     int err;
+ 
++    {   // btcoex3c: the node a join is made with (ITLJoinDump), for the rejoin after a firmware restart
++        const struct ieee80211_node *jn = &in->in_ni;
++        char rec[200];
++        snprintf(rec, sizeof(rec), "gen %d up %llu ms: ch %d flags 0x%x HT %d VHT %d HE %d chw %d ta==bssid %d rssi %d; "
++                 "fw faults %u cmd timeouts %u",
++                 sc->sc_generation, (unsigned long long)(awdlUptimeUS() / 1000),
++                 jn->ni_chan ? ieee80211_chan2ieee(&sc->sc_ic, jn->ni_chan) : -1, jn->ni_flags,
++                 !!(jn->ni_flags & IEEE80211_NODE_HT), !!(jn->ni_flags & IEEE80211_NODE_VHT),
++                 !!(jn->ni_flags & IEEE80211_NODE_HE), int(jn->ni_chw),
++                 IEEE80211_ADDR_EQ(jn->ni_macaddr, jn->ni_bssid), int(jn->ni_rssi), itlFwFaultRestarts, itlFwCmdTimeouts);
++        IORegistryEntry::getRegistryRoot()->setProperty("ITLJoinDump", rec);
++    }
++
+     if (in->in_ni.ni_chw == IEEE80211_CHAN_WIDTH_80P80)
+         in->in_ni.ni_chw = IEEE80211_CHAN_WIDTH_20;
+ 
+@@ -28005,6 +28018,18 @@ awdlSchedSpSend(struct iwx_softc *sc, uint32_t durationTU)
+     if (listenerMac == kAwdlSchedCh6MacId)
+         ++awdlSchedCh6Sessions;
+     awdlSchedSpMacId = listenerMac;
++    {   // btcoex3c: what each session request names, kept for the crash that follows one (ITLSessProtLast)
++        static uint32_t spSeq;
++        char rec[200];
++        snprintf(rec, sizeof(rec), "#%u gen %d to mac/link %u conf %u dur %u TU; cmd ver %u; tracked link phy %d (gen %s); "
++                 "handle added %d; template timeouts %u last cmd 0x%x; fw faults %u",
++                 ++spSeq, gen, listenerMac, awdlSchedSpConf, durationTU,
++                 iwx_lookup_cmd_ver(sc, IWX_MAC_CONF_GROUP, IWX_SESSION_PROTECTION_CMD),
++                 listenerMac < IWX_AWDL_MLD_MACS ? awdlMldLinkPhy[listenerMac] : -2,
++                 awdlMldLinkGen == gen ? "ok" : "STALE", awdlSchedHandleAdded, itlFwCmdTimeouts,
++                 itlFwLastTimeoutCmd, itlFwFaultRestarts);
++        IORegistryEntry::getRegistryRoot()->setProperty("ITLSessProtLast", rec);
++    }
+     struct iwx_session_prot_cmd cmd = {
+         .id_and_color = htole32(IWX_FW_CMD_ID_AND_COLOR(listenerMac, 0)),
+         .action = htole32(IWX_FW_CTXT_ACTION_ADD),
+diff --git a/tools/build.py b/tools/build.py
+index 8ba67d6..44099e3 100644
+--- a/tools/build.py
++++ b/tools/build.py
+@@ -13,7 +13,7 @@ R=Path(__file__).resolve().parents[1]
+ NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.1'
+ # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
+ TARGETS={
+-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.1-btcoex3b',skip=('macOS15','macOS14','macOS13')),
++    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.1-btcoex3c',skip=('macOS15','macOS14','macOS13')),
+     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.8.0-alpha.1-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
+     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.8.0-alpha.1-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),

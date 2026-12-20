@@ -1,0 +1,142 @@
+From b6a138f434335de3c5d099baf61e81df39617ea5 Mon Sep 17 00:00:00 2001
+From: bangmaple <9635615+bangmaple@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:08:21 +0700
+Subject: [PATCH] Translator: rasterization-rate-map coordinate calls are the
+ identity (the driver has no rate maps)
+
+air.map_screen_to_physical_coordinates / air.map_physical_to_screen_coordinates were refused
+("requires rasterization-rate-map parameter data decoding"), which fails the whole function:
+Darkest Dungeon II (Unity URP, Metal) logs "Failed to get shader entry point 'xlatMtlMain'" at
+startup, Imagine Earth loses one function-constant variant. The shaders carry the call for an
+optional foveation path.
+
+The driver reports supportsRasterizationRateMapWithLayerCount: NO and newRasterizationRateMap-
+WithDescriptor: returns nil (checked on the RTX 4090), so no map can exist and nothing can fill a
+rasterization_rate_map_data buffer. Without a map, physical and screen coordinates are the same:
+both calls return the coordinate (OpCopyObject). If rate maps are ever implemented, the map data
+has to be decoded instead. METAL2VULKAN_NO_RRM_IDENTITY restores the refusal.
+
+(cherry picked from commit 4d329a12c38242985afe2df15e9caa7215df4ee4)
+(cherry picked from commit ce68963ead158c25d8e2632cda7e00802b71b5eb)
+(cherry picked from commit 6243f4703b3c6bb71b8abf6717a829c41e98fc4b)
+
+(picked from WTLNvidiaGfx 9fdda143, translator/ paths only)
+---
+ translator/translator/src/env_vars.rs         |  9 ++++++
+ .../translator/src/native/tests/interface.rs  | 31 ++++++++++++++-----
+ .../src/passes/air_calls/integer_simd.rs      | 21 +++++++++++++
+ 3 files changed, 53 insertions(+), 8 deletions(-)
+
+diff --git a/translator/translator/src/env_vars.rs b/translator/translator/src/env_vars.rs
+index 4b4c38f0..c2de6b97 100644
+--- a/translator/translator/src/env_vars.rs
++++ b/translator/translator/src/env_vars.rs
+@@ -166,6 +166,12 @@ pub const REGISTRY: &[EnvVar] = &[
+         effect: "measurement override: keep each all-byte Function variable byte-typed \
+                  (skip the b78 retype to 32-bit words that keeps Mesa from one u8 phi per byte)",
+     },
++    EnvVar {
++        name: "METAL2VULKAN_NO_RRM_IDENTITY",
++        default: "off",
++        effect: "refuse air.map_screen_to_physical_coordinates / air.map_physical_to_screen_coordinates \
++                 again instead of lowering them to the identity (the driver has no rasterization rate maps)",
++    },
+     EnvVar {
+         name: "METAL2VULKAN_NO_LOAD_HOIST",
+         default: "off",
+@@ -317,6 +323,9 @@ pub fn no_wide_half_load() -> bool {
+ pub fn no_byte_words() -> bool {
+     present("METAL2VULKAN_NO_BYTE_WORDS")
+ }
++pub fn no_rrm_identity() -> bool {
++    present("METAL2VULKAN_NO_RRM_IDENTITY")
++}
+ pub fn no_load_hoist() -> bool {
+     present("METAL2VULKAN_NO_LOAD_HOIST")
+ }
+diff --git a/translator/translator/src/native/tests/interface.rs b/translator/translator/src/native/tests/interface.rs
+index e9a3cb9a..a4ce1b8c 100644
+--- a/translator/translator/src/native/tests/interface.rs
++++ b/translator/translator/src/native/tests/interface.rs
+@@ -2229,7 +2229,7 @@ target triple = "spirv-unknown-vulkan1.2"
+ }
+ 
+ #[test]
+-fn native_kernel_raster_rate_map_runtime_data_is_not_replaced_with_identity() {
++fn native_kernel_raster_rate_map_is_the_identity_without_rate_maps() {
+     let ll = r#"
+ target triple = "spirv-unknown-vulkan1.2"
+ 
+@@ -2254,18 +2254,33 @@ declare <2 x float> @air.map_screen_to_physical_coordinates.v2f32.p2i8.i32(<2 x
+ !5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"tid"}
+ "#;
+     let tmp = std::env::temp_dir().join(format!(
+-        "metal2vulkan_rate_map_refusal_{}",
++        "metal2vulkan_rate_map_identity_{}",
+         std::process::id()
+     ));
+     std::fs::create_dir_all(&tmp).expect("create isolated scratch");
++    // The driver has no rasterization rate maps (supportsRasterizationRateMapWithLayerCount: NO), so the
++    // map data can never describe one: both directions return the coordinate unchanged.
+     for direction in ["screen_to_physical", "physical_to_screen"] {
+         let source = ll.replace("screen_to_physical", direction);
+-        let error = crate::translate_sanitized_native(&source, Stage::Kernel, &tmp)
+-            .expect_err("runtime map data cannot be assumed to describe a uniform map");
+-        assert!(
+-            error.contains("rasterization-rate-map parameter data decoding"),
+-            "{error}"
+-        );
++        let out = crate::translate_sanitized_native(&source, Stage::Kernel, &tmp)
++            .unwrap_or_else(|e| panic!("{direction}: {e}"));
++        let asm = disassemble(&out).expect("disassemble");
++        let id_of = |op: &str| {
++            asm.lines()
++                .find(|l| l.contains(&format!(" = {op} ")))
++                .and_then(|l| l.split_once(" = ").map(|(id, _)| id.trim().to_string()))
++        };
++        let coord = id_of("OpConvertUToF").unwrap_or_else(|| panic!("no coordinate\n{asm}"));
++        let copy = id_of("OpCopyObject");
++        let stored = asm
++            .lines()
++            .filter(|l| l.trim_start().starts_with("OpStore "))
++            .any(|l| {
++                let v = l.split_whitespace().nth(2).unwrap_or("");
++                v == coord || Some(v.to_string()) == copy
++            });
++        assert!(stored, "{direction}: the coordinate is stored unchanged\n{asm}");
++        assert!(!asm.contains("OpFunctionCall"), "{direction}\n{asm}");
+     }
+     std::fs::remove_dir_all(&tmp).expect("remove isolated scratch");
+ }
+diff --git a/translator/translator/src/passes/air_calls/integer_simd.rs b/translator/translator/src/passes/air_calls/integer_simd.rs
+index 1d746da0..1ee71796 100644
+--- a/translator/translator/src/passes/air_calls/integer_simd.rs
++++ b/translator/translator/src/passes/air_calls/integer_simd.rs
+@@ -1449,6 +1449,27 @@ pub(in crate::passes) fn lower_one(
+                      silently drop what the call does"
+                 ))
+             }
++            // Rasterization rate maps: the driver reports supportsRasterizationRateMapWithLayerCount: NO
++            // and newRasterizationRateMapWithDescriptor: returns nil, so no map can exist and nothing can
++            // fill a rasterization_rate_map_data buffer. Without a map, physical and screen coordinates are
++            // the same (rate 1 everywhere): both directions are the identity on the coordinate. Shaders
++            // that carry the call for an optional foveation path (Unity URP: Darkest Dungeon II, Imagine
++            // Earth) were refused as a whole. If the driver ever implements rate maps, this must decode
++            // the map data instead. METAL2VULKAN_NO_RRM_IDENTITY restores the refusal.
++            Some(crate::air_intrinsics::AirIntrinsicDisposition::RequiresResourceModel)
++                if crate::air_intrinsics::is_rasterization_rate_map_helper(name)
++                    && !crate::env_vars::no_rrm_identity() =>
++            {
++                let (Some(res), Some(rty), Some(&coord)) = (res, rty, args.first()) else {
++                    return Err(format!("{name}: expected a result and a coordinate operand"));
++                };
++                return Ok(vec![Instruction::new(
++                    Op::CopyObject,
++                    Some(rty),
++                    Some(res),
++                    vec![Operand::IdRef(coord)],
++                )]);
++            }
+             Some(crate::air_intrinsics::AirIntrinsicDisposition::RequiresResourceModel) => {
+                 return Err(format!(
+                     "AIR family {name} requires rasterization-rate-map parameter data decoding; \

@@ -1,0 +1,3 @@
+(version 1)
+(allow default)
+(deny file-read* file-test-existence (literal "/private/tmp/xemtl-sync-app-surf"))

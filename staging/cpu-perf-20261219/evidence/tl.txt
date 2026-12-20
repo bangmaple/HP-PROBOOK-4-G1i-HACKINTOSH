@@ -1,0 +1,35 @@
+t= 0 P  333 E  422 LP  228 ms
+t= 1 P  902 E   89 LP    0 ms
+t= 2 P  380 E  603 LP    0 ms
+t= 3 P  853 E  128 LP    0 ms
+t= 4 P  682 E  308 LP    0 ms
+t= 5 P  902 E   57 LP   22 ms
+t= 6 P  836 E  149 LP    0 ms
+t= 7 P  993 E    0 LP    0 ms
+t= 8 P  961 E   24 LP    0 ms
+t= 9 P  588 E  108 LP  285 ms
+t=10 P  699 E  290 LP    0 ms
+t=11 P  888 E   36 LP   64 ms
+t=12 P  873 E    0 LP  109 ms
+t=13 P  996 E    0 LP    0 ms
+t=14 P  204 E  350 LP  433 ms
+kernel=imul qos=def wall=15.0s chunk=1000us migrations=161 split_chunks=161 total_rate=1.448e+09/s
+  cpu0  P  time  17.3%  rate 1.653e+09/s  (99% of best P)
+  cpu1  P  time   5.6%  rate 1.654e+09/s  (99% of best P)
+  cpu2  E  time   0.5%  rate 1.064e+09/s  (64% of best P)
+  cpu3  E  time   2.8%  rate 1.075e+09/s  (64% of best P)
+  cpu4  E  time   4.6%  rate 1.087e+09/s  (65% of best P)
+  cpu6  E  time   5.2%  rate 1.087e+09/s  (65% of best P)
+  cpu7  E  time   0.8%  rate 1.092e+09/s  (65% of best P)
+  cpu8  E  time   3.0%  rate 1.087e+09/s  (65% of best P)
+  cpu9  E  time   0.1%  rate 1.059e+09/s  (63% of best P)
+  cpu10 P  time  17.8%  rate 1.658e+09/s  (99% of best P)
+  cpu11 P  time   9.2%  rate 1.647e+09/s  (99% of best P)
+  cpu12 P  time  13.7%  rate 1.662e+09/s  (100% of best P)
+  cpu13 P  time  10.3%  rate 1.668e+09/s  (100% of best P)
+  cpu14 LP time   6.1%  rate 4.896e+08/s  (29% of best P)
+  cpu15 LP time   1.5%  rate 4.812e+08/s  (29% of best P)
+  share: P 73.9%  E 17.1%  LP 7.6%  lost(off-cpu/migrating) 1.4%  throughput vs all-on-best-P 86.8%
+  stints on P : 25, mean 449.7 ms, max 1986 ms
+  stints on E : 20, mean 112.7 ms, max 560 ms
+  stints on LP: 6, mean 192.4 ms, max 436 ms

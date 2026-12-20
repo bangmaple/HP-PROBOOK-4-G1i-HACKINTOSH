@@ -1,0 +1,14 @@
+  stints on E : 157, mean 8.8 ms, max 29 ms
+  stints on LP: 40, mean 7.8 ms, max 18 ms
+  core changes by class (gap = off-cpu incl. split chunk; buckets <0.1 / <0.5 / <2 / <10 / >=10 ms):
+    P ->P    471  mean gap 0.321 ms  [2 416 51 2 0]
+    P ->E    154  mean gap 0.444 ms  [0 120 32 2 0]
+    P ->LP    37  mean gap 1.111 ms  [0 7 29 1 0]
+    E ->P    153  mean gap 0.332 ms  [0 143 10 0 0]
+    E ->E     32  mean gap 0.552 ms  [0 19 13 0 0]
+    E ->LP     4  mean gap 0.962 ms  [0 0 4 0 0]
+    LP->P     37  mean gap 0.624 ms  [0 16 21 0 0]
+    LP->E      3  mean gap 0.911 ms  [0 1 2 0 0]
+    LP->LP     2  mean gap 1.818 ms  [0 0 1 1 0]
+  same-core stalls (chunk > 3x): 315, 174.2 ms total
+  idle P cores (per-second avg over the run): mean 3.85 of 6, min 2.64

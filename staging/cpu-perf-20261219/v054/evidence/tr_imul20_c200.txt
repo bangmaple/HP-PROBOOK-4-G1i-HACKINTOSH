@@ -1,0 +1,30 @@
+kernel=imul qos=def wall=20.0s chunk=200us migrations=804 split_chunks=804 total_rate=1.513e+09/s
+  cpu0  P  time  25.3%  rate 1.577e+09/s  (100% of best P)
+  cpu1  P  time   5.0%  rate 1.563e+09/s  (99% of best P)
+  cpu2  E  time   0.9%  rate 1.016e+09/s  (64% of best P)
+  cpu3  E  time   1.0%  rate 1.037e+09/s  (66% of best P)
+  cpu4  E  time   0.6%  rate 1.045e+09/s  (66% of best P)
+  cpu5  E  time   0.3%  rate 9.737e+08/s  (62% of best P)
+  cpu6  E  time   0.4%  rate 9.996e+08/s  (63% of best P)
+  cpu7  E  time   0.3%  rate 9.75e+08/s  (62% of best P)
+  cpu8  E  time   0.1%  rate 1.054e+09/s  (67% of best P)
+  cpu9  E  time   0.2%  rate 1.004e+09/s  (64% of best P)
+  cpu10 P  time  15.4%  rate 1.575e+09/s  (100% of best P)
+  cpu11 P  time  16.8%  rate 1.578e+09/s  (100% of best P)
+  cpu12 P  time  18.1%  rate 1.555e+09/s  (99% of best P)
+  cpu13 P  time  13.1%  rate 1.566e+09/s  (99% of best P)
+  cpu14 LP time   0.8%  rate 4.244e+08/s  (27% of best P)
+  cpu15 LP time   0.3%  rate 3.654e+08/s  (23% of best P)
+  share: P 93.6%  E 3.8%  LP 1.1%  lost(off-cpu/migrating) 1.5%  throughput vs all-on-best-P 95.9%
+  stints on P : 112, mean 167.0 ms, max 799 ms
+  stints on E : 87, mean 9.3 ms, max 24 ms
+  stints on LP: 33, mean 7.4 ms, max 20 ms
+  transitions (gap = off-cpu incl. split chunk; buckets <0.1 / <0.5 / <2 / <10 / >=10 ms):
+    P ->E     84  mean gap 0.484 ms  [0 71 12 1 0]
+    P ->LP    28  mean gap 1.119 ms  [0 2 23 3 0]
+    E ->P     82  mean gap 0.335 ms  [0 73 9 0 0]
+    E ->LP     5  mean gap 0.965 ms  [0 0 5 0 0]
+    LP->P     30  mean gap 0.636 ms  [0 13 16 1 0]
+    LP->E      3  mean gap 0.965 ms  [0 0 3 0 0]
+  same-core stalls (chunk > 3x): 252, 135.3 ms total
+  idle P cores (per-second avg over the run): mean 4.21 of 6, min 3.92

@@ -1,0 +1,98 @@
+From 6b7eeaaf4ccf03d2d9c59fbab220e7a02f498fa9 Mon Sep 17 00:00:00 2001
+From: bangmaple <9635615+bangmaple@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:08:21 +0700
+Subject: [PATCH] translator: accept empty inline assembly calls
+
+ANGLE-generated AIR contains void empty inline assembly with no operands or clobbers. Treat that form as a no-op while preserving refusals for executable assembly, memory clobbers, operands, results, and operand bundles.
+
+(picked from WTLNvidiaGfx 1d7517e8, translator/ paths only)
+---
+ translator/translator/src/native/parse.rs     | 25 +++++++++++++++
+ .../translator/src/native/tests/intrinsics.rs | 32 +++++++++++++++++++
+ 2 files changed, 57 insertions(+)
+
+diff --git a/translator/translator/src/native/parse.rs b/translator/translator/src/native/parse.rs
+index 1563195a..dd1bb1d7 100644
+--- a/translator/translator/src/native/parse.rs
++++ b/translator/translator/src/native/parse.rs
+@@ -563,12 +563,37 @@ pub(super) fn is_ignored_intrinsic(name: &str) -> bool {
+         || name.starts_with("llvm.usub.sat.")
+ }
+ 
++fn is_empty_inline_asm_call(line: &str) -> bool {
++    let line = super::lex::instruction_without_attachments(line).trim();
++    let Some(rest) = line.strip_prefix("call void asm ") else {
++        return false;
++    };
++    let mut rest = rest.trim_start();
++    rest = rest.strip_prefix("sideeffect ").unwrap_or(rest);
++    // Empty assembly with no operands or clobbers has no GPU operation to emit.
++    // Keep rejecting real assembly, including an empty memory-clobber barrier.
++    for token in ["\"\"", ",", "\"\"", "(", ")"] {
++        let Some(next) = rest.trim_start().strip_prefix(token) else {
++            return false;
++        };
++        rest = next;
++    }
++    let suffix = rest.trim();
++    suffix.is_empty()
++        || suffix.strip_prefix('#').is_some_and(|index| {
++            !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
++        })
++}
++
+ pub(super) fn is_ignored_call_line(line: &str) -> bool {
+     let line = line.trim();
+     let line = line.strip_prefix("tail ").unwrap_or(line);
+     if !line.starts_with("call ") {
+         return false;
+     }
++    if is_empty_inline_asm_call(line) {
++        return true;
++    }
+     if line.contains("@llvm.lifetime.") {
+         return true;
+     }
+diff --git a/translator/translator/src/native/tests/intrinsics.rs b/translator/translator/src/native/tests/intrinsics.rs
+index cacb5769..426f9e6e 100644
+--- a/translator/translator/src/native/tests/intrinsics.rs
++++ b/translator/translator/src/native/tests/intrinsics.rs
+@@ -829,6 +829,38 @@ declare i32 @llvm.agx2.cluster.num()
+     let _ = std::fs::remove_dir_all(tmp);
+ }
+ 
++#[test]
++fn native_empty_inline_asm_keeps_surrounding_instructions() {
++    for call in [
++        "call void asm \"\", \"\"()",
++        "tail call void asm sideeffect \"\", \"\"() #0, !srcloc !0",
++        "call void asm sideeffect \"\" , \"\" ( )",
++    ] {
++        let ll = format!(
++            "target triple = \"spirv-unknown-vulkan1.2\"\ndefine i32 @main(i32 %x) {{\nentry:\n  {call}\n  %next = add i32 %x, 1\n  ret i32 %next\n}}\nattributes #0 = {{ nounwind }}\n!0 = !{{i32 1}}\n"
++        );
++        let bytes = emit_vulkan_spirv(&ll).expect("empty assembly is a no-op");
++        let asm = disassemble(&bytes).expect("disassemble");
++        assert!(asm.contains("OpIAdd"), "{asm}");
++    }
++}
++
++#[test]
++fn native_nonempty_inline_asm_is_still_refused() {
++    for call in [
++        "call void asm sideeffect \"nop\", \"\"()",
++        "call void asm sideeffect \"\", \"~{memory}\"()",
++        "call void asm sideeffect \"\", \"r\"(i32 %x)",
++        "%result = call i32 asm sideeffect \"\", \"=r\"()",
++        "call void asm sideeffect \"\", \"\"() [ \"deopt\"(i32 %x) ]",
++    ] {
++        let ll = format!(
++            "target triple = \"spirv-unknown-vulkan1.2\"\ndefine void @main(i32 %x) {{\nentry:\n  {call}\n  ret void\n}}\n"
++        );
++        assert!(emit_vulkan_spirv(&ll).is_err(), "assembly must not be discarded: {call}");
++    }
++}
++
+ #[test]
+ fn native_void_air_call_is_emitted_for_lowering() {
+     let ll = r#"

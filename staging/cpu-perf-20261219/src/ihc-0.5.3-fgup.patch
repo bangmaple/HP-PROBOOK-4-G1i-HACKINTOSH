@@ -1,0 +1,106 @@
+--- /Users/bangmaple/hackintosh/src/kext-audit/IntelHybridCores/src/IntelHybridCores.cpp	2026-12-16 18:03:52
++++ src/IntelHybridCores.cpp	2026-12-19 19:02:34
+@@ -115,6 +115,12 @@
+ static bool gSmtAware = false;
+ static volatile int gSmtOn = 1;
+ static volatile int gTput = 0;   // throughput: bulk foreground spreads across all physical cores (P+E) before HT siblings
++// fgup (cpu-perf 2026-12-19): a foreground thread already running on an E / LP-E core is moved to an idle P core
++// (LP-E: also to an idle compute E) at its next context-switch check. choose_processor only steers at wakeup; the
++// dualq main run queue is shared, so any E / LP-E core that reschedules can take a waiting foreground thread, and it
++// then kept running there for 100-500 ms while P cores idled (measured: 1T load 52-80 % on P). sysctl debug.hc_fgup (root).
++static volatile int gFgUp = 1;
++static uint64_t gFgUpSt = 0;
+ 
+ // ---- power source auto-mode: batMode on battery, acMode on AC (IOPMPowerSource notification)
+ static volatile int gBatMode = 4, gAcMode = 2;
+@@ -276,9 +282,27 @@
+ 	}
+ 	return FunctionCast(ctHook, gCtOrg)(processor, priority, prev, reason);
+ }
++static bool anyIdle(uint64_t mask) {
++	for (uint64_t m = mask; m; m &= m - 1) {
++		void *p = gProcArray[__builtin_ctzll(m)];
++		if (p && fld<int>(p, kProcState) == 4) return true;   // PROCESSOR_IDLE
++	}
++	return false;
++}
++static bool fgUp(void *processor, void *thread) {   // foreground on E / LP-E: leave if a faster core is idle
++	if (!gFgUp || fld<int16_t>(thread, kSchedPriOff) >= kRtPri || hcClass(gQos(thread, kQosPolicy), gMode) != 2) return false;
++	const uint32_t id = fld<uint32_t>(processor, kCpuIdOff);
++	uint64_t up = (gSmtAware && gSmtOn) ? gPPrimMask : gPMask;   // an HT sibling of a busy P core is no upgrade
++	if (id < 64 && ((gLMask >> id) & 1)) up |= gCMask;
++	if (!anyIdle(up)) return false;
++	gFgUpSt++;
++	return true;
++}
+ static bool avHook(void *processor, void *thread, int reason) {   // sched_dualq_thread_avoid_processor
+ 	if (FunctionCast(avHook, gAvOrg)(processor, thread, reason)) return true;
+-	if (gMode < 2 || !isPCpu(processor) || fld<void *>(thread, kThBoundProc) == processor || !strictBg(thread)) return false;
++	if (gMode < 2 || fld<void *>(thread, kThBoundProc) == processor) return false;
++	if (!isPCpu(processor)) return fgUp(processor, thread);
++	if (!strictBg(thread)) return false;
+ 	if (gMode >= 4) { if (!boostAllow()) return false; gSt[7]++; return true; }
+ 	for (uint64_t m = gEMask; m; m &= m - 1) {   // modes 2/3: only when an E-core is idle
+ 		void *e = gProcArray[__builtin_ctzll(m)];
+@@ -401,6 +425,7 @@
+ 		for (int i = 0; i < 10; i++) gSt[i] = 0;
+ 		for (int i = 0; i < 3; i++) gSmtSt[i] = 0;
+ 		for (int i = 0; i < 3; i++) gLpSt[i] = 0;
++		gFgUpSt = 0;
+ 		for (int i = 0; i < 5; i++) gOcc[i] = 0;
+ 		if (secs && gOccTc && gState == 1) {
+ 			uint64_t end; clock_interval_to_deadline(secs, kSecondScale, &end);
+@@ -413,6 +438,8 @@
+ 	int len = snprintf(s, sizeof(s), "state %u%s%s%s mode %d%s P 0x%llx E 0x%llx LP 0x%llx lp %d off %s | bg E/P %llu/%llu | fg P/E %llu/%llu | utility E/P %llu/%llu | moved %llu | strict refused %llu swapped %llu boost %llu | smt prim %llu sec-free %llu sec-cont %llu",
+ 	         gState, gStrictOk ? " strict-ok" : "", gSmtAware ? (gSmtOn ? " smt" : " smt-off") : "", gTput ? " tput" : "",
+ 	         gMode, gPowerAuto ? " auto" : "", gPMask, gEMask, gLMask, gLp, gOffResolved || gStrictResolved ? "sig" : "tab", gSt[0], gSt[1], gSt[2], gSt[3], gSt[4], gSt[5], gSt[7], gSt[6], gSt[8], gSt[9], gSmtSt[0], gSmtSt[1], gSmtSt[2]);
++	if (len > 0 && (size_t)len < sizeof(s))
++		len += snprintf(s + len, sizeof(s) - (size_t)len, " | fgup %d moved %llu", gFgUp, gFgUpSt);
+ 	if (gLMask && len > 0 && (size_t)len < sizeof(s))
+ 		len += snprintf(s + len, sizeof(s) - (size_t)len, " | LP bg %llu fg %llu strict %llu", gLpSt[0], gLpSt[1], gLpSt[2]);
+ 	if (const uint64_t ns = gOcc[0]; ns && len > 0 && (size_t)len < sizeof(s)) {
+@@ -479,6 +506,12 @@
+ 	return e;
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, hc_lp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, lpSysctl, "I", "");
++static int fgUpSysctl SYSCTL_HANDLER_ARGS {   // root only
++	int v = gFgUp; const int e = sysctl_handle_int(oidp, &v, 0, req);
++	if (!e && req->newptr) { gFgUp = v ? 1 : 0; hcLog("fgup %d", gFgUp); }
++	return e;
++}
++SYSCTL_PROC(_debug, OID_AUTO, hc_fgup, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, fgUpSysctl, "I", "");
+ static IOService *gPwrSrc = nullptr;
+ static thread_call_t gPwrTc = nullptr;
+ static volatile int gLastAC = -1;
+@@ -955,6 +988,8 @@
+ 	gOccTc = thread_call_allocate(occTick, nullptr);
+ 	gMode = m;   // published last: every hook and global above is in place
+ 	gState = 1;
++	if (gStrictOk) sysctl_register_oid(&sysctl__debug_hc_fgup);   // fgup lives in the avoid hook
++	else gFgUp = 0;
+ 	if (gSmtAware) { sysctl_register_oid(&sysctl__debug_hc_smt); sysctl_register_oid(&sysctl__debug_hc_tput); }
+ 	hcLog("scheduler: hooked, mode %d%s%s", gMode, gStrictOk ? ", strict available" : "", gSmtAware ? ", SMT aware" : "");
+ }
+@@ -1030,7 +1065,7 @@
+ 	}
+ 	sysctl_register_oid(&sysctl__debug_hc_power);
+ 	if (checkKernelArgument("-hcpwrpoll")) gPwrPollAlways = true;
+-	hcLog("power poll: %s (0.5.2 kext-audit)", gPowerAuto || gPwrPollAlways ? "every 5 s" : "off (hcpower unset)");
++	hcLog("power poll: %s (0.5.3 cpu-perf fgup)", gPowerAuto || gPwrPollAlways ? "every 5 s" : "off (hcpower unset)");
+ 	if (gState == 1 && (gPwrTc = thread_call_allocate(pwrTick, nullptr)) && gPwrSrc) thread_call_enter(gPwrTc);
+ }
+ 
+--- /Users/bangmaple/hackintosh/src/kext-audit/IntelHybridCores/Info.plist	2026-12-16 18:03:59
++++ Info.plist	2026-12-19 19:02:19
+@@ -15,9 +15,9 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>0.5.2</string>
++	<string>0.5.3</string>
+ 	<key>CFBundleVersion</key>
+-	<string>0.5.2</string>
++	<string>0.5.3</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>io.github.rodgod-rr.IntelHybridCores</key>

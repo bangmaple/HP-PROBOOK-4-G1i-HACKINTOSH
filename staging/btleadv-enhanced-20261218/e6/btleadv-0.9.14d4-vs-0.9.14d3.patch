@@ -1,0 +1,230 @@
+--- a/BTLEAdvFixup/kern_start.cpp	2026-12-19 02:01:14
++++ BTLEAdvFixup/kern_start.cpp	2026-12-19 02:02:05
+@@ -50,7 +50,7 @@
+ static BTLEAdv::SwIrkTable swIrkTable {};
+ static uint32_t swIrkResolved {}, swIrkFalAdds {}, swIrkConnRewrites {};
+ // -btleadvhfpcodec: bluetoothd's UWBS (24 kHz AAC-ELD) controller gate returns true and bm3_usb uses USB Alt 1 for
+-// transparent SCO (0.9.14d3; 0.9.14d2: the WBS/mSBC gate stays stock, BTLEAdvHfp.hpp says why); Broadcom-only HFP VSCs (0xFC7E/0xFC1C) are answered here; transparent SCO is set up
++// transparent SCO (0.9.14d4 adds ioreg diagnostics only; 0.9.14d3; 0.9.14d2: the WBS/mSBC gate stays stock, BTLEAdvHfp.hpp says why); Broadcom-only HFP VSCs (0xFC7E/0xFC1C) are answered here; transparent SCO is set up
+ // as 2-EV3 with <= 13 ms latency, LE scanning pauses while it runs, and its isochronous IN data is re-framed into
+ // 60-byte packets (BTLEAdvHfp.hpp). debug.btleadv_hfp_lock=1 (root; kern. children are not KPI-exported) refuses SCO setup.
+ static bool patchHfpCodec {};
+@@ -1104,6 +1104,8 @@
+             bool swResolved = false, swConnRewrote = false, scoBufClamped = false, hfpAnswered = false, hfpSwallowed = false;
+             uint32_t swallowed = 0;
+             uint32_t scoHandleNote = ~0u;
++            uint32_t scoBufOrig = 0, scoLinkInterval = 0, scoLinkPktLen = 0;
++            bool scoLinkNote = false;
+             int irkAdd = -1, irkPriv = -1, irkRes = -1;
+             uint32_t irkRefused = 0, irkMissed = 0;
+             if (patchSwIrk) {
+@@ -1135,6 +1137,7 @@
+                     __atomic_store_n(&activeScoHandle, h, __ATOMIC_RELAXED);
+                     scoReframer.handle = h;   // lengthLock is held here
+                     scoHandleNote = h;
++                    scoLinkNote = BTLEAdv::syncConnParams(event, size, &scoLinkInterval, &scoLinkPktLen);
+                 }
+                 if (event[0] == BTLEAdv::kEvtSyncConnComplete && size >= 5 && event[2] != 0x00 &&
+                     __atomic_exchange_n(&scoScanPaused, false, __ATOMIC_RELAXED)) {
+@@ -1161,8 +1164,12 @@
+                     rewritten = BTLEAdv::answerForOp(event, owed);
+                     hfpAnswered = true;
+                 }
+-                if (!irkRewrote && !hfpAnswered)
++                if (!irkRewrote && !hfpAnswered) {
++                    const uint32_t orig = BTLEAdv::scoBufferNote(event, size);
+                     scoBufClamped = BTLEAdv::clampScoBufferSize(event, size);
++                    if (scoBufClamped)
++                        scoBufOrig = orig;
++                }
+                 if (!irkRewrote && !hfpAnswered && !scoBufClamped &&
+                     BTLEAdv::swallowInjectedComplete(event, size, BTLEAdv::kOpLeExtScanEnable, hfpInjectedScans)) {
+                     hfpSwallowed = true;
+@@ -1176,8 +1183,14 @@
+                 noteHook("BTLEAdvSwIrkResolved", bumpCounter(swIrkResolved));
+             if (swConnRewrote)
+                 noteHook("BTLEAdvSwIrkConnRewrites", bumpCounter(swIrkConnRewrites));
+-            if (scoBufClamped)
++            if (scoBufClamped) {
+                 noteHook("BTLEAdvHfpScoBufClamped", 60);
++                noteHook("BTLEAdvHfpScoBufOrig", scoBufOrig);   // controller's SCO length | count << 8
++            }
++            if (scoLinkNote) {
++                noteHook("BTLEAdvScoLinkInterval", scoLinkInterval);   // Tx_Interval | WeSCO << 8 | Air_Mode << 16
++                noteHook("BTLEAdvScoLinkPktLen", scoLinkPktLen);       // Rx_Packet_Length | Tx_Packet_Length << 16
++            }
+             if (hfpSwallowed)
+                 noteHook("BTLEAdvHfpInjectedSwallowed", swallowed);
+             if (scoHandleNote != ~0u)
+@@ -1305,13 +1318,58 @@
+     IOUSBHostIsochronousCompletion wrapped;
+ };
+ static uint32_t scoInPktsSeen {};
++// 0.9.14d4 diagnostics: isochronous frames the host controller reports as not transferred (missed service, too
++// late), per direction. A lost OUT frame cuts one of bm3_usb's 27-byte HCI SCO packets (3 frames at Alt 1), which the
++// controller can no longer frame; a lost IN frame drops bytes the re-framer must skip.
++static uint32_t scoInFrameErrs {}, scoOutFrameErrs {}, scoOutXfers {}, scoInLastErr {};
+ 
++static uint32_t isocFrameErrors(const IOUSBHostIsochronousFrame *frameList, uint32_t count, IOReturn *last) {
++    uint32_t errs = 0;
++    for (uint32_t i = 0; frameList && i < count; i++)
++        if (frameList[i].status != kIOReturnSuccess && frameList[i].status != kIOReturnUnderrun) {
++            ++errs;
++            *last = frameList[i].status;
++        }
++    return errs;
++}
++
++static void scoIsocWriteDone(void *owner, void *, IOReturn status, IOUSBHostIsochronousFrame *frameList) {
++    auto *ctx = static_cast<ScoIsocCompletion *>(owner);
++    const IOUSBHostIsochronousCompletion original = ctx->original;
++    const uint32_t frameListCount = ctx->frameListCount;
++    IOFree(ctx, sizeof(*ctx));
++    IOReturn last = kIOReturnSuccess;
++    const uint32_t errs = isocFrameErrors(frameList, frameListCount, &last);
++    const uint32_t xfers = bumpCounter(scoOutXfers);
++    const uint32_t total = errs ? __atomic_add_fetch(&scoOutFrameErrs, errs, __ATOMIC_RELAXED) : 0;
++    if (total && total == errs) {   // first error of the boot: publish at once
++        noteHook("BTLEAdvScoOutFrameErrs", total);
++        noteHook("BTLEAdvScoOutLastErr", uint32_t(last));
++    }
++    if ((xfers & 0x3f) == 1) {
++        noteHook("BTLEAdvScoOutXfers", xfers);
++        noteHook("BTLEAdvScoOutFrameErrs", __atomic_load_n(&scoOutFrameErrs, __ATOMIC_RELAXED));
++        if (errs)
++            noteHook("BTLEAdvScoOutLastErr", uint32_t(last));
++    }
++    if (original.action)
++        original.action(original.owner, original.parameter, status, frameList);
++}
++
+ static void scoIsocReadDone(void *owner, void *, IOReturn status, IOUSBHostIsochronousFrame *frameList) {
+     auto *ctx = static_cast<ScoIsocCompletion *>(owner);
+     const IOUSBHostIsochronousCompletion original = ctx->original;
+     IOMemoryDescriptor *buffer = ctx->buffer;
+     const uint32_t frameListCount = ctx->frameListCount;
+     IOFree(ctx, sizeof(*ctx));
++    IOReturn lastErr = kIOReturnSuccess;
++    if (const uint32_t errs = isocFrameErrors(frameList, frameListCount, &lastErr)) {
++        __atomic_store_n(&scoInLastErr, uint32_t(lastErr), __ATOMIC_RELAXED);
++        if (__atomic_add_fetch(&scoInFrameErrs, errs, __ATOMIC_RELAXED) == errs) {   // first error of the boot
++            noteHook("BTLEAdvScoInFrameErrs", errs);
++            noteHook("BTLEAdvScoInLastErr", uint32_t(lastErr));
++        }
++    }
+     // A hold this call took is the only one released here (as in rewriteCompletion, PR #61).
+     if ((status == kIOReturnSuccess || status == kIOReturnUnderrun) && frameList && buffer &&
+         buffer->prepare(kIODirectionInOut) == kIOReturnSuccess) {
+@@ -1353,6 +1411,8 @@
+             __atomic_store_n(&scoInPktsSeen, inPkts, __ATOMIC_RELAXED);
+             noteHook("BTLEAdvScoReframedIn", inPkts);
+             noteHook("BTLEAdvScoReframedOut", outPkts);
++            noteHook("BTLEAdvScoInFrameErrs", __atomic_load_n(&scoInFrameErrs, __ATOMIC_RELAXED));
++            noteHook("BTLEAdvScoInLastErr", __atomic_load_n(&scoInLastErr, __ATOMIC_RELAXED));
+         }
+     }
+     if (original.action)
+@@ -1381,6 +1441,21 @@
+                 return result;
+             }
+         }
++        if (that == __atomic_load_n(&scoOutPipe, __ATOMIC_RELAXED) && frameList && frameListCount && completion) {
++            // Counted only (scoIsocWriteDone); the data and the caller's completion are unchanged.
++            auto *ctx = static_cast<ScoIsocCompletion *>(IOMalloc(sizeof(ScoIsocCompletion)));
++            if (ctx) {
++                ctx->original = *completion;
++                ctx->buffer = nullptr;
++                ctx->frameListCount = frameListCount;
++                ctx->wrapped = {ctx, scoIsocWriteDone, nullptr};
++                const IOReturn result = FunctionCast(patched_pipe_isoc_io, orig_pipe_isoc_io)(
++                    that, dataBuffer, frameList, frameListCount, 0, &ctx->wrapped);
++                if (result != kIOReturnSuccess)
++                    IOFree(ctx, sizeof(*ctx));
++                return result;
++            }
++        }
+         firstFrameNumber = 0;
+     }
+     return FunctionCast(patched_pipe_isoc_io, orig_pipe_isoc_io)(that, dataBuffer, frameList, frameListCount,
+--- a/BTLEAdvFixup/BTLEAdvHfp.hpp	2026-12-19 02:01:14
++++ BTLEAdvFixup/BTLEAdvHfp.hpp	2026-12-19 02:01:25
+@@ -1,4 +1,4 @@
+-// -btleadvhfpcodec helpers (0.9.14d3). Kernel-free, so tests/btleadv_hfp.cpp can run them on the host.
++// -btleadvhfpcodec helpers (0.9.14d4). Kernel-free, so tests/btleadv_hfp.cpp can run them on the host.
+ // Ported from mor3a/ForbiddenItlwmEnhanced 88c6b8c (GPL-3.0, like this project); behaviour kept, factored out of
+ // kern_start.cpp. Changes from the fork: the re-framer runs only for transparent (mSBC/UWBS) links, so CVSD audio is
+ // never touched; a VSC answer that could not be sent is taken back off the queue.
+@@ -107,6 +107,27 @@
+     return true;
+ }
+ 
++// 0.9.14d4 diagnostics (ioreg only, nothing rewritten).
++// The controller's own SCO buffer as Read Buffer Size reports it, before the clamp: length | count << 8. 0 if the
++// event is not a successful Read Buffer Size Command Complete.
++inline uint32_t scoBufferNote(const uint8_t *event, size_t size) {
++    if (size < 13 || event[0] != kEvtCmdComplete || event[3] != uint8_t(kOpReadBufferSize & 0xff) ||
++        event[4] != uint8_t(kOpReadBufferSize >> 8) || event[5] != 0x00)
++        return 0;
++    return uint32_t(event[8]) | uint32_t(event[11] | event[12] << 8) << 8;
++}
++
++// The eSCO link the controller negotiated (successful Synchronous Connection Complete, 17 parameter bytes):
++// *interval = Transmission_Interval (slots) | Retransmission_Window << 8 | Air_Mode << 16,
++// *pktLen = Rx_Packet_Length | Tx_Packet_Length << 16. The BD_ADDR is skipped.
++inline bool syncConnParams(const uint8_t *event, size_t size, uint32_t *interval, uint32_t *pktLen) {
++    if (size < 19 || event[0] != kEvtSyncConnComplete || event[1] < 17 || event[2] != 0x00)
++        return false;
++    *interval = uint32_t(event[12]) | uint32_t(event[13]) << 8 | uint32_t(event[18]) << 16;
++    *pktLen = uint32_t(event[14] | event[15] << 8) | uint32_t(event[16] | event[17] << 8) << 16;
++    return true;
++}
++
+ // Opcodes answered from here, oldest first. Each one went out as a 0x1001 marker whose Command Complete is rewritten.
+ struct OpQueue {
+     uint16_t ops[8] {};
+--- a/tests/btleadv_hfp.cpp	2026-12-19 02:01:14
++++ tests/btleadv_hfp.cpp	2026-12-19 02:02:22
+@@ -63,9 +63,24 @@
+     uint8_t other[6] = {0x0e, 4, 1, 0x28, 0x04, 0x00};
+     assert(!swallowInjectedComplete(other, 6, kOpLeExtScanEnable, pending) && pending == 1);
+     uint8_t rbs[14] = {0x0e, 0x0b, 1, 0x05, 0x10, 0x00, 0xfd, 0x03, 0x60, 0x08, 0x00, 0x08, 0x00};
++    assert(scoBufferNote(rbs, 14) == (0x60u | 8u << 8));   // read before the clamp, as kern_start does
+     assert(clampScoBufferSize(rbs, 14) && rbs[8] == 60 && !clampScoBufferSize(rbs, 14));
++    assert(scoBufferNote(rbs, 12) == 0 && scoBufferNote(cc2, 6) == 0);
++    rbs[5] = 0x01;
++    assert(scoBufferNote(rbs, 14) == 0);   // failed Read Buffer Size
+ }
+ 
++static void testSyncConnParams() {
++    // Synchronous Connection Complete: status 0, handle 0x101, BD_ADDR, eSCO, Tx_Interval 12, WeSCO 2,
++    // Rx/Tx length 60, air mode 3 (transparent).
++    uint8_t e[19] = {0x2c, 17, 0x00, 0x01, 0x01, 1, 2, 3, 4, 5, 6, 0x02, 12, 2, 60, 0, 60, 0, 0x03};
++    uint32_t iv = 0, pl = 0;
++    assert(syncConnParams(e, 19, &iv, &pl) && iv == (12u | 2u << 8 | 3u << 16) && pl == (60u | 60u << 16));
++    assert(!syncConnParams(e, 18, &iv, &pl));
++    e[2] = 0x0d;
++    assert(!syncConnParams(e, 19, &iv, &pl));   // failed setup
++}
++
+ static void testReframer() {
+     // Five 60-byte frames (sequence byte k+5, length byte 30), carried in HCI SCO packets of 96-byte payload.
+     std::vector<uint8_t> frames;
+@@ -206,6 +221,7 @@
+     testSwIrkVector();
+     testSetupSync();
+     testAnswers();
++    testSyncConnParams();
+     testReframer();
+     testHangup();
+     if (argc > 1) testBluetoothd(argv[1]);
+--- a/tools/build_btleadv.py	2026-12-19 02:01:14
++++ tools/build_btleadv.py	2026-12-19 02:01:25
+@@ -6,7 +6,7 @@
+ import argparse,hashlib,os,plistlib,re,subprocess
+ from pathlib import Path
+ ROOT=Path(__file__).resolve().parents[1]
+-NAME='BTLEAdvFixup';VERSION='0.9.14d3';IDENT='com.retropineaple.'+NAME
++NAME='BTLEAdvFixup';VERSION='0.9.14d4';IDENT='com.retropineaple.'+NAME
+ def run(c): subprocess.run([str(x) for x in c],check=True)
+ def main():
+     p=argparse.ArgumentParser();p.add_argument('--out',type=Path,required=True)

@@ -1,0 +1,15 @@
+de5c1b1cdb5490adac1ac492b8e0865945de4082b6d438be0cf67e296ab473fd  ForbiddenItlwm.kext/Contents/MacOS/ForbiddenItlwm
+c63c2bef16cab20fcffb85455fe6f196a17178bc9f5fbd87557f3a6c686eb9db  ForbiddenItlwm.kext/Contents/Info.plist
+cc0f89ca52c71e6191aa6f7ea6f6fb2e29cd01a98e798a0c9987bc94bc88ef69  install.sh
+664ef04cdf78bef51d548ae349fb1d2561c679f80f63363cdd8caa42aa1875a7  rollback.sh
+491ea3a10045605eda3c8779f87a5fb8113b67a8bf2f6e4c9799cf0faaced161  btcoex3b-vs-btcoex2.patch
+eb299aec37ccf395400a261b170c55fe41accd25526e2e30fa8334062614d05f  btcoex3b-vs-btcoex3.patch
+4066e11e4e826913b4d728658b7f1646146208b83f5c05dbed77fe2b08fe44d1  patches/0001-HP-ProBook-4-G1i-AWDL-AirDrop-and-Wi-Fi-performance-.patch
+24dcfdf6ba3034b13a4bca3eb8e9e882db13efe3f1489d4302bef3e0207b5252  patches/0002-HP-ProBook-4-G1i-Bluetooth-coexistence-and-2.4-5-GHz.patch
+193625370ff8c572d1416828b9f7319e9341f044b952011559fc0988410e53d4  patches/0003-HP-ProBook-4-G1i-refuse-join-roam-candidates-whose-t.patch
+d564770efd5286da4c4adedfc7828c4b518bf6c4c55ab982c2ce5306f51a5b3f  patches/0004-BTLEAdvFixup-0.9.14d3-HP-ProBook-4-G1i-opt-in-wide-b.patch
+c87f522d26a2184c1c2643b19332811926c5f4eec02f049e45e1fdfa0ef824a8  patches/0005-Docs-HP-PROBOOK.md-for-the-HP-ProBook-4-G1i-branch.patch
+c2004bd28f3ca5c1ee7f1a9bb7b3e9b85128679d5bce00ea476bdbad532e0023  patches/0006-BTLEAdvFixup-keep-upstream-s-version-our-0.9.14d3-d4.patch
+2cc4a758c06ed43402bc1c18879b8b34dc3d175ad5c9d1126d298c1452b69735  patches/0007-btcoex3-0.7.1-build-fixes-after-rebase-onto-upstream.patch
+795696b5eb4aff56b67afa42b63e1c60187da1d020d206c78ed9f24efe996de8  patches/0008-btcoex3b-BZ-fragmented-PNVM-table.patch
+c4082057b5664cb52a97cac685ec9ca8a14331e9d2a3e5f649800c27bbec9f78  upstream-44.txt

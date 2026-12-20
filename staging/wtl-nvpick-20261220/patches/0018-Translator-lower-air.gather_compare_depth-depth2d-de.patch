@@ -1,0 +1,588 @@
+From d4d9c8784c68e81ca4eb82ecfbbbea190b5e879b Mon Sep 17 00:00:00 2001
+From: bangmaple <9635615+bangmaple@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:08:20 +0700
+Subject: [PATCH] Translator: lower air.gather_compare_depth
+ (depth2d/depth2d_array/depthcube gather_compare)
+
+Civilization VI's model, fire, leader and terrain fragment shaders filter shadows with
+depth2d::gather_compare(sampler, coord, reference, offset) and were all refused with
+"unrecognized AIR intrinsic family: air.gather_compare_depth_2d.f32".
+
+Operands: texture, sampler, coordinate-space flag, coord, [layer,] reference, then on the 2D
+forms i1 + <2 x i32> offset (+ trailing i32). The four results keep the gather footprint order,
+which Metal and Vulkan share (x=(u0,v1) y=(u1,v1) z=(u1,v0) w=(u0,v0)), so no swizzle.
+- runtime sampler: OpImageDrefGather (the Vulkan sampler carries the compare function); a
+  constant non-zero offset becomes ConstOffset, a dynamic one is folded into the coordinate
+  like the plain gather does; arrayed forms append the layer to the coordinate.
+- sampler state known to the translator (constexpr or runtime-specialised samplers, compared
+  in the shader as air.sample_compare_depth does): the plain gather of component 0 (incl. the
+  pixel-coordinate footprint path) compared lane by lane, reference OP texel -> 1.0 / 0.0.
+
+Tests: integration test gather_compare_depth (fixture reduced from Civ VI, first attempt, four
+ConstOffset taps, spirv-val), five native unit tests (2D, 2D array, cube, known normalized and
+known pixel samplers).
+
+(cherry picked from commit 5ca4511e903c5a4303d41db7c1b52c767ce361c5)
+(cherry picked from commit af426fa35517015ff53ae52beb405a894fba9afb)
+(cherry picked from commit 6ea488d0d106da2bd2bb7b48ffd9b37d82cdc38d)
+
+(picked from WTLNvidiaGfx 311b5f14, translator/ paths only)
+---
+ translator/translator/src/air_intrinsics.rs   |   2 +
+ .../src/native/emitter/functions.rs           |   1 +
+ .../translator/src/native/tests/textures.rs   | 161 ++++++++++++++
+ .../src/passes/air_calls/images/gather.rs     | 208 ++++++++++++++++++
+ .../src/passes/air_calls/images/resolve.rs    |   3 +
+ .../src/passes/air_calls/integer_simd.rs      |   3 +
+ .../civ6/gather_compare_depth_2d_offsets.ll   |  44 ++++
+ .../translator/tests/gather_compare_depth.rs  |  39 ++++
+ 8 files changed, 461 insertions(+)
+ create mode 100644 translator/translator/tests/fixtures/civ6/gather_compare_depth_2d_offsets.ll
+ create mode 100644 translator/translator/tests/gather_compare_depth.rs
+
+diff --git a/translator/translator/src/air_intrinsics.rs b/translator/translator/src/air_intrinsics.rs
+index e750eeea..51584ad5 100644
+--- a/translator/translator/src/air_intrinsics.rs
++++ b/translator/translator/src/air_intrinsics.rs
+@@ -360,6 +360,7 @@ pub(crate) fn air_image_intrinsic(name: &str) -> bool {
+                 "air.sample_compare_depth",
+                 "air.gather_texture",
+                 "air.gather_depth",
++                "air.gather_compare_depth",
+                 "air.read_texture",
+                 "air.read_depth",
+                 "air.write_texture",
+@@ -801,6 +802,7 @@ mod tests {
+     fn image_handle_families_are_classified_by_the_shared_abi_predicate() {
+         assert!(air_image_intrinsic("air.write_texture_2d.i16.v4f32"));
+         assert!(air_image_intrinsic("air.sample_compare_depth_2d.f32"));
++        assert!(air_image_intrinsic("air.gather_compare_depth_2d.f32"));
+         assert!(air_image_intrinsic(
+             "air.calculate_unclamped_lod_texture_2d"
+         ));
+diff --git a/translator/translator/src/native/emitter/functions.rs b/translator/translator/src/native/emitter/functions.rs
+index ea75a498..caed51c7 100644
+--- a/translator/translator/src/native/emitter/functions.rs
++++ b/translator/translator/src/native/emitter/functions.rs
+@@ -205,6 +205,7 @@ pub(in crate::native::emitter) fn is_air_texture_operation(callee: &str) -> bool
+         || callee.starts_with("air.sample_compare_depth")
+         || callee.starts_with("air.gather_texture")
+         || callee.starts_with("air.gather_depth")
++        || callee.starts_with("air.gather_compare_depth")
+         || callee.starts_with("air.read_texture")
+         || callee.starts_with("air.read_depth")
+         || callee.starts_with("air.write_texture")
+diff --git a/translator/translator/src/native/tests/textures.rs b/translator/translator/src/native/tests/textures.rs
+index d3bd48bd..43e38ba1 100644
+--- a/translator/translator/src/native/tests/textures.rs
++++ b/translator/translator/src/native/tests/textures.rs
+@@ -4090,6 +4090,167 @@ fn native_gather_depth_2d_array_pixel_sampler_reconstructs_the_footprint() {
+     assert!(!asm.contains("OpFunctionCall"), "{asm}");
+ }
+ 
++/// `args` = the operands after the coordinate-space flag, `decl` = their types.
++fn gather_compare_ll(intrinsic: &str, depth_type: &str, args: &str, decl: &str) -> String {
++    format!(
++        r#"
++target triple = "spirv-unknown-vulkan1.2"
++define void @k(ptr addrspace(1) %depth, ptr addrspace(2) %sampler, ptr addrspace(1) %out) {{
++entry:
++  %gather = tail call {{ <4 x float>, i8 }} @{intrinsic}(ptr addrspace(1) %depth, ptr addrspace(2) %sampler, i32 1, {args})
++  %values = extractvalue {{ <4 x float>, i8 }} %gather, 0
++  store <4 x float> %values, ptr addrspace(1) %out, align 16
++  ret void
++}}
++
++declare {{ <4 x float>, i8 }} @{intrinsic}(ptr addrspace(1), ptr addrspace(2), i32, {decl})
++
++!air.kernel = !{{!0}}
++!0 = !{{ptr @k, !1, !2}}
++!1 = !{{}}
++!2 = !{{!3, !4, !5}}
++!3 = !{{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"{depth_type}<float, sample>"}}
++!4 = !{{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1}}
++!5 = !{{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4*"}}
++"#
++    )
++}
++
++fn gather_compare_spv(
++    ll: &str,
++    label: &str,
++    state: Option<crate::reflect::RuntimeSamplerState>,
++) -> (Vec<u8>, String) {
++    let tmp = std::env::temp_dir().join(format!(
++        "metal2vulkan_gather_compare_{label}_{}",
++        std::process::id()
++    ));
++    let _ = std::fs::create_dir_all(&tmp);
++    let mut options = passes::TransformOptions::default();
++    if let Some(state) = state {
++        options = options.with_runtime_sampler(0, state).unwrap();
++    }
++    let spv = crate::translate_sanitized_native_with_options(ll, Stage::Kernel, &tmp, options)
++        .expect("translate gather_compare");
++    let asm = disassemble(&spv).expect("disassemble gather_compare");
++    tools::spirv_val_bytes(&spv, &tmp).expect("gather_compare spirv-val");
++    (spv, asm)
++}
++
++#[test]
++fn native_gather_compare_depth_2d_runtime_sampler_is_a_dref_gather() {
++    let ll = gather_compare_ll(
++        "air.gather_compare_depth_2d.f32",
++        "depth2d",
++        "<2 x float> <float 5.000000e-01, float 2.500000e-01>, float 5.000000e-01, i1 true, <2 x i32> <i32 1, i32 -1>, i32 0",
++        "<2 x float>, float, i1, <2 x i32>, i32",
++    );
++    let (_, asm) = gather_compare_spv(&ll, "2d", None);
++    assert_eq!(asm.matches("OpImageDrefGather").count(), 1, "{asm}");
++    assert!(asm.contains("ConstOffset"), "{asm}");
++    assert!(!asm.contains("OpFunctionCall"), "{asm}");
++}
++
++#[test]
++fn native_gather_compare_depth_2d_array_runtime_sampler_gathers_the_layer() {
++    let ll = gather_compare_ll(
++        "air.gather_compare_depth_2d_array.f32",
++        "depth2d_array",
++        "<2 x float> <float 5.000000e-01, float 2.500000e-01>, i32 3, float 5.000000e-01, i1 true, <2 x i32> zeroinitializer, i32 0",
++        "<2 x float>, i32, float, i1, <2 x i32>, i32",
++    );
++    let (spv, asm) = gather_compare_spv(&ll, "2d_array", None);
++    assert_eq!(asm.matches("OpImageDrefGather").count(), 1, "{asm}");
++    assert!(!asm.contains("ConstOffset"), "a zero offset is dropped:\n{asm}");
++    // The coordinate carries the layer as a third float lane.
++    let module = load_bytes(&spv).expect("load spv");
++    let gather = module
++        .functions
++        .iter()
++        .flat_map(|func| &func.blocks)
++        .flat_map(|block| &block.instructions)
++        .find(|inst| inst.class.opcode == Op::ImageDrefGather)
++        .expect("dref gather");
++    let Some(crate::spirv_module::Operand::IdRef(coord)) = gather.operands.get(1) else {
++        panic!("dref gather coordinate:\n{asm}");
++    };
++    let coord_ty = module
++        .functions
++        .iter()
++        .flat_map(|func| &func.blocks)
++        .flat_map(|block| &block.instructions)
++        .find(|inst| inst.result_id == Some(*coord))
++        .and_then(|inst| inst.result_type)
++        .expect("coordinate type");
++    let vec3 = module
++        .types_global_values
++        .iter()
++        .find(|inst| inst.result_id == Some(coord_ty))
++        .expect("coordinate type definition");
++    assert_eq!(vec3.class.opcode, Op::TypeVector, "{asm}");
++    assert_eq!(
++        vec3.operands.get(1),
++        Some(&crate::spirv_module::Operand::LiteralBit32(3)),
++        "{asm}"
++    );
++}
++
++#[test]
++fn native_gather_compare_depth_cube_runtime_sampler_is_a_dref_gather() {
++    let ll = gather_compare_ll(
++        "air.gather_compare_depth_cube.f32",
++        "depthcube",
++        "<3 x float> <float 1.000000e+00, float 2.500000e-01, float -5.000000e-01>, float 5.000000e-01, i32 0",
++        "<3 x float>, float, i32",
++    );
++    let (_, asm) = gather_compare_spv(&ll, "cube", None);
++    assert_eq!(asm.matches("OpImageDrefGather").count(), 1, "{asm}");
++    assert!(!asm.contains("ConstOffset"), "{asm}");
++}
++
++#[test]
++fn native_gather_compare_depth_2d_known_normalized_sampler_compares_each_lane() {
++    let ll = gather_compare_ll(
++        "air.gather_compare_depth_2d.f32",
++        "depth2d",
++        "<2 x float> <float 5.000000e-01, float 2.500000e-01>, float 5.000000e-01, i1 true, <2 x i32> <i32 -1, i32 1>, i32 0",
++        "<2 x float>, float, i1, <2 x i32>, i32",
++    );
++    let mut state = runtime_sampler_state(
++        crate::reflect::SamplerCoordinates::Normalized,
++        crate::reflect::SamplerFilter::Linear,
++        crate::reflect::SamplerAddressMode::ClampToEdge,
++    );
++    state.compare_function = crate::reflect::SamplerCompareFunction::LessEqual;
++    let (_, asm) = gather_compare_spv(&ll, "normalized", Some(state));
++    assert!(!asm.contains("OpImageDrefGather"), "{asm}");
++    assert_eq!(asm.matches("OpImageGather").count(), 1, "{asm}");
++    assert!(asm.contains("ConstOffset"), "{asm}");
++    assert!(asm.contains("OpFOrdLessThanEqual"), "{asm}");
++    assert!(asm.contains("OpSelect"), "{asm}");
++}
++
++#[test]
++fn native_gather_compare_depth_2d_known_pixel_sampler_fetches_the_footprint_then_compares() {
++    let ll = gather_compare_ll(
++        "air.gather_compare_depth_2d.f32",
++        "depth2d",
++        "<2 x float> <float 2.500000e+00, float 1.500000e+00>, float 5.000000e-01, i1 true, <2 x i32> zeroinitializer, i32 0",
++        "<2 x float>, float, i1, <2 x i32>, i32",
++    );
++    let mut state = runtime_sampler_state(
++        crate::reflect::SamplerCoordinates::Pixel,
++        crate::reflect::SamplerFilter::Nearest,
++        crate::reflect::SamplerAddressMode::ClampToZero,
++    );
++    state.compare_function = crate::reflect::SamplerCompareFunction::Greater;
++    let (spv, asm) = gather_compare_spv(&ll, "pixel", Some(state));
++    let module = load_bytes(&spv).expect("load spv");
++    assert_eq!(image_fetch_count(&module), 4, "{asm}");
++    assert!(!asm.contains("OpImageDrefGather"), "{asm}");
++    assert!(asm.contains("OpFOrdGreaterThan"), "{asm}");
++}
++
+ fn image_fetch_count(module: &crate::spirv_module::Module) -> usize {
+     module
+         .functions
+diff --git a/translator/translator/src/passes/air_calls/images/gather.rs b/translator/translator/src/passes/air_calls/images/gather.rs
+index 6a6ffda0..ec5531f9 100644
+--- a/translator/translator/src/passes/air_calls/images/gather.rs
++++ b/translator/translator/src/passes/air_calls/images/gather.rs
+@@ -85,6 +85,214 @@ pub(in crate::passes) fn lower_gather_depth(
+     )
+ }
+ 
++/// `air.gather_compare_depth_{2d,2d_array,cube,cube_array}.f32`: Metal's `depth*::gather_compare(sampler, coord,
++/// [array,] compare_value[, offset])`. Operands: texture, sampler, coordinate-space flag, coord, [layer,] reference,
++/// then for the 2D forms `i1` + `<2 x i32>` offset (+ a trailing `i32`). The result is the four compare results in
++/// the gather footprint order, which is the same in Metal and Vulkan (x = (u0,v1), y = (u1,v1), z = (u1,v0),
++/// w = (u0,v0)), so no swizzle. With a runtime sampler (its compare function comes with the Vulkan sampler) it is
++/// `OpImageDrefGather`; with a sampler whose state the translator knows (constexpr samplers, compared in the shader as
++/// `air.sample_compare_depth` does) the plain gather of component 0 is compared lane by lane.
++pub(in crate::passes) fn lower_gather_compare_depth(
++    ctx: &mut Ctx,
++    name: &str,
++    res: Option<Word>,
++    rty: Option<Word>,
++    args: &[Word],
++    _v4: Word,
++) -> Result<Vec<Instruction>, String> {
++    let (res, rty) = match (res, rty) {
++        (Some(r), Some(t)) => (r, t),
++        _ => return Err("air.gather_compare_depth has no result".into()),
++    };
++    if args.len() < 5 {
++        return Err("air.gather_compare_depth missing texture/sampler/coord/reference".into());
++    }
++    let samp = args[1];
++    let mut img = resolve_image_value(ctx, args[0]);
++    if texture_operand_is_absent(ctx, img) {
++        if let Some(sampled_img) =
++            recovered_image_for_private_operand(ctx, img, name, ImageOperandUse::Sampled)
++        {
++            img = sampled_img;
++        } else {
++            return lower_null_texture_result(ctx, res, rty);
++        }
++    }
++    let mut out = vec![];
++    img = load_image_if_pointer(ctx, img, &mut out);
++    let (name_dim, name_arrayed) =
++        intrinsic_texture_shape(name).ok_or("air.gather_compare_depth has no texture shape")?;
++    let (_, _, fallback_comp) = image_shape_or_recorded(ctx, img);
++    let (img_ty, dim, arrayed, comp) =
++        sampled_operand_image_info(ctx, img, name_dim, name_arrayed, fallback_comp);
++    if comp != crate::passes::ImageComp::Float {
++        return Err("air.gather_compare_depth on non-float texture".into());
++    }
++    let spatial = match dim {
++        Dim::Dim2D => 2,
++        Dim::DimCube => 3,
++        _ => return Err(format!("air.gather_compare_depth does not support {dim:?} textures")),
++    };
++    let coord = args[3];
++    let (layer, ref_index) = if name_arrayed {
++        (Some(*args.get(4).ok_or("air.gather_compare_depth array form missing layer")?), 5)
++    } else {
++        (None, 4)
++    };
++    let reference = *args
++        .get(ref_index)
++        .ok_or("air.gather_compare_depth missing reference")?;
++    // Offsets exist on the 2D forms only: `i1` then the `<2 x i32>` offset after the reference.
++    let offset = if dim == Dim::Dim2D {
++        args.get(ref_index + 2).copied()
++    } else {
++        None
++    };
++
++    let sampler_state = ctx.sampler_states.get(&samp).copied();
++    if let Some(state) = sampler_state {
++        use crate::reflect::SamplerCompareFunction as Cmp;
++        if state.compare_function == Cmp::None {
++            return Err(
++                "air.gather_compare_depth requires a sampler with comparison enabled".into(),
++            );
++        }
++        if dim != Dim::Dim2D {
++            return Err(
++                "air.gather_compare_depth with a known sampler state supports 2D textures only"
++                    .into(),
++            );
++        }
++        // Gather the raw depths (component 0), then compare each lane: reference OP texel.
++        let v4f = ctx.ty_vecf(4);
++        let depths = ctx.module.fresh_id();
++        let component = ctx.const_uint(0);
++        let zero_offset = const_sint_vec(ctx, &[0, 0]);
++        out.extend(lower_gather_2d(
++            ctx,
++            depths,
++            v4f,
++            img,
++            dim,
++            arrayed,
++            samp,
++            coord,
++            layer,
++            offset.unwrap_or(zero_offset),
++            component,
++            v4f,
++        )?);
++        let bool4 = ctx.ty_vec_bool(4);
++        let one = ctx.const_float(1.0);
++        let zero = ctx.const_float(0.0);
++        let splat = |ctx: &mut Ctx, out: &mut Vec<Instruction>, value: Word, ty: Word| {
++            let id = ctx.module.fresh_id();
++            out.push(Instruction::new(
++                Op::CompositeConstruct,
++                Some(ty),
++                Some(id),
++                vec![Operand::IdRef(value); 4],
++            ));
++            id
++        };
++        let passed = match state.compare_function {
++            Cmp::None | Cmp::Never => {
++                let bool_ty = ctx.ty_bool();
++                let f = ctx.const_bool_of(bool_ty, false);
++                splat(ctx, &mut out, f, bool4)
++            }
++            Cmp::Always => {
++                let bool_ty = ctx.ty_bool();
++                let t = ctx.const_bool_of(bool_ty, true);
++                splat(ctx, &mut out, t, bool4)
++            }
++            compare => {
++                let opcode = match compare {
++                    Cmp::Less => Op::FOrdLessThan,
++                    Cmp::LessEqual => Op::FOrdLessThanEqual,
++                    Cmp::Greater => Op::FOrdGreaterThan,
++                    Cmp::GreaterEqual => Op::FOrdGreaterThanEqual,
++                    Cmp::Equal => Op::FOrdEqual,
++                    Cmp::NotEqual => Op::FOrdNotEqual,
++                    Cmp::None | Cmp::Always | Cmp::Never => unreachable!(),
++                };
++                let refs = splat(ctx, &mut out, reference, v4f);
++                let passed = ctx.module.fresh_id();
++                out.push(Instruction::new(
++                    opcode,
++                    Some(bool4),
++                    Some(passed),
++                    vec![Operand::IdRef(refs), Operand::IdRef(depths)],
++                ));
++                passed
++            }
++        };
++        let ones = splat(ctx, &mut out, one, v4f);
++        let zeros = splat(ctx, &mut out, zero, v4f);
++        let color = ctx.module.fresh_id();
++        out.push(Instruction::new(
++            Op::Select,
++            Some(v4f),
++            Some(color),
++            vec![
++                Operand::IdRef(passed),
++                Operand::IdRef(ones),
++                Operand::IdRef(zeros),
++            ],
++        ));
++        return finish_sample_result(ctx, res, rty, color, v4f, out);
++    }
++
++    let si_ty = ctx.ty_sampled_image(img_ty);
++    let samp = valid_sampler_value(ctx, samp, &mut out)?;
++    let si = ctx.module.fresh_id();
++    out.push(Instruction::new(
++        Op::SampledImage,
++        Some(si_ty),
++        Some(si),
++        vec![Operand::IdRef(img), Operand::IdRef(samp)],
++    ));
++    let mut coord_for_gather = match layer {
++        Some(layer) => build_arrayed_sample_coord(ctx, spatial, coord, layer, &mut out)?,
++        None => coord,
++    };
++    let mut const_offset = None;
++    if let Some(offset) = offset {
++        let (constant, dynamic) = gather_const_or_dynamic_offset(ctx, offset)?;
++        const_offset = constant.filter(|offset| *offset != [0, 0]);
++        if let Some(offset) = dynamic {
++            coord_for_gather = apply_dynamic_sample_offset(
++                ctx,
++                img,
++                arrayed,
++                coord_for_gather,
++                offset,
++                2,
++                &mut out,
++            )?;
++        }
++    }
++    let v4f = ctx.ty_vecf(4);
++    let color = ctx.module.fresh_id();
++    let mut ops = vec![
++        Operand::IdRef(si),
++        Operand::IdRef(coord_for_gather),
++        Operand::IdRef(reference),
++    ];
++    if let Some(offset) = const_offset {
++        let offset_id = const_sint_vec(ctx, &offset);
++        ops.push(Operand::ImageOperands(spirv::ImageOperands::CONST_OFFSET));
++        ops.push(Operand::IdRef(offset_id));
++    }
++    out.push(Instruction::new(
++        Op::ImageDrefGather,
++        Some(v4f),
++        Some(color),
++        ops,
++    ));
++    finish_sample_result(ctx, res, rty, color, v4f, out)
++}
++
+ #[allow(clippy::too_many_arguments)]
+ pub(in crate::passes) fn lower_gather_2d(
+     ctx: &mut Ctx,
+diff --git a/translator/translator/src/passes/air_calls/images/resolve.rs b/translator/translator/src/passes/air_calls/images/resolve.rs
+index 7db5a1dc..b17ae32e 100644
+--- a/translator/translator/src/passes/air_calls/images/resolve.rs
++++ b/translator/translator/src/passes/air_calls/images/resolve.rs
+@@ -765,6 +765,9 @@ mod tests {
+             ("air.gather_texture_2d.v4f32", (Dim::Dim2D, false)),
+             ("air.gather_texture_2d_array.v4f32", (Dim::Dim2D, true)),
+             ("air.gather_depth_2d.v4f32", (Dim::Dim2D, false)),
++            ("air.gather_compare_depth_2d.f32", (Dim::Dim2D, false)),
++            ("air.gather_compare_depth_2d_array.f32", (Dim::Dim2D, true)),
++            ("air.gather_compare_depth_cube.f32", (Dim::DimCube, false)),
+             ("air.read_texture_2d.v4f32", (Dim::Dim2D, false)),
+             ("air.read_texture_2d_array.v4f32", (Dim::Dim2D, true)),
+             ("air.read_texture_2d_ms.v4f32", (Dim::Dim2D, false)),
+diff --git a/translator/translator/src/passes/air_calls/integer_simd.rs b/translator/translator/src/passes/air_calls/integer_simd.rs
+index f9a2ac63..1d746da0 100644
+--- a/translator/translator/src/passes/air_calls/integer_simd.rs
++++ b/translator/translator/src/passes/air_calls/integer_simd.rs
+@@ -1476,6 +1476,9 @@ pub(in crate::passes) fn lower_one(
+     if name.starts_with("air.gather_depth") {
+         return lower_gather_depth(ctx, name, res, rty, args, v4);
+     }
++    if name.starts_with("air.gather_compare_depth") {
++        return lower_gather_compare_depth(ctx, name, res, rty, args, v4);
++    }
+     if name.starts_with("air.sample_compare_depth") {
+         return lower_sample_compare_depth(ctx, name, res, rty, args, v4);
+     }
+diff --git a/translator/translator/tests/fixtures/civ6/gather_compare_depth_2d_offsets.ll b/translator/translator/tests/fixtures/civ6/gather_compare_depth_2d_offsets.ll
+new file mode 100644
+index 00000000..c138750c
+--- /dev/null
++++ b/translator/translator/tests/fixtures/civ6/gather_compare_depth_2d_offsets.ll
+@@ -0,0 +1,44 @@
++; Reduced from Civilization VI's fs_main_SP_Civ6FireFXShaders_blended_main (Metal shader converted from D3D):
++; a 4-tap shadow PCF with depth2d::gather_compare at offsets (-1,-1), (1,-1), (-1,1), (1,1), averaged.
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64_v28-apple-macosx26.7.0"
++
++define <{ <4 x float> }> @fs_main_gather_compare(<4 x float> %fsinput.0, <4 x float> %fsinput.1, ptr addrspace(1) %T4_t9.coerce, ptr addrspace(2) readonly captures(none) %S2_s8.coerce) local_unnamed_addr #0 {
++entry:
++  %uv = shufflevector <4 x float> %fsinput.1, <4 x float> poison, <2 x i32> <i32 0, i32 1>
++  %ref = extractelement <4 x float> %fsinput.1, i64 2
++  %g0 = tail call { <4 x float>, i8 } @air.gather_compare_depth_2d.f32(ptr addrspace(1) readonly captures(none) %T4_t9.coerce, ptr addrspace(2) readonly captures(none) %S2_s8.coerce, i32 1, <2 x float> %uv, float %ref, i1 true, <2 x i32> splat (i32 -1), i32 0)
++  %v0 = extractvalue { <4 x float>, i8 } %g0, 0
++  %g1 = tail call { <4 x float>, i8 } @air.gather_compare_depth_2d.f32(ptr addrspace(1) readonly captures(none) %T4_t9.coerce, ptr addrspace(2) readonly captures(none) %S2_s8.coerce, i32 1, <2 x float> %uv, float %ref, i1 true, <2 x i32> <i32 1, i32 -1>, i32 0)
++  %v1 = extractvalue { <4 x float>, i8 } %g1, 0
++  %g2 = tail call { <4 x float>, i8 } @air.gather_compare_depth_2d.f32(ptr addrspace(1) readonly captures(none) %T4_t9.coerce, ptr addrspace(2) readonly captures(none) %S2_s8.coerce, i32 1, <2 x float> %uv, float %ref, i1 true, <2 x i32> <i32 -1, i32 1>, i32 0)
++  %v2 = extractvalue { <4 x float>, i8 } %g2, 0
++  %g3 = tail call { <4 x float>, i8 } @air.gather_compare_depth_2d.f32(ptr addrspace(1) readonly captures(none) %T4_t9.coerce, ptr addrspace(2) readonly captures(none) %S2_s8.coerce, i32 1, <2 x float> %uv, float %ref, i1 true, <2 x i32> splat (i32 1), i32 0)
++  %v3 = extractvalue { <4 x float>, i8 } %g3, 0
++  %s01 = fadd fast <4 x float> %v0, %v1
++  %s23 = fadd fast <4 x float> %v2, %v3
++  %s = fadd fast <4 x float> %s01, %s23
++  %avg = fmul fast <4 x float> %s, splat (float 6.250000e-02)
++  %r = insertvalue <{ <4 x float> }> undef, <4 x float> %avg, 0
++  ret <{ <4 x float> }> %r
++}
++
++declare { <4 x float>, i8 } @air.gather_compare_depth_2d.f32(ptr addrspace(1) readonly captures(none), ptr addrspace(2) readonly captures(none), i32, <2 x float>, float, i1, <2 x i32>, i32) local_unnamed_addr #1
++
++attributes #0 = { convergent mustprogress nofree nounwind willreturn memory(read) }
++attributes #1 = { convergent mustprogress nofree nounwind willreturn memory(read) }
++
++!air.version = !{!9}
++!air.language_version = !{!10}
++!air.fragment = !{!14}
++
++!9 = !{i32 2, i32 8, i32 0}
++!10 = !{!"Metal", i32 3, i32 1, i32 0}
++!14 = !{ptr @fs_main_gather_compare, !15, !17}
++!15 = !{!16}
++!16 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"fs_o0"}
++!17 = !{!18, !19, !32, !36}
++!18 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"fs_v0"}
++!19 = !{i32 1, !"air.fragment_input", !"user(TEXCOORD0)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"fs_v1"}
++!32 = !{i32 2, !"air.texture", !"air.location_index", i32 9, i32 1, !"air.sample", !"air.arg_type_name", !"depth2d<float, sample>", !"air.arg_name", !"T4_t9"}
++!36 = !{i32 3, !"air.sampler", !"air.location_index", i32 8, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"S2_s8"}
+diff --git a/translator/translator/tests/gather_compare_depth.rs b/translator/translator/tests/gather_compare_depth.rs
+new file mode 100644
+index 00000000..1a09d956
+--- /dev/null
++++ b/translator/translator/tests/gather_compare_depth.rs
+@@ -0,0 +1,39 @@
++//! Civilization VI's model, fire and terrain fragment shaders (D3D shaders converted to Metal) filter shadows with
++//! `depth2d::gather_compare(sampler, coord, reference, offset)`, AIR `air.gather_compare_depth_2d.f32`. The translator
++//! did not know the family ("unrecognized AIR intrinsic family"), so every such shader was refused and units,
++//! buildings and terrain features were missing from the map. With a runtime sampler the call is
++//! `OpImageDrefGather` (the Vulkan sampler carries the compare function), the constant offset as `ConstOffset`.
++use metal2vulkan::passes::Stage;
++use metal2vulkan::{disassemble, translate_native_no_retry_constructed_with_options};
++use metal2vulkan::passes::TransformOptions;
++
++fn spirv_val(spv: &[u8]) {
++    let out = std::process::Command::new("spirv-val").args(["--target-env", "vulkan1.2", "-"]).stdin(std::process::Stdio::piped())
++        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().and_then(|mut c| {
++            use std::io::Write; c.stdin.take().unwrap().write_all(spv)?; c.wait_with_output() });
++    if let Ok(out) = out { assert!(out.status.success(), "spirv-val: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)); }
++}
++
++#[test]
++fn a_depth2d_gather_compare_with_offsets_is_a_dref_gather_on_the_first_attempt() {
++    let ll = include_str!("fixtures/civ6/gather_compare_depth_2d_offsets.ll");
++    // The plugin's first attempt (as written, no pointer retry): Civ VI's shaders must not need the retry.
++    let spv = translate_native_no_retry_constructed_with_options(ll, Stage::Fragment, TransformOptions::default())
++        .expect("the gather_compare shadow taps must translate");
++    let asm = disassemble(&spv).expect("disassemble");
++    if std::env::var_os("M2V_SHOW_ASM").is_some() { eprintln!("{asm}"); }
++    let gathers: Vec<&str> = asm.lines().filter(|l| l.contains("OpImageDrefGather")).collect();
++    assert_eq!(gathers.len(), 4, "{asm}");
++    assert!(gathers.iter().all(|l| l.contains("ConstOffset")), "every tap keeps its offset:\n{asm}");
++    assert!(!asm.contains("OpImageGather "), "no plain gather:\n{asm}");
++    // The four offsets, in the order of the calls.
++    let def = |id: &str| asm.lines().find(|l| l.trim_start().starts_with(&format!("{id} = "))).unwrap_or("").to_string();
++    let int = |id: &str| def(id).split_whitespace().last().and_then(|v| v.parse::<i32>().ok());
++    let offsets: Vec<(i32, i32)> = gathers.iter().map(|l| {
++        let c = def(l.split_whitespace().last().unwrap());
++        let w: Vec<&str> = c.split_whitespace().collect();
++        (int(w[w.len() - 2]).unwrap(), int(w[w.len() - 1]).unwrap())
++    }).collect();
++    assert_eq!(offsets, vec![(-1, -1), (1, -1), (-1, 1), (1, 1)], "{asm}");
++    spirv_val(&spv);
++}

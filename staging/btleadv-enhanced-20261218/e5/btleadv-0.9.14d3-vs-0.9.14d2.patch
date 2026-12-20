@@ -1,0 +1,277 @@
+diff -ru BTLEAdvFixup.0.9.14d2/BTLEAdvHfp.hpp BTLEAdvFixup/BTLEAdvHfp.hpp
+--- BTLEAdvFixup.0.9.14d2/BTLEAdvHfp.hpp	2026-12-18 22:32:17
++++ BTLEAdvFixup/BTLEAdvHfp.hpp	2026-12-18 22:35:00
+@@ -1,4 +1,4 @@
+-// -btleadvhfpcodec helpers (0.9.14d2). Kernel-free, so tests/btleadv_hfp.cpp can run them on the host.
++// -btleadvhfpcodec helpers (0.9.14d3). Kernel-free, so tests/btleadv_hfp.cpp can run them on the host.
+ // Ported from mor3a/ForbiddenItlwmEnhanced 88c6b8c (GPL-3.0, like this project); behaviour kept, factored out of
+ // kern_start.cpp. Changes from the fork: the re-framer runs only for transparent (mSBC/UWBS) links, so CVSD audio is
+ // never touched; a VSC answer that could not be sent is taken back off the queue.
+@@ -177,14 +177,17 @@
+ // 0.9.14d2: once the link's handle is known, a header that doesn't carry it is a byte-stream slip (a lost isochronous
+ // frame, the link going down), so the parser moves on by one byte instead of taking payload bytes as a header (the
+ // d1 build passed 8 packets with garbage handles to bluetoothd at hang-up: "SCO data for unknown handle").
++// 0.9.14d3: the re-framer belongs to the SCO link, not to the pipe. Without a handle (before Synchronous Connection
++// Complete, after Disconnection Complete) nothing is parsed and a wrapped transfer is handed on empty; every packet
++// handed on carries the learned handle. A pipe (re)open restarts the byte stream but keeps the handle: bm3_usb opens
++// the ISOC interface once the SCO link is up (after Synchronous Connection Complete set the handle), and d2's reset()
++// there cleared the handle, so its handle check most likely never ran during a call.
+ struct ScoReframer {
+-    uint16_t handle {};             // the SCO link's connection handle, 0 until Synchronous Connection Complete
++    uint16_t handle {};             // the SCO link's connection handle, 0 while there is no link
+     uint8_t hciHdr[3] {};
+     uint8_t hciHdrGot {};
+     uint8_t hciNeed {};
+     uint8_t hciGot {};
+-    uint8_t lastH0 {};
+-    uint8_t lastH1 {};
+     bool active {};
+     bool synced {};
+     uint8_t lastSeq {};
+@@ -195,13 +198,19 @@
+     uint32_t outLen {};
+ 
+     void reset() { *this = ScoReframer{}; }
++    // New isochronous pipe, same link.
++    void restart() { const uint16_t h = handle; reset(); handle = h; }
++    // Whether a wrapped IN transfer gets this re-framer's output in place of the controller's bytes.
++    bool replacesData() const { return active || !handle; }
+ 
+     void feed(const uint8_t *bytes, uint32_t n) {
++        if (!handle)
++            return;
+         for (uint32_t j = 0; j < n; ++j) {
+             const uint8_t b = bytes[j];
+             if (hciHdrGot < 3) {
+                 hciHdr[hciHdrGot++] = b;
+-                if (hciHdrGot == 3 && handle && uint16_t(hciHdr[0] | (hciHdr[1] & 0x0F) << 8) != handle) {
++                if (hciHdrGot == 3 && uint16_t(hciHdr[0] | (hciHdr[1] & 0x0F) << 8) != handle) {
+                     hciHdr[0] = hciHdr[1];
+                     hciHdr[1] = hciHdr[2];
+                     hciHdrGot = 2;
+@@ -217,8 +226,6 @@
+             }
+             if (hciNeed != kScoFrame) {
+                 active = true;
+-                lastH0 = hciHdr[0];
+-                lastH1 = hciHdr[1] & 0x0F;
+                 if (rxLen >= sizeof(rxBuf)) {
+                     memmove(rxBuf, rxBuf + 1, sizeof(rxBuf) - 1);
+                     rxLen = sizeof(rxBuf) - 1;
+@@ -257,8 +264,8 @@
+             }
+             if (outLen + 3 + kScoFrame > sizeof(outBuf))
+                 break;
+-            outBuf[outLen++] = lastH0;
+-            outBuf[outLen++] = lastH1;
++            outBuf[outLen++] = uint8_t(handle);
++            outBuf[outLen++] = uint8_t(handle >> 8 & 0x0F);
+             outBuf[outLen++] = kScoFrame;
+             memcpy(outBuf + outLen, rxBuf, kScoFrame);
+             outLen += kScoFrame;
+diff -ru BTLEAdvFixup.0.9.14d2/kern_start.cpp BTLEAdvFixup/kern_start.cpp
+--- BTLEAdvFixup.0.9.14d2/kern_start.cpp	2026-12-18 22:32:17
++++ BTLEAdvFixup/kern_start.cpp	2026-12-18 22:33:58
+@@ -50,7 +50,7 @@
+ static BTLEAdv::SwIrkTable swIrkTable {};
+ static uint32_t swIrkResolved {}, swIrkFalAdds {}, swIrkConnRewrites {};
+ // -btleadvhfpcodec: bluetoothd's UWBS (24 kHz AAC-ELD) controller gate returns true and bm3_usb uses USB Alt 1 for
+-// transparent SCO (0.9.14d2: the WBS/mSBC gate stays stock, BTLEAdvHfp.hpp says why); Broadcom-only HFP VSCs (0xFC7E/0xFC1C) are answered here; transparent SCO is set up
++// transparent SCO (0.9.14d3; 0.9.14d2: the WBS/mSBC gate stays stock, BTLEAdvHfp.hpp says why); Broadcom-only HFP VSCs (0xFC7E/0xFC1C) are answered here; transparent SCO is set up
+ // as 2-EV3 with <= 13 ms latency, LE scanning pauses while it runs, and its isochronous IN data is re-framed into
+ // 60-byte packets (BTLEAdvHfp.hpp). debug.btleadv_hfp_lock=1 (root; kern. children are not KPI-exported) refuses SCO setup.
+ static bool patchHfpCodec {};
+@@ -737,6 +737,7 @@
+             IOSimpleLockLock(lengthLock);
+             hfpVscQueue.clear();
+             hfpInjectedScans = 0;
++            scoReframer.reset();
+             IOSimpleLockUnlock(lengthLock);
+         } else if ((sco && __atomic_load_n(&hfpScoLock, __ATOMIC_RELAXED)) || op == BTLEAdv::kOpBrcmVsc7E ||
+                    op == BTLEAdv::kOpBrcmVsc1C) {
+@@ -807,9 +808,10 @@
+             const uint16_t handle = uint16_t((hci[3] | hci[4] << 8) & 0x0fff);
+             const uint16_t scoHandle = __atomic_load_n(&activeScoHandle, __ATOMIC_RELAXED);
+             if ((!scoHandle || handle == scoHandle) && __atomic_load_n(&scoScanPaused, __ATOMIC_RELAXED)) {
++                // Only scanning is restored here. The controller keeps streaming the link until Disconnection
++                // Complete (166 ms at the 22:27:58 hang-up), so the link stays transparent and re-framed until then:
++                // d2 ended it here and the raw Alt 1 stream reached bluetoothd ("SCO data for unknown handle").
+                 __atomic_store_n(&scoScanPaused, false, __ATOMIC_RELAXED);
+-                __atomic_store_n(&activeScoHandle, 0, __ATOMIC_RELAXED);
+-                __atomic_store_n(&scoTransparent, false, __ATOMIC_RELAXED);
+                 const IOReturn result = FunctionCast(patched_device_request, orig_device_request)(
+                     that, provider, request, data, descriptor, length, completion, timeout);
+                 uint8_t scan[9] = {};
+@@ -1012,7 +1014,7 @@
+             __atomic_store_n(&scoInPipe, that, __ATOMIC_RELAXED);
+             if (lengthLock) {
+                 IOSimpleLockLock(lengthLock);
+-                scoReframer.reset();
++                scoReframer.restart();   // new byte stream; the SCO link and its handle are unchanged
+                 IOSimpleLockUnlock(lengthLock);
+             }
+             noteHook("BTLEAdvScoInPipes", bumpCounter(scoInPipes));
+@@ -1101,6 +1103,7 @@
+             bool irkRewrote = false;
+             bool swResolved = false, swConnRewrote = false, scoBufClamped = false, hfpAnswered = false, hfpSwallowed = false;
+             uint32_t swallowed = 0;
++            uint32_t scoHandleNote = ~0u;
+             int irkAdd = -1, irkPriv = -1, irkRes = -1;
+             uint32_t irkRefused = 0, irkMissed = 0;
+             if (patchSwIrk) {
+@@ -1131,6 +1134,7 @@
+                     const uint16_t h = uint16_t((event[3] | event[4] << 8) & 0x0fff);
+                     __atomic_store_n(&activeScoHandle, h, __ATOMIC_RELAXED);
+                     scoReframer.handle = h;   // lengthLock is held here
++                    scoHandleNote = h;
+                 }
+                 if (event[0] == BTLEAdv::kEvtSyncConnComplete && size >= 5 && event[2] != 0x00 &&
+                     __atomic_exchange_n(&scoScanPaused, false, __ATOMIC_RELAXED)) {
+@@ -1139,6 +1143,12 @@
+                 }
+                 if (event[0] == BTLEAdv::kEvtDisconnComplete && size >= 6 && event[2] == 0x00) {
+                     const uint16_t h = uint16_t((event[3] | event[4] << 8) & 0x0fff);
++                    if (h && h == scoReframer.handle) {
++                        // The link is gone: its partial frame is dropped and isochronous data still in flight is
++                        // handed to bluetoothd empty, until the next Synchronous Connection Complete.
++                        scoReframer.reset();
++                        scoHandleNote = 0;
++                    }
+                     if (h && h == __atomic_load_n(&activeScoHandle, __ATOMIC_RELAXED)) {
+                         __atomic_store_n(&activeScoHandle, 0, __ATOMIC_RELAXED);
+                         __atomic_store_n(&scoTransparent, false, __ATOMIC_RELAXED);
+@@ -1170,6 +1180,8 @@
+                 noteHook("BTLEAdvHfpScoBufClamped", 60);
+             if (hfpSwallowed)
+                 noteHook("BTLEAdvHfpInjectedSwallowed", swallowed);
++            if (scoHandleNote != ~0u)
++                noteHook("BTLEAdvScoHandle", scoHandleNote);
+             if (irkRewrote) {
+                 noteHook("BTLEAdvIrkMarkersRewritten", bumpCounter(irkMarkersRewritten));
+                 // Answers bluetoothd got that weren't success, and markers answered before their command's own
+@@ -1317,7 +1329,7 @@
+         }
+         IOSimpleLockLock(lengthLock);
+         scoReframer.reframe();
+-        const bool active = scoReframer.active;
++        const bool active = scoReframer.replacesData();
+         const uint32_t inPkts = scoReframer.inPkts, outPkts = scoReframer.outPkts;
+         IOSimpleLockUnlock(lengthLock);
+         if (active) {
+--- tests/btleadv_hfp.cpp.d2	2026-12-18 22:32:17
++++ tests/btleadv_hfp.cpp	2026-12-18 22:33:14
+@@ -1,4 +1,4 @@
+-// Host test for BTLEAdvHfp.hpp and BTLEAdvSwIrk.hpp (0.9.14d2).
++// Host test for BTLEAdvHfp.hpp and BTLEAdvSwIrk.hpp (0.9.14d3).
+ // c++ -std=c++17 -I BTLEAdvFixup tests/btleadv_hfp.cpp -o /tmp/t && /tmp/t [x86_64 bluetoothd slice]
+ #include <assert.h>
+ #include <stdio.h>
+@@ -80,6 +80,7 @@
+         stream.insert(stream.end(), frames.begin() + long(off), frames.begin() + long(off + n));
+     }
+     ScoReframer r {};
++    r.handle = 0x02a;   // learned from Synchronous Connection Complete
+     for (size_t off = 0; off < stream.size(); off += 9)   // Alt 1: 9 bytes per isochronous frame
+         r.feed(stream.data() + off, uint32_t(std::min<size_t>(9, stream.size() - off)));
+     r.reframe();
+@@ -91,6 +92,7 @@
+     }
+     // 60-byte payloads (mSBC at the expected size) pass untouched: the re-framer stays inactive.
+     ScoReframer p {};
++    p.handle = 0x02a;
+     uint8_t pkt[63] = {0x2a, 0x20, 60};
+     p.feed(pkt, sizeof(pkt)); p.reframe();
+     assert(!p.active && p.outLen == 0);
+@@ -106,13 +108,16 @@
+     assert(s.outPkts >= 1);
+     while (s.take(out, 63) == 63)
+         assert(out[0] == 0x2a && (out[1] & 0x0f) == 0x00 && out[2] == 60);
+-    // Without a known handle (d1 behaviour) the same stream takes payload bytes as headers.
++    // Without a known handle (no link, or the link has ended) nothing is parsed or handed on (d1/d2 took payload
++    // bytes as headers here), and a wrapped transfer is emptied rather than passed raw.
+     ScoReframer u {};
+     for (size_t off = 0; off < slipped.size(); off += 9)
+         u.feed(slipped.data() + off, uint32_t(std::min<size_t>(9, slipped.size() - off)));
+-    assert(u.lastH0 != 0x2a || u.lastH1 != 0x00);
++    u.reframe();
++    assert(!u.active && u.rxLen == 0 && u.outLen == 0 && u.replacesData());
+     // mSBC (H2 header 01 x8 every 60 bytes) never syncs as UWBS: the reason it must not reach the re-framer at all.
+     ScoReframer m {};
++    m.handle = 0x02a;
+     std::vector<uint8_t> msbc;
+     const uint8_t h2[4] = {0x08, 0x38, 0xc8, 0xf8};
+     for (int k = 0; k < 8; ++k) {
+@@ -127,6 +132,54 @@
+     assert(m.active && !m.synced && m.outPkts == 0);
+ }
+ 
++// Hang-up (boot 2026-12-18 22:15, 0.9.14d2): bluetoothd logged 6x "Received SCO data for unknown handle 499 / 2047 /
++// 2220 ..." between its HCI_Disconnect and Disconnection Complete. Replays the re-framer's side of that hang-up:
++// the isochronous pipe is (re)opened after Synchronous Connection Complete, a partial frame is buffered when the
++// link goes, and isochronous bytes keep arriving after Disconnection Complete. Every packet handed on must carry
++// the learned handle, and after Disconnection Complete nothing at all may be handed on.
++static void testHangup() {
++    const uint16_t link = 0x101;
++    std::vector<uint8_t> frames;
++    for (int k = 0; k < 6; ++k) {
++        uint8_t f[60]; memset(f, 0x30 + k, sizeof(f)); f[0] = uint8_t(130 + k); f[1] = 58;
++        frames.insert(frames.end(), f, f + 60);
++    }
++    std::vector<uint8_t> stream;   // HCI SCO packets of 24-byte payload (UWBS at Alt 1), handle 0x101
++    for (size_t off = 0; off < frames.size(); off += 24) {
++        stream.push_back(uint8_t(link)); stream.push_back(uint8_t(link >> 8)); stream.push_back(24);
++        stream.insert(stream.end(), frames.begin() + long(off), frames.begin() + long(off + 24));
++    }
++    ScoReframer r {};
++    r.handle = link;                // Synchronous Connection Complete
++    r.restart();                    // bm3_usb sets the ISOC alternate setting after it: the pipe opens again
++    assert(r.handle == link);       // d2 reset() here cleared the handle, so its handle check never ran in a call
++    const size_t cut = stream.size() - 40;   // the link goes mid-packet, part of a frame is buffered
++    for (size_t off = 0; off < cut; off += 9)
++        r.feed(stream.data() + off, uint32_t(std::min<size_t>(9, cut - off)));
++    r.reframe();
++    assert(r.active && r.synced && r.outPkts >= 3 && r.rxLen % 60 != 0);
++    uint8_t out[63];
++    unsigned good = 0;
++    while (r.take(out, 63) == 63) {
++        assert(uint16_t(out[0] | (out[1] & 0x0f) << 8) == link && out[2] == 60);
++        ++good;
++    }
++    assert(good == r.outPkts);
++    // Disconnection Complete for the SCO handle: the partial frame is dropped, the link's handle forgotten.
++    r.reset();
++    assert(r.handle == 0 && r.rxLen == 0 && r.outLen == 0 && r.replacesData());
++    // Trailing isochronous data after it: the rest of the cut packet, a packet of the old link and bytes that look
++    // like headers of other handles (0x1f3 = 499, 0x7ff = 2047, as logged).
++    std::vector<uint8_t> tail(stream.begin() + long(cut), stream.end());
++    const uint8_t junk[] = {0xf3, 0x01, 24, 0xff, 0x07, 24, 0x01, 0x01, 24};
++    tail.insert(tail.end(), junk, junk + sizeof(junk));
++    tail.insert(tail.end(), stream.begin(), stream.begin() + 54);
++    for (size_t off = 0; off < tail.size(); off += 9)
++        r.feed(tail.data() + off, uint32_t(std::min<size_t>(9, tail.size() - off)));
++    r.reframe();
++    assert(r.take(out, sizeof(out)) == 0 && r.outPkts == 0 && !r.active);
++}
++
+ static void testBluetoothd(const char *path) {
+     FILE *f = fopen(path, "rb");
+     if (!f) { printf("skip bluetoothd scan (no %s)\n", path); return; }
+@@ -154,6 +207,7 @@
+     testSetupSync();
+     testAnswers();
+     testReframer();
++    testHangup();
+     if (argc > 1) testBluetoothd(argv[1]);
+     printf("btleadv_hfp: all passed\n");
+     return 0;
+--- tools/build_btleadv.py.d2	2026-12-18 22:32:17
++++ tools/build_btleadv.py	2026-12-18 22:33:58
+@@ -6,7 +6,7 @@
+ import argparse,hashlib,os,plistlib,re,subprocess
+ from pathlib import Path
+ ROOT=Path(__file__).resolve().parents[1]
+-NAME='BTLEAdvFixup';VERSION='0.9.14d2';IDENT='com.retropineaple.'+NAME
++NAME='BTLEAdvFixup';VERSION='0.9.14d3';IDENT='com.retropineaple.'+NAME
+ def run(c): subprocess.run([str(x) for x in c],check=True)
+ def main():
+     p=argparse.ArgumentParser();p.add_argument('--out',type=Path,required=True)

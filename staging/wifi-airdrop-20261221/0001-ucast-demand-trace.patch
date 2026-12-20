@@ -1,0 +1,122 @@
+--- src/wifi-fatal-20261221d/itlwm/hal_iwx/ItlIwx.cpp	2026-12-21 02:49:19
++++ src/wifi-airdrop-20261221/itlwm/hal_iwx/ItlIwx.cpp	2026-12-21 03:25:38
+@@ -952,7 +952,11 @@
+ static bool itlHybrid;
+ static volatile uint64_t itlHybridDemandUS, itlHybridWinUS;
+ static volatile uint32_t itlHybridWinN;
+-static uint32_t itlHybridUps, itlHybridDowns, itlHybridDemandSrc[2];
++static uint32_t itlHybridUps, itlHybridDowns, itlHybridDemandSrc[3];   // peer registration, frames to awdl0, unicast data to us
++// airdrop-20261221: trace state, written without locks from the RX path and read by the tick (itlHybridTraceTick).
++static volatile uint32_t itlHybridUcastRxN;          // unicast AWDL data frames to us since the last up-switch
++static volatile uint64_t itlHybridUcastFirstUS;      // when the first one arrived (0 = none yet)
++static uint32_t itlHybridUcastTraced, itlHybridChanTraced, itlHybridChanLast;
+ static uint64_t itlHybridPubUS, itlHybridUpUS;
+ static constexpr uint64_t kItlHybridHoldUS = 60000000ULL, kItlHybridCoolUS = 600000000ULL, kItlHybridWinUS = 10000000ULL;
+ static constexpr uint32_t kItlHybridBurst = 6;   // frames to awdl0 in kItlHybridWinUS that count as use (background mDNS is sparser; unverified)
+@@ -11429,8 +11433,18 @@
+ // Called from the Skywalk transmit path and the AWDL ioctls: a plain 64-bit store, no lock.
+ void itlAwdlNoteDemand(unsigned source)
+ {
+-    if (source > 1)
++    if (source > 2)
++        return;
++    if (source == 2) {   // airdrop-20261221: unicast AWDL data addressed to us: a peer is already talking to this Mac
++        if (itlHybrid) {
++            const uint64_t now = awdlUptimeUS();
++            ++itlHybridDemandSrc[2];
++            if (!itlHybridUcastRxN++)
++                itlHybridUcastFirstUS = now;
++            itlHybridDemandUS = now;
++        }
+         return;
++    }
+     if (itlHybrid) {   // itlaudit 0x10000: a peer registration, or a burst of frames, is real AWDL use
+         const uint64_t now = awdlUptimeUS();
+         if (now - itlHybridWinUS >= kItlHybridWinUS) {
+@@ -17025,8 +17039,10 @@
+             // layout, four bytes after the frame, so it gets a copy with them zeroed.
+             size_t dataLen = mbuf_len(m);   // awdl19 -itlawdlrxpad may trim it (below)
+             ++((cf[4] & 1) ? awdlCoexDataRxGroup : awdlCoexDataRxUcast);
+-            if (!(cf[4] & 1) && awdlCoexAddrKnown && ItlAWDL::sameAddress(cf + 4, awdlCoexAddr))
++            if (!(cf[4] & 1) && awdlCoexAddrKnown && ItlAWDL::sameAddress(cf + 4, awdlCoexAddr)) {
+                 awdlUcast32LastUS = awdlUptimeUS();   // awdl32: unicast AWDL data to us
++                itlAwdlNoteDemand(2);   // a peer that connects keeps the GO (and the PSM quiet window) alive
++            }
+             if (awdlSession39On && !(cf[4] & 1) && awdlCoexAddrKnown && ItlAWDL::sameAddress(cf + 4, awdlCoexAddr))
+                 (void)awdlSess39.sighting(ItlAWDL::Session39::kWPeerUcast, awdlUptimeUS());   // awdl48
+             if (awdlSession39On && !(cf[4] & 1) && awdlCoexAddrKnown && ItlAWDL::sameAddress(cf + 4, awdlCoexAddr))
+@@ -27315,11 +27331,34 @@
+ 
+ // itlaudit 0x10000: the hybrid controller. 9 (shared) <-> 12 (GO) on macOS's use of awdl0; the listener move itself is
+ // awdlFixDfsCheck's (own channel when itlNekoGo, shared otherwise).
++// Thread context (the tick): the trace lines for what the RX path and the channel code only record.
++static void itlHybridTraceTick(uint64_t now)
++{
++    if (itlNekoVar != 12)
++        return;
++    if (itlHybridUcastFirstUS && !itlHybridUcastTraced) {   // first unicast data to us after the up-switch
++        itlHybridUcastTraced = 1;
++        itlWakeTrace("ucast rx first +%llu ms after up n %u", (unsigned long long)((itlHybridUcastFirstUS - itlHybridUpUS) / 1000ULL),
++                     itlHybridUcastRxN);
++    } else if (itlHybridUcastTraced && itlHybridUcastTraced < 2 && now - itlHybridUcastFirstUS > 10000000ULL) {
++        itlHybridUcastTraced = 2;
++        itlWakeTrace("ucast rx 10s n %u", itlHybridUcastRxN);
++    }
++    if (awdlCoexChannel != itlHybridChanLast) {   // listener / AW channel change (bounded per GO window)
++        itlHybridChanLast = awdlCoexChannel;
++        if (itlHybridChanTraced < 8) {
++            ++itlHybridChanTraced;
++            itlWakeTrace("go chan %u +%llu ms", awdlCoexChannel, (unsigned long long)((now - itlHybridUpUS) / 1000ULL));
++        }
++    }
++}
++
+ static void itlHybridStep()
+ {
+     if (!itlHybrid || (itlNekoVar != 9 && itlNekoVar != 12))   // other variants: a fault reverted it for the boot
+         return;
+     const uint64_t now = awdlUptimeUS();
++    itlHybridTraceTick(now);
+     const uint64_t d = itlHybridDemandUS;
+     const bool demand = d && now >= d && now - d < kItlHybridHoldUS;
+     const bool allowed = itlNekoGoOffs < 3 && itlNekoGuard.trips < ItlNeko::Guard::kMaxTrips &&
+@@ -27328,18 +27367,22 @@
+         itlNekoVarApply(12);
+         itlNekoGoWhy = "hybrid demand";
+         itlHybridUpUS = now;
++        itlHybridUcastRxN = 0; itlHybridUcastFirstUS = 0; itlHybridUcastTraced = 0; itlHybridChanTraced = 0;
++        itlHybridChanLast = awdlCoexChannel;
+         ++itlHybridUps;
++        itlWakeTrace("hybrid up demand: peer %u frames %u ucast %u", itlHybridDemandSrc[1], itlHybridDemandSrc[0], itlHybridDemandSrc[2]);
+     } else if (itlNekoVar == 12 && !demand) {
+         itlNekoVarApply(9);
+         itlNekoGoWhy = "hybrid idle";
+         ++itlHybridDowns;
++        itlWakeTrace("hybrid down idle: ucast rx %u since up", itlHybridUcastRxN);
+     } else if (now - itlHybridPubUS < 30000000ULL) {
+         return;
+     }
+     itlHybridPubUS = now;
+     char t[200];
+-    snprintf(t, sizeof(t), "hybrid on; var %u go %d; ups %u downs %u; demand: peer %u frames %u, last %lld s ago; go offs %u",
+-             itlNekoVar, int(itlNekoGo), itlHybridUps, itlHybridDowns, itlHybridDemandSrc[1], itlHybridDemandSrc[0],
++    snprintf(t, sizeof(t), "hybrid on; var %u go %d; ups %u downs %u; demand: peer %u frames %u ucast %u, last %lld s ago; go offs %u",
++             itlNekoVar, int(itlNekoGo), itlHybridUps, itlHybridDowns, itlHybridDemandSrc[1], itlHybridDemandSrc[0], itlHybridDemandSrc[2],
+              d ? (long long)((now - d) / 1000000ULL) : -1LL, itlNekoGoOffs);
+     IORegistryEntry::getRegistryRoot()->setProperty("ITLHybrid", t);
+ }
+--- src/wifi-fatal-20261221d/tools/build.py	2026-12-21 02:49:18
++++ src/wifi-airdrop-20261221/tools/build.py	2026-12-21 03:25:29
+@@ -10,10 +10,10 @@
+ import argparse,concurrent.futures,hashlib,os,plistlib,re,subprocess,sys
+ from pathlib import Path
+ R=Path(__file__).resolve().parents[1]
+-NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.9'
++NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.10'
+ # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
+ TARGETS={
+-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.9-gotype',skip=('macOS15','macOS14','macOS13')),
++    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.10-ucastdemand',skip=('macOS15','macOS14','macOS13')),
+     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.8.0-alpha.1-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
+     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.8.0-alpha.1-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),

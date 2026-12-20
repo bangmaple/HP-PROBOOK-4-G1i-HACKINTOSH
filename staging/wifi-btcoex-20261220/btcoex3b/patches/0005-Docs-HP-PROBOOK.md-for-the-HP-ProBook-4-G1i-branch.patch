@@ -1,0 +1,95 @@
+From 9675640534d35aa116257a0d5fbb4e807d367419 Mon Sep 17 00:00:00 2001
+From: bangmaple <9635615+bangmaple@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 04:45:21 +0700
+Subject: [PATCH 5/7] Docs: HP-PROBOOK.md for the HP ProBook 4 G1i branch
+
+What changed and why, installed build hashes, build commands, boot-args,
+link to the machine project. Upstream credit and licence unchanged.
+---
+ HP-PROBOOK.md | 63 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ README.md     |  2 ++
+ 2 files changed, 65 insertions(+)
+ create mode 100644 HP-PROBOOK.md
+
+diff --git a/HP-PROBOOK.md b/HP-PROBOOK.md
+new file mode 100644
+index 0000000..297bf18
+--- /dev/null
++++ b/HP-PROBOOK.md
+@@ -0,0 +1,63 @@
++# ForbiddenItlwm + BTLEAdvFixup for the HP ProBook 4 G1i (branch `hp-probook-4-g1i`)
++
++This branch is the exact source of the Wi-Fi and Bluetooth LE kexts running on an
++HP ProBook 4 G1i (Intel Core Ultra "Arrow Lake", Intel AX211 Wi-Fi 6E + Bluetooth 8087:0033)
++with OpenCore and macOS Tahoe. Full machine project (EFI, SSDTs, notes):
++https://github.com/bangmaple/HP-PROBOOK-4-G1i-HACKINTOSH
++
++All credit for ForbiddenItlwm, itlwm, itl80211 and BTLEAdvFixup goes to their authors
++(retropineaple, zxystd/OpenIntelWireless and contributors). The licence is unchanged (see `LICENSE`).
++The wide-band HFP code is ported from mor3a/ForbiddenItlwmEnhanced (commit 88c6b8c, GPL-3.0).
++
++## Base
++
++Upstream `retropineaple/ForbiddenItlwm` commit `d11dfc9` ("Prepare 0.7.0-beta.4", ForbiddenItlwm 0.7.0-beta.4,
++BTLEAdvFixup 0.9.13). Upstream has moved on (0.8.0-alpha); this branch is not rebased onto it.
++
++## Commits on top of upstream
++
++| Commit | What | Why |
++|---|---|---|
++| AWDL/AirDrop and Wi-Fi perf (v5a..v5v) | AWDL listener/session fixes, variant 12 GO on 2.4 GHz with iwlmld-style bring-up, NekoRx handoff, Rx/A-MSDU/QoS fixes, roam bit 0x200, HE 6 GHz parsing, DMA constraint checks, Bz firmware images, host tests | AirDrop with an iPhone on cellular, Wi-Fi throughput on AX211 |
++| btcoex1 | Handles firmware BT_PROFILE_NOTIFICATION (Linux iwlmvm coex.c): SMPS on 2.4 GHz, host-rated frames on the non-shared antenna, 2.4 -> 5 GHz band steer | AirPods A2DP drop-outs while the station sat on 2.4 GHz |
++| btcoex2 | Join/roam candidates must transmit as their own BSSID (TA == BSSID) | A foreign 11a transmitter carrying the home BSSID in addr3 got the station a 54 Mbps join |
++| BTLEAdvFixup 0.9.14d3 | Opt-in `-btleadvhfpcodec` (wide-band HFP: mSBC 16 kHz / AAC-ELD 24 kHz for AirPods), opt-in `-btleadvswirk` (software IRK resolution); SCO re-framer bound to the SCO link | AirPods calls in wide-band audio on the Intel controller |
++| BTLEAdvFixup 0.9.14d4 | Read-only ioreg counters for the HFP path (staged, not installed) | Diagnostics only |
++
++Without the new boot-args, BTLEAdvFixup behaves like the official 0.9.13.
++
++## Builds running on the machine
++
++| Kext | Version | Binary sha256 |
++|---|---|---|
++| ForbiddenItlwm.kext | 0.7.0 `btcoex2` | `12b7b3b2e968d8467c87ad468102bd0be9fbda36c5e803a831ecd2799e275602` |
++| BTLEAdvFixup.kext | 0.9.14d3 (installed) | `6d5c5f5e678fe5bbb6c0d1f2df7342edf7055907a2198ace9861b2a4b5f0169f` |
++| BTLEAdvFixup.kext | 0.9.14d4 (staged) | `d1d55460e089e2c876f4438655e130b0ae3317e42f872846a7b69346003caca0` |
++
++## Build
++
++```sh
++# ForbiddenItlwm (needs MacKernelSDK in the tree root; FwBinary.cpp is generated)
++python3 tools/build.py --target tahoe
++# BTLEAdvFixup (a folder holding MacKernelSDK and a DEBUG Lilu.kext)
++python3 tools/build_btleadv.py --out out --tree <dir> --target tahoe
++```
++
++Both builds are deterministic (same source, same sha256 on two clean builds).
++
++## Boot-args used on the machine
++
++```
++itlwm_cc=<your country> itlwm_he=1 -itlfwcrashrec -itlwmwpa3 -itlwclscan -itlcmdreclaim
++itlaudit=0xea87 itlnekovar=12 -itlawdlnocoexmulti itlfixdfs2rocucast=2 itlawdlrx153mac=1
++itlawdlsuibump=2000 itlawdlmcastrep=3 itlawdlfilter=5 itlawdlboost=160 itlawdlcfg=0x3e33dffffff
++-btleadv -btleadvhfpcodec -btleadvnodupfilter -btleadvlocalkeys -btleadvirklist
++```
++
++`itlnekovar=12` (AirDrop to a cellular iPhone) costs about half of the Wi-Fi throughput on this card; it is a
++deliberate trade-off. Remove it for full speed.
++
++## Known open issues
++
++- The variant 12 GO still hits UMAC fatal `0x2010300b` about once an hour; the driver falls back to variant 9.
++- TX status `0x97` failures are not understood.
+diff --git a/README.md b/README.md
+index a878242..91d3193 100644
+--- a/README.md
++++ b/README.md
+@@ -1,3 +1,5 @@
++> **HP ProBook 4 G1i branch.** This branch (`hp-probook-4-g1i`) carries Wi-Fi/Bluetooth fixes for the HP ProBook 4 G1i on top of upstream 0.7.0-beta.4. See [HP-PROBOOK.md](HP-PROBOOK.md) and https://github.com/bangmaple/HP-PROBOOK-4-G1i-HACKINTOSH. Upstream: https://github.com/retropineaple/ForbiddenItlwm
++
+ <p align="center"><img src="docs/images/icon-512.png" alt="ForbiddenItlwm logo" width="180"></p>
+ 
+ <h1 align="center">ForbiddenItlwm</h1>
+-- 
+2.50.1 (Apple Git-155)
+

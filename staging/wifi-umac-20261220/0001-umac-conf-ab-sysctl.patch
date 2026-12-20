@@ -1,0 +1,95 @@
+--- a/itlwm/hal_iwx/ItlIwx.cpp	2026-12-20 22:17:54
++++ b/itlwm/hal_iwx/ItlIwx.cpp	2026-12-20 22:38:37
+@@ -1184,10 +1184,31 @@
+ // Restarts that follow a fault, counted on every boot (not only with -itlfwcrashrec): the AirDrop scheduler's restart
+ // limit uses it. Which sites are faults: ItlAWDL::isFaultRestartSite (AWDLSchedRestart.hpp).
+ static uint32_t itlFwFaultRestarts;
++// umac-ab: debug.itl_schedsp_conf picks the conf_id of each follower SESSION_PROTECTION ADD (3 = P2P_GO_NEGOTIATION,
++// the default and the old behaviour; 2 = P2P_DEVICE_DISCOV). Per-conf counters go to ITLAWDLSchedSp.
++static uint32_t itlSchedSpConfWant = IWX_SESSION_PROTECT_CONF_P2P_GO_NEGOTIATION;
++static uint32_t itlSpAdds[4], itlSpStarts[4], itlSpCrashes[4];
++static bool itlSchedSpSysctlDone;
++static int itlSchedSpConfHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++{
++    int val = int(__atomic_load_n(&itlSchedSpConfWant, __ATOMIC_RELAXED));
++    int err = sysctl_handle_int(oidp, &val, 0, req);
++    if (err == 0 && req->newptr != USER_ADDR_NULL) {
++        if (val != IWX_SESSION_PROTECT_CONF_P2P_DEVICE_DISCOV && val != IWX_SESSION_PROTECT_CONF_P2P_GO_NEGOTIATION)
++            return EINVAL;
++        __atomic_store_n(&itlSchedSpConfWant, uint32_t(val), __ATOMIC_RELAXED);
++    }
++    (void)arg1; (void)arg2;
++    return err;
++}
++SYSCTL_PROC(_debug, OID_AUTO, itl_schedsp_conf, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
++            itlSchedSpConfHandler, "I", "conf_id of AirDrop follower session protection: 2 or 3 (default 3)");
+ static inline void itlFwNoteRestart(unsigned site)
+ {
+     if (ItlAWDL::isFaultRestartSite(site)) {
+         ++itlFwFaultRestarts;
++        if (awdlSchedSpAwaitStart)   // umac-ab: a fault while a session ADD is unanswered (the 0x2010300b case)
++            ++itlSpCrashes[awdlSchedSpConf & 3];
+         if (itlNekoVar == 12) {   // wifiperf5h: before the restart re-adds the listener (v5g did it a tick later)
+             awdlFixDfsApple = false;   // wifiperf5i: truly shared afterwards (v5h left a LISTENER standing on 149)
+             itlNekoVarApply(9);
+@@ -2172,6 +2193,10 @@
+ void ItlIwx::free()
+ {
+     XYLog("%s\n", __FUNCTION__);
++    if (itlSchedSpSysctlDone) {   // umac-ab
++        itlSchedSpSysctlDone = false;
++        sysctl_unregister_oid(&sysctl__debug_itl_schedsp_conf);
++    }
+     super::free();
+ }
+ 
+@@ -27651,7 +27676,7 @@
+     awdlSchedStatusPublish();
+     const uint64_t total = awdlSchedSpFirstUS ? awdlUptimeUS() - awdlSchedSpFirstUS : 0;
+     const uint64_t out = total > awdlSchedSpInUS ? total - awdlSchedSpInUS : 0;
+-    char text[380];
++    char text[560];
+     char pausedText[96] = "";
+     if (awdlSchedPaused)
+         snprintf(pausedText, sizeof(pausedText), " (paused: macOS wants %u, listener on %u; pauses %u)",
+@@ -27672,6 +27697,12 @@
+              awdlSchedSpStarts, awdlSchedSpEnds, awdlSchedSpFails, (unsigned long long)(awdlSchedSpInUS / 1000),
+              awdlSchedSpLisIn, awdlSchedSpStaIn, (unsigned long long)(out / 1000), awdlSchedSpLisOut,
+              awdlSchedSpStaOut, awdlSchedLeaveCancels, awdlSchedLeaveCancelErr, awdlSchedTransitionSkips);
++    {   // umac-ab
++        const size_t n = strlen(text);
++        snprintf(text + n, sizeof(text) - n, "; conf-ab want %u: c2 adds %u starts %u crashes %u; c3 adds %u starts %u crashes %u",
++                 itlSchedSpConfWant, itlSpAdds[2], itlSpStarts[2], itlSpCrashes[2], itlSpAdds[3], itlSpStarts[3],
++                 itlSpCrashes[3]);
++    }
+     IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedSp", text);
+     {
+         // start delay (send to start notification) and real length, host time, in µs; AWDL frames
+@@ -28052,6 +28083,8 @@
+     if (listenerMac == kAwdlSchedCh6MacId)
+         ++awdlSchedCh6Sessions;
+     awdlSchedSpMacId = listenerMac;
++    awdlSchedSpConf = __atomic_load_n(&itlSchedSpConfWant, __ATOMIC_RELAXED);   // umac-ab; REMOVE reuses it
++    ++itlSpAdds[awdlSchedSpConf & 3];
+     {   // btcoex3c: what each session request names, kept for the crash that follows one (ITLSessProtLast)
+         static uint32_t spSeq;
+         char rec[200];
+@@ -35662,6 +35695,7 @@
+                         if (!awdlStartFirstOkUS)
+                             awdlStartFirstOkUS = spNow;
+                         ++awdlSchedSpStarts;
++                        ++itlSpStarts[awdlSchedSpConf & 3];
+                         awdlSchedStartedGen = sc->sc_generation;
+                         awdlSchedSpActive = true;
+                         awdlSchedSpStartUS = spNow;
+@@ -38515,6 +38549,10 @@
+             awdlSchedAwStart = awdlSchedHandle && itlResFlag("-itlawstart", kItlResWork);
+             awdlSchedAwEnd = awdlSchedAwStart && itlResFlag("-itlawend", kItlResWork);
+             awdlSchedSpConf = IWX_SESSION_PROTECT_CONF_P2P_GO_NEGOTIATION;
++            if (!itlSchedSpSysctlDone) {   // umac-ab
++                itlSchedSpSysctlDone = true;
++                sysctl_register_oid(&sysctl__debug_itl_schedsp_conf);
++            }
+             awdlSchedSpDurationTU = ItlAWDL::kFollowDutyTU;
+             timeout_set(&awdlSchedFollowTimer, awdlSchedFollowTimeout, sc);
+             task_set(&awdlSchedFollowTaskEntry, awdlSchedFollowTask, sc, "awdlSchedFollowTask");

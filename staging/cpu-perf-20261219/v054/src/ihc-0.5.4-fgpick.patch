@@ -1,0 +1,134 @@
+--- src/IntelHybridCores.cpp.053	2026-12-19 22:23:38
++++ src/IntelHybridCores.cpp	2026-12-19 22:24:01
+@@ -121,6 +121,15 @@
+ // then kept running there for 100-500 ms while P cores idled (measured: 1T load 52-80 % on P). sysctl debug.hc_fgup (root).
+ static volatile int gFgUp = 1;
+ static uint64_t gFgUpSt = 0;
++// fgpick (cpu-perf 0.5.4): the shared run queue lets any core take a thread that processor_setrun just queued for an
++// idle P core it signalled (state DISPATCHING, waking from a C-state): an E / LP-E core whose own thread_select runs
++// first (woken by any interrupt, or done with its thread) wins the race, and fgup then needs a quantum and a second
++// migration to undo it (measured: ~200 E/LP pickups per 20 s from P with a 0.3-1 ms gap, 3.7 of 6 P cores idle).
++// An E / LP-E core now leaves a lone queued foreground thread to a P core that is already on its way. The P core was
++// signalled by the kernel and always reaches thread_select, so nothing waits on a core nobody woke. sysctl debug.hc_fgpick (root).
++static volatile int gFgPick = 1;
++static bool gOnePset = false;   // one pset: steal_thread is off, so choose_thread may return NULL without must_idle
++static uint64_t gPkSt[4] {};    // fg head while a P was on its way, E idle-woken / E running; left to the P; fg head, no P on its way
+ 
+ // ---- power source auto-mode: batMode on battery, acMode on AC (IOPMPowerSource notification)
+ static volatile int gBatMode = 4, gAcMode = 2;
+@@ -266,6 +275,13 @@
+ 	}
+ 	return r;
+ }
++static bool pComing() {   // a P core signalled out of idle (DISPATCHING) with no bound work of its own: it will take the main-queue head
++	for (uint64_t m = gPMask; m; m &= m - 1) {
++		void *p = gProcArray[__builtin_ctzll(m)];
++		if (p && fld<int>(p, kProcState) == 5 && fld<int>(p, kProcBoundRq + kRqCount) == 0) return true;
++	}
++	return false;
++}
+ // sched_dualq_choose_thread(processor, priority): thread_select passes only rdi/esi (the original ignores the rest)
+ static void *ctHook(void *processor, int priority, void *prev, int reason) {
+ 	if (gMode >= 4 && isPCpu(processor) && fld<int>(processor, kProcBoundRq + kRqCount) == 0) {
+@@ -280,6 +296,25 @@
+ 			}
+ 		}
+ 	}
++	if (gMode >= 2 && !isPCpu(processor) && fld<int>(processor, kProcBoundRq + kRqCount) == 0) {
++		uint8_t *rq = fld<uint8_t *>(processor, kProcPset) + kPsetMainRq;
++		const int hq = fld<int>(rq, kRqHighq), n = fld<int>(rq, kRqCount);
++		void *head = n > 0 && hq >= priority && hq >= 0 && hq < 128 ? fld<void *>(rq, kRqQueues + (uint32_t)hq * 8) : nullptr;
++		if (head && hcClass(gQos(head, kQosPolicy), gMode) == 2) {
++			// shortcut: only a lone queued thread (each queued thread then has its own signalled core); with more queued, fgup corrects later
++			if (n == 1 && pComing()) {
++				const bool idle = fld<int>(processor, kProcState) == 4;   // woken by an unrelated interrupt: nobody chose this core
++				gPkSt[idle ? 0 : 1]++;
++				if (gFgPick && (idle || gOnePset)) {
++					// idle: must_idle (as strict mode) so a multi-pset thread_select does not spin in its steal loop. Not idle,
++					// one pset: plain NULL; thread_select keeps a current thread that may continue, else goes idle.
++					if (idle) *reinterpret_cast<volatile bool *>((uint8_t *)processor + kProcMustIdle) = true;
++					gPkSt[2]++;
++					return nullptr;
++				}
++			} else gPkSt[3]++;
++		}
++	}
+ 	return FunctionCast(ctHook, gCtOrg)(processor, priority, prev, reason);
+ }
+ static bool anyIdle(uint64_t mask) {
+@@ -426,6 +461,7 @@
+ 		for (int i = 0; i < 3; i++) gSmtSt[i] = 0;
+ 		for (int i = 0; i < 3; i++) gLpSt[i] = 0;
+ 		gFgUpSt = 0;
++		for (int i = 0; i < 4; i++) gPkSt[i] = 0;
+ 		for (int i = 0; i < 5; i++) gOcc[i] = 0;
+ 		if (secs && gOccTc && gState == 1) {
+ 			uint64_t end; clock_interval_to_deadline(secs, kSecondScale, &end);
+@@ -439,7 +475,8 @@
+ 	         gState, gStrictOk ? " strict-ok" : "", gSmtAware ? (gSmtOn ? " smt" : " smt-off") : "", gTput ? " tput" : "",
+ 	         gMode, gPowerAuto ? " auto" : "", gPMask, gEMask, gLMask, gLp, gOffResolved || gStrictResolved ? "sig" : "tab", gSt[0], gSt[1], gSt[2], gSt[3], gSt[4], gSt[5], gSt[7], gSt[6], gSt[8], gSt[9], gSmtSt[0], gSmtSt[1], gSmtSt[2]);
+ 	if (len > 0 && (size_t)len < sizeof(s))
+-		len += snprintf(s + len, sizeof(s) - (size_t)len, " | fgup %d moved %llu", gFgUp, gFgUpSt);
++		len += snprintf(s + len, sizeof(s) - (size_t)len, " | fgup %d moved %llu | fgpick %d%s left %llu (E idle %llu busy %llu) other %llu",
++		                gFgUp, gFgUpSt, gFgPick, gOnePset ? "" : " multi-pset", gPkSt[2], gPkSt[0], gPkSt[1], gPkSt[3]);
+ 	if (gLMask && len > 0 && (size_t)len < sizeof(s))
+ 		len += snprintf(s + len, sizeof(s) - (size_t)len, " | LP bg %llu fg %llu strict %llu", gLpSt[0], gLpSt[1], gLpSt[2]);
+ 	if (const uint64_t ns = gOcc[0]; ns && len > 0 && (size_t)len < sizeof(s)) {
+@@ -512,6 +549,12 @@
+ 	return e;
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, hc_fgup, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, fgUpSysctl, "I", "");
++static int fgPickSysctl SYSCTL_HANDLER_ARGS {   // root only; 0 = 0.5.3 behaviour (the counters keep counting)
++	int v = gFgPick; const int e = sysctl_handle_int(oidp, &v, 0, req);
++	if (!e && req->newptr) { gFgPick = v ? 1 : 0; hcLog("fgpick %d", gFgPick); }
++	return e;
++}
++SYSCTL_PROC(_debug, OID_AUTO, hc_fgpick, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, fgPickSysctl, "I", "");
+ static IOService *gPwrSrc = nullptr;
+ static thread_call_t gPwrTc = nullptr;
+ static volatile int gLastAC = -1;
+@@ -978,6 +1021,10 @@
+ 		}
+ 	} else patcher.clearError();
+ 	if (!gStrictOk) hcLog("scheduler: strict mode unavailable (table/signature/route)");
++	else {   // kProcPset is final here (table or signatures)
++		void *ps = nullptr; gOnePset = true;
++		for (uint32_t i = 0; i < 64; i++) if (void *p = gProcArray[i]) { void *q = fld<void *>(p, kProcPset); if (!ps) ps = q; else if (q != ps) gOnePset = false; }
++	}
+ 	int m = 2;
+ 	if (PE_parse_boot_argn("hcmode", &m, sizeof(m))) m = m < 0 ? 0 : m > 4 ? 4 : m;
+ 	if (m == 4 && !gStrictOk) m = 3;
+@@ -988,8 +1035,8 @@
+ 	gOccTc = thread_call_allocate(occTick, nullptr);
+ 	gMode = m;   // published last: every hook and global above is in place
+ 	gState = 1;
+-	if (gStrictOk) sysctl_register_oid(&sysctl__debug_hc_fgup);   // fgup lives in the avoid hook
+-	else gFgUp = 0;
++	if (gStrictOk) { sysctl_register_oid(&sysctl__debug_hc_fgup); sysctl_register_oid(&sysctl__debug_hc_fgpick); }   // avoid / choose_thread hooks
++	else { gFgUp = 0; gFgPick = 0; }
+ 	if (gSmtAware) { sysctl_register_oid(&sysctl__debug_hc_smt); sysctl_register_oid(&sysctl__debug_hc_tput); }
+ 	hcLog("scheduler: hooked, mode %d%s%s", gMode, gStrictOk ? ", strict available" : "", gSmtAware ? ", SMT aware" : "");
+ }
+@@ -1065,7 +1112,7 @@
+ 	}
+ 	sysctl_register_oid(&sysctl__debug_hc_power);
+ 	if (checkKernelArgument("-hcpwrpoll")) gPwrPollAlways = true;
+-	hcLog("power poll: %s (0.5.3 cpu-perf fgup)", gPowerAuto || gPwrPollAlways ? "every 5 s" : "off (hcpower unset)");
++	hcLog("power poll: %s (0.5.4 cpu-perf fgpick)", gPowerAuto || gPwrPollAlways ? "every 5 s" : "off (hcpower unset)");
+ 	if (gState == 1 && (gPwrTc = thread_call_allocate(pwrTick, nullptr)) && gPwrSrc) thread_call_enter(gPwrTc);
+ }
+ 
+--- /Users/bangmaple/hackintosh/src/cpu-perf/IntelHybridCores/Info.plist	2026-12-19 19:02:19
++++ Info.plist	2026-12-19 22:24:01
+@@ -15,9 +15,9 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>0.5.3</string>
++	<string>0.5.4</string>
+ 	<key>CFBundleVersion</key>
+-	<string>0.5.3</string>
++	<string>0.5.4</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>io.github.rodgod-rr.IntelHybridCores</key>

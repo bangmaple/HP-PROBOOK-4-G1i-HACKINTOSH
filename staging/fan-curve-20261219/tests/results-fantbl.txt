@@ -1,0 +1,4 @@
+new.mac       ECRG=1 loaded=True XFTB=['0x0', '0x1', '0x1', '0x1', '0x0'] AFAN=[0, 1, 1, 0] other=[('FTGC', '0x41'), ('FRDC', '0x41'), ('CRZN', '0x0')] errors=0 OK
+new.mac       ECRG=0 loaded=True XFTB=['0x100', '0x100', '0x100', '0x100', '0x100'] AFAN=[0, 0, 0, 0] other=[('FTGC', '0x41'), ('FRDC', '0x41'), ('CRZN', '0x0')] errors=0 OK
+pristine.win  ECRG=1 loaded=True XFTB=['0x100', '0x100', '0x100', '0x100', '0x100'] AFAN=[0, 0, 0, 0] other=[('FTGC', '0x41'), ('FRDC', '0x41'), ('CRZN', '0x1')] errors=0 OK
+RESULT PASS

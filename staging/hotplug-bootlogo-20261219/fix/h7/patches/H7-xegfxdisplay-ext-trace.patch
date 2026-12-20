@@ -1,0 +1,203 @@
+diff -ru h6/XeGfxDisplay/src/XeGfxDisplay.cpp h7/XeGfxDisplay/src/XeGfxDisplay.cpp
+--- h6/XeGfxDisplay/src/XeGfxDisplay.cpp	2026-12-20 19:00:19
++++ h7/XeGfxDisplay/src/XeGfxDisplay.cpp	2026-12-20 19:13:25
+@@ -72,23 +72,23 @@
+ /* H1: debug.xegfxdisplay_conn_enable (root only, default 1): the built-in panel answers kConnectionEnable /
+  * kConnectionCheckEnable with 1, as the external framebuffer already answers its own state.  0 = the old answer (the
+  * base class's), for A/B tests.  Registered once, at the first framebuffer start. */
+-/* hotplug-h6: debug.xegfxdisplay_trace_attr (root writes, default 1): log the first 300 IOGraphics attribute calls on the
++/* hotplug-h7: debug.xegfxdisplay_trace_attr (root writes, default 1): log the first 300 IOGraphics attribute calls on the
+  * built-in framebuffer (selector as four characters, 'G'et/'S'et, whether per connection), to show who asks what while the
+  * external is plugged.  Logging only; 0 = silent. */
+-static int gH5Trace = 1;
+-static int gH5Budget = 300;
++int gH5Trace = 1;
++int gH5Budget = 300;
+ static unsigned gH5InfoCalls;
+ SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_trace_budget, CTLFLAG_RW | CTLFLAG_LOCKED, &gH5Budget, 0,
+-           "calls the hotplug-h6 trace may still log; write 300 to re-arm before a replug");
++           "calls the hotplug-h7 trace may still log; write 300 to re-arm before a replug");
+ #define H5_EVT(fmt, ...) do { \
+     if (gH5Trace && (fConn.caps & XEGFX_CONN_CAP_INTERNAL) && gH5Budget > 0) { gH5Budget--; \
+-        XLOG("hotplug-h6: internal event " fmt, ##__VA_ARGS__); } } while (0)
++        XLOG("hotplug-h7: internal event " fmt, ##__VA_ARGS__); } } while (0)
+ SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_trace_attr, CTLFLAG_RW | CTLFLAG_LOCKED, &gH5Trace, 0,
+            "1 = trace IOGraphics attribute calls on the built-in framebuffer (hotplug-h5); 0 = off");
+ #define H5_NOISY(sel) ((sel) == 'hdcs' || (sel) == 'hdcp' || (sel) == 'sHDC' || (sel) == 'crsr' || (sel) == 'mirr')
+ #define H5_TRACE(kind, conn, sel, val) do { \
+     if (gH5Trace && !H5_NOISY((unsigned)(sel)) && (fConn.caps & XEGFX_CONN_CAP_INTERNAL) && gH5Budget > 0) { gH5Budget--; \
+-        XLOG("hotplug-h6: internal %c%s '%c%c%c%c' val 0x%lx", (kind), (conn) ? "C" : "", \
++        XLOG("hotplug-h7: internal %c%s '%c%c%c%c' val 0x%lx", (kind), (conn) ? "C" : "", \
+              (char)((sel) >> 24), (char)((sel) >> 16), (char)((sel) >> 8), (char)(sel), (unsigned long)(val)); } } while (0)
+ static int gH2ConnChanged = 1;   /* hotplug-h2: debug.xegfxdisplay_conn_changed */
+ SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_conn_changed, CTLFLAG_RW | CTLFLAG_LOCKED, &gH2ConnChanged, 0,
+diff -ru h6/XeGfxDisplay/src/XeGfxExtDisplay.cpp h7/XeGfxDisplay/src/XeGfxExtDisplay.cpp
+--- h6/XeGfxDisplay/src/XeGfxExtDisplay.cpp	2026-12-20 18:59:13
++++ h7/XeGfxDisplay/src/XeGfxExtDisplay.cpp	2026-12-20 19:13:25
+@@ -26,6 +26,15 @@
+ #define detailedTimingModeID __reservedA[0]
+ #endif
+ 
++extern int gH5Trace, gH5Budget;        /* hotplug-h7: the same sysctls as the built-in trace (XeGfxDisplay.cpp) */
++static uint64_t h7Ms(void) { uint64_t a, ns; clock_get_uptime(&a); absolutetime_to_nanoseconds(a, &ns); return ns / 1000000u; }
++#define H7_NOISY(sel) ((sel) == 'hdcs' || (sel) == 'hdcp' || (sel) == 'sHDC' || (sel) == 'crsr' || (sel) == 'mirr')
++static bool gH7Probed, gH7InfoLogged;
++#define H7(fmt, ...) do { if (gH5Trace && gH5Budget > 0) { gH5Budget--; \
++    IOLog(XEGFX_DISPLAY_LOG_PREFIX "hotplug-h7: ext%s up %llu ms edid %u online %d " fmt "\n", fIdx >= 2 ? "/2" : "", \
++          (unsigned long long)h7Ms(), (unsigned)fEdidLen, fOnline ? 1 : 0, ##__VA_ARGS__); } } while (0)
++#define H7_PROBE() do { if (!gH7Probed) { gH7Probed = true; H7("FIRST IOGraphics call"); } } while (0)
++
+ #define XXLOG(fmt, ...) IOLog(XEGFX_DISPLAY_LOG_PREFIX "X3%s: " fmt "\n", fIdx >= 2 ? "/2" : "", ##__VA_ARGS__)	/* X4: "X3/2" = pipe C */
+ 
+ OSDefineMetaClassAndStructors(XeGfxExtFramebuffer, IOFramebuffer)
+@@ -169,6 +178,8 @@
+     XXLOG("%u mode(s), current %ux%u@%u.%03u (id %d), EDID %u B, %ux%u mm, pipe %u", fModeCount,
+           fModes[fCur].x.hdisplay, fModes[fCur].x.vdisplay, fModes[fCur].x.refreshMHz / 1000u,
+           fModes[fCur].x.refreshMHz % 1000u, (int)fModes[fCur].id, fEdidLen, fWidthMm, fHeightMm, info.pipe);
++    if (fEdidLen >= 128)
++        H7("EDID valid now (%u B)", (unsigned)fEdidLen);
+     if (fEdidLen >= 128) {
+         if (OSData *d = OSData::withBytes(fEdid, fEdidLen)) {
+             setProperty("XeGfxExtEdid", d);       /* for diagnostics; IODisplay reads it through getDDCBlock */
+@@ -415,12 +426,28 @@
+         all[i] = fModes[i].id;
+     for (uint32_t k = 0; k < fNRotDT; k++)
+         all[fModeCount + k] = (IODisplayModeID)fRotDT[k].detailedTimingModeID;
++    H7_PROBE();
++    H7("getDisplayModes %u ids: first 0x%x last 0x%x (%u plain + %u scaled)", (unsigned)(fModeCount + fNRotDT),
++       fModeCount ? (unsigned)fModes[0].id : 0u, fModeCount + fNRotDT ? (unsigned)all[fModeCount + fNRotDT - 1] : 0u,
++       (unsigned)fModeCount, (unsigned)fNRotDT);
+     return kIOReturnSuccess;
+ }
+ 
+ IOReturn
+ XeGfxExtFramebuffer::getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info)
+ {
++    IOReturn r = getInformationForDisplayModeImpl(mode, info);
++    H7_PROBE();
++    if (r != kIOReturnSuccess || !gH7InfoLogged)
++        H7("getInformationForDisplayMode 0x%x -> 0x%x flags 0x%x %ux%u", (unsigned)mode, (unsigned)r,
++           info ? (unsigned)info->flags : 0u, info ? (unsigned)info->nominalWidth : 0u, info ? (unsigned)info->nominalHeight : 0u);
++    gH7InfoLogged = true;
++    return r;
++}
++
++IOReturn
++XeGfxExtFramebuffer::getInformationForDisplayModeImpl(IODisplayModeID mode, IODisplayModeInformation *info)
++{
+     int k = rotIndex(mode);
+     if (k >= 0 && info) {   /* X3r: a rotated desktop on base mode fRotBase[k] */
+         const Mode *b = &fModes[fRotBase[k]];
+@@ -507,6 +534,15 @@
+ IOReturn
+ XeGfxExtFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth)
+ {
++    IOReturn r = setDisplayModeImpl(mode, depth);
++    H7_PROBE();
++    H7("setDisplayMode 0x%x depth %d -> 0x%x (cur 0x%x)", (unsigned)mode, (int)depth, (unsigned)r, (unsigned)fCurId);
++    return r;
++}
++
++IOReturn
++XeGfxExtFramebuffer::setDisplayModeImpl(IODisplayModeID mode, IOIndex depth)
++{
+     uint32_t rot = 0;
+     int i = modeIndex(mode);
+     const int k = rotIndex(mode);
+@@ -740,6 +776,34 @@
+ IOReturn
+ XeGfxExtFramebuffer::getAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t *value)
+ {
++    IOReturn r = getAttributeForConnectionImpl(connectIndex, attribute, value);
++    H7_PROBE();
++    if (!H7_NOISY((unsigned)attribute))
++        H7("GC '%c%c%c%c' idx %d -> 0x%x val 0x%lx", (char)(attribute >> 24), (char)(attribute >> 16), (char)(attribute >> 8),
++           (char)attribute, (int)connectIndex, (unsigned)r, (unsigned long)(value && r == kIOReturnSuccess ? *value : 0));
++    return r;
++}
++
++IOReturn
++XeGfxExtFramebuffer::getAppleSense(IOIndex, UInt32 *, UInt32 *, UInt32 *, UInt32 *)
++{
++    H7_PROBE();
++    H7("getAppleSense -> Unsupported");
++    return kIOReturnUnsupported;
++}
++
++bool
++XeGfxExtFramebuffer::hasDDCConnect(IOIndex)
++{
++    const bool r = fOnline && fEdidLen >= 128;
++    H7_PROBE();
++    H7("hasDDCConnect -> %d", r ? 1 : 0);
++    return r;
++}
++
++IOReturn
++XeGfxExtFramebuffer::getAttributeForConnectionImpl(IOIndex connectIndex, IOSelect attribute, uintptr_t *value)
++{
+     if (connectIndex != 0)
+         return kIOReturnBadArgument;
+     switch (attribute) {
+@@ -782,6 +846,16 @@
+ XeGfxExtFramebuffer::getDDCBlock(IOIndex connectIndex, UInt32 blockNumber, IOSelect blockType,
+                                  IOOptionBits options, UInt8 *data, IOByteCount *length)
+ {
++    IOReturn r = getDDCBlockImpl(connectIndex, blockNumber, blockType, options, data, length);
++    H7_PROBE();
++    H7("getDDCBlock %u type 0x%x -> 0x%x", (unsigned)blockNumber, (unsigned)blockType, (unsigned)r);
++    return r;
++}
++
++IOReturn
++XeGfxExtFramebuffer::getDDCBlockImpl(IOIndex connectIndex, UInt32 blockNumber, IOSelect blockType,
++                                 IOOptionBits options, UInt8 *data, IOByteCount *length)
++{
+     (void)options;
+     if (connectIndex != 0 || blockType != kIODDCBlockTypeEDID || blockNumber == 0 || blockNumber * 128u > fEdidLen)
+         return kIOReturnUnsupported;
+@@ -946,6 +1020,9 @@
+         : (IODetailedTimingInformationV2 *)description;
+     int base = -1; uint32_t rot = 0; const char *why = "";
+     const bool ok = rotTimingOk(dt, &base, &rot, &why);
++    H7_PROBE();
++    H7("validate %ux%u scaled %ux%u id 0x%x -> %s", (unsigned)dt->horizontalActive, (unsigned)dt->verticalActive,
++       (unsigned)dt->horizontalScaled, (unsigned)dt->verticalScaled, (unsigned)dt->detailedTimingModeID, ok ? "OK" : why);
+     static SInt32 logged;
+     if (OSIncrementAtomic(&logged) < 48 || ok)
+         XXLOG("validate %ux%u scaled %ux%u flags 0x%x clk %llu -> %s", (unsigned)dt->horizontalActive,
+diff -ru h6/XeGfxDisplay/src/XeGfxExtDisplay.h h7/XeGfxDisplay/src/XeGfxExtDisplay.h
+--- h6/XeGfxDisplay/src/XeGfxExtDisplay.h	2026-12-20 18:59:13
++++ h7/XeGfxDisplay/src/XeGfxExtDisplay.h	2026-12-20 19:13:25
+@@ -110,9 +110,14 @@
+                                                uintptr_t *value) APPLE_KEXT_OVERRIDE;
+     virtual IOReturn setAttributeForConnection(IOIndex connectIndex, IOSelect attribute,
+                                                uintptr_t value) APPLE_KEXT_OVERRIDE;
+-    virtual IOReturn getAppleSense(IOIndex, UInt32 *, UInt32 *, UInt32 *, UInt32 *) APPLE_KEXT_OVERRIDE
+-                     { return kIOReturnUnsupported; }
+-    virtual bool     hasDDCConnect(IOIndex) APPLE_KEXT_OVERRIDE { return fOnline && fEdidLen >= 128; }
++    virtual IOReturn getAppleSense(IOIndex, UInt32 *, UInt32 *, UInt32 *, UInt32 *) APPLE_KEXT_OVERRIDE;
++    virtual bool     hasDDCConnect(IOIndex) APPLE_KEXT_OVERRIDE;
++    IOReturn getAttributeForConnectionImpl(IOIndex connectIndex, IOSelect attribute, uintptr_t *value);
++    IOReturn getDDCBlockImpl(IOIndex connectIndex, UInt32 blockNumber, IOSelect blockType,
++                             IOOptionBits options, UInt8 *data, IOByteCount *length);
++    IOReturn getInformationForDisplayModeImpl(IODisplayModeID mode, IODisplayModeInformation *info);
++    IOReturn setDisplayModeImpl(IODisplayModeID mode, IOIndex depth);
++    IOReturn validateDetailedTimingImpl(void *description, IOByteCount size);
+     virtual IOReturn getDDCBlock(IOIndex connectIndex, UInt32 blockNumber, IOSelect blockType,
+                                  IOOptionBits options, UInt8 *data, IOByteCount *length) APPLE_KEXT_OVERRIDE;
+ 
+--- h6/XeGfxDisplay/Info.plist	2026-12-20 19:00:28
++++ h7/XeGfxDisplay/Info.plist	2026-12-20 19:13:25
+@@ -15,9 +15,9 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>0.7.8</string>
++	<string>0.7.9</string>
+ 	<key>CFBundleVersion</key>
+-	<string>0.7.8</string>
++	<string>0.7.9</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>XeGfxExtFramebuffer</key>
