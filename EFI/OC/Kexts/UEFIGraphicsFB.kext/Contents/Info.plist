@@ -21,7 +21,7 @@
 		<string>MacOSX</string>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>1.0.0</string>
+	<string>1.0.1</string>
 	<key>DTCompiler</key>
 	<string>com.apple.compilers.llvm.clang.1_0</string>
 	<key>DTPlatformBuild</key>
@@ -52,6 +52,8 @@
 			<string>display</string>
 			<key>IOProviderClass</key>
 			<string>AppleACPIPlatformExpert</string>
+			<key>IOResourceMatch</key>
+			<string>HPSafeBootGOP</string>
 			<key>name</key>
 			<data>
 			ZGlzcGxheQA=

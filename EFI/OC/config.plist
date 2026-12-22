@@ -1567,11 +1567,29 @@
 				<key>Arch</key>
 				<string>Any</string>
 				<key>BundlePath</key>
+				<string>SafeBootGOPGate.kext</string>
+				<key>Comment</key>
+				<string>SafeBootGOPGate 1.0.0: publish HPSafeBootGOP only with -x</string>
+				<key>Enabled</key>
+				<true/>
+				<key>ExecutablePath</key>
+				<string>Contents/MacOS/SafeBootGOPGate</string>
+				<key>MaxKernel</key>
+				<string></string>
+				<key>MinKernel</key>
+				<string></string>
+				<key>PlistPath</key>
+				<string>Contents/Info.plist</string>
+			</dict>
+			<dict>
+				<key>Arch</key>
+				<string>Any</string>
+				<key>BundlePath</key>
 				<string>UEFIGraphicsFB.kext</string>
 				<key>Comment</key>
-				<string>UEFIGraphicsFB 1.0.0 - GOP framebuffer for unsupported Arc 140T (7D51)</string>
+				<string>UEFIGraphicsFB 1.0.1 gated: matches only with IOResources HPSafeBootGOP (safe boot)</string>
 				<key>Enabled</key>
-				<false/>
+				<true/>
 				<key>ExecutablePath</key>
 				<string>Contents/MacOS/UEFIGraphicsFB</string>
 				<key>MaxKernel</key>
