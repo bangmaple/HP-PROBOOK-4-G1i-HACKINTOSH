@@ -27,17 +27,30 @@ final class HPDeviceSource: NSObject, CMIOExtensionDeviceSource {
     private var descs: [CMVideoFormatDescription] = []
     private var placeholders: [CVPixelBuffer?] = []
 
+    // All modes are always advertised (1080p default). A forced output resolution does not change the format
+    // list: 1.0.9 exited the extension to re-advertise only the forced mode, which removed the "HP 5MP HD"
+    // device from every running app (it vanished from their camera menus). Instead the forced size is the
+    // size of the frames actually sent; each sample buffer carries its own format description, so clients
+    // see the real dimensions. status "fmt" reports the effective output mode to the host.
+    private let modeMap: [Int] = Array(0..<HPCam.modes.count)
+    static let forcedModeKey = "forcedMode"
+    private var forced: Int  // HPCam.modes index or -1 (auto); guarded by q
+
     init(localizedName: String) {
+        let f = UserDefaults.standard.object(forKey: HPDeviceSource.forcedModeKey) as? Int ?? -1
+        forced = (0..<HPCam.modes.count).contains(f) ? f : -1
         super.init()
+        status.formatIndex = modeMap[0]
         var formats: [CMIOExtensionStreamFormat] = []
         let dur = CMTime(value: 1, timescale: HPCam.fps)
-        for m in HPCam.modes {
+        for (gi, m) in HPCam.modes.enumerated() {
             var d: CMVideoFormatDescription?
             CMVideoFormatDescriptionCreate(allocator: kCFAllocatorDefault, codecType: kCVPixelFormatType_32BGRA,
                                            width: m.width, height: m.height, extensions: nil, formatDescriptionOut: &d)
             guard let desc = d else { fatalError("format description") }
             descs.append(desc)
             placeholders.append(nil)
+            guard modeMap.contains(gi) else { continue }
             formats.append(CMIOExtensionStreamFormat(formatDescription: desc, maxFrameDuration: dur,
                                                      minFrameDuration: dur, validFrameDurations: nil))
         }
@@ -66,19 +79,43 @@ final class HPDeviceSource: NSObject, CMIOExtensionDeviceSource {
 
     // MARK: status published to the host app
 
-    var statusString: String { q.sync { status.encoded } }
-    var activeIndex: Int { q.sync { status.formatIndex } }
+    // Runs on q. Mode of the frames actually sent: the forced one, else the one the client negotiated.
+    private var outIndex: Int { forced >= 0 ? forced : status.formatIndex }
+    private var encodedLocked: String { var st = status; st.formatIndex = outIndex; return st.encoded }
+    var statusString: String { q.sync { encodedLocked } }
+    var activeIndex: Int { q.sync { modeMap.firstIndex(of: status.formatIndex) ?? 0 } }
 
+    /// Host request "res=N" (N = HPCam.modes index, -1 = auto). Saved and applied live: the host sees the new
+    /// "fmt" in the status, renders at that size, and forward() accepts it. No restart, the device stays.
+    func requestForcedMode(_ n: Int) {
+        let want = (0..<HPCam.modes.count).contains(n) ? n : -1
+        q.async {
+            guard want != self.forced else { return }
+            hpLog.log("forced output mode \(self.forced) -> \(want)")
+            self.forced = want
+            UserDefaults.standard.set(want, forKey: Self.forcedModeKey)
+            self.republish()
+        }
+    }
+
+    private var lastPublished = ""
+
+    // Notifies only when the value changed. The host pings (writes) the property before each read and
+    // listens for change notifications; notifying on every ping fed back into another read + ping,
+    // a busy loop that burned ~55% CPU in both processes.
     private func publishLocked() {
-        source.stream.notifyPropertiesChanged([hpStatusProperty: CMIOExtensionPropertyState<AnyObject>(value: status.encoded as NSString)])
+        let v = encodedLocked
+        guard v != lastPublished else { return }
+        lastPublished = v
+        source.stream.notifyPropertiesChanged([hpStatusProperty: CMIOExtensionPropertyState<AnyObject>(value: v as NSString)])
     }
 
     func republish() { q.async { self.publishLocked() } }
 
     func setActiveIndex(_ i: Int) {
         q.async {
-            guard i >= 0, i < HPCam.modes.count else { return }
-            self.status.formatIndex = i
+            guard i >= 0, i < self.modeMap.count else { return }
+            self.status.formatIndex = self.modeMap[i]
             self.publishLocked()
         }
     }
@@ -113,7 +150,7 @@ final class HPDeviceSource: NSObject, CMIOExtensionDeviceSource {
         guard status.running else { return }
         let now = DispatchTime.now().uptimeNanoseconds
         guard now &- lastRealFrame > 400_000_000 else { return }
-        let idx = status.formatIndex
+        let idx = outIndex
         guard let pb = placeholder(idx) else { return }
         let pts = CMClockGetTime(CMClockGetHostTimeClock())
         var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: HPCam.fps), presentationTimeStamp: pts, decodeTimeStamp: .invalid)
@@ -196,8 +233,8 @@ final class HPDeviceSource: NSObject, CMIOExtensionDeviceSource {
     // Runs on q.
     private func forward(_ sbuf: CMSampleBuffer) {
         guard status.running, let pb = CMSampleBufferGetImageBuffer(sbuf) else { return }
-        let m = HPCam.modes[status.formatIndex]
-        // Drop frames from before a client changed the format.
+        let m = HPCam.modes[outIndex]
+        // Drop frames from before the client or the forced output changed the size.
         guard CVPixelBufferGetWidth(pb) == Int(m.width), CVPixelBufferGetHeight(pb) == Int(m.height) else { return }
         lastRealFrame = DispatchTime.now().uptimeNanoseconds
         source.stream.send(sbuf, discontinuity: [], hostTimeInNanoseconds: hostNs(sbuf.presentationTimeStamp))
@@ -239,7 +276,10 @@ final class HPSourceStream: NSObject, CMIOExtensionStreamSource {
     func setStreamProperties(_ streamProperties: CMIOExtensionStreamProperties) throws {
         if let i = streamProperties.activeFormatIndex { owner.setActiveIndex(i) }
         // The host "pings" the status property before reading it to force a refresh.
-        if streamProperties.propertiesDictionary[hpStatusProperty] != nil { owner.republish() }
+        if let st = streamProperties.propertiesDictionary[hpStatusProperty] {
+            if let v = st.value as? String, v.hasPrefix("res="), let n = Int(v.dropFirst(4)) { owner.requestForcedMode(n) }
+            owner.republish()
+        }
     }
 
     func authorizedToStartStream(for client: CMIOExtensionClient) -> Bool { true }

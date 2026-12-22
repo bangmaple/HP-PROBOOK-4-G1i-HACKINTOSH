@@ -20,10 +20,13 @@ if let flag = args.first, ["--activate", "--deactivate", "--status"].contains(fl
     DispatchQueue.main.asyncAfter(deadline: .now() + 600) { print("timed out waiting"); exit(2) }
     app.run()
 } else {
-    // Single instance.
-    let me = ProcessInfo.processInfo.processIdentifier
-    let others = NSRunningApplication.runningApplications(withBundleIdentifier: HPCam.hostBundleID).filter { $0.processIdentifier != me }
-    if !others.isEmpty { exit(0) }
+    // Single instance among menu-bar (agent) instances only. Counting every process with the
+    // bundle id made the LaunchAgent copy exit when install.sh ran `--status` at the same moment
+    // (exit 0, so KeepAlive SuccessfulExit=false never restarted it). An flock is held for the
+    // process lifetime and released by the kernel on exit, so a crash never leaves a stale lock.
+    let lockPath = NSTemporaryDirectory() + "com.hp5mphd.vcam.agent.lock"
+    let lockFD = open(lockPath, O_CREAT | O_RDWR, 0o600)
+    if lockFD < 0 || flock(lockFD, LOCK_EX | LOCK_NB) != 0 { exit(0) }
     let delegate = AppDelegate()
     app.delegate = delegate
     app.run()

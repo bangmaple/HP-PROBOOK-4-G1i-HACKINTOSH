@@ -44,6 +44,8 @@ final class Controller {
         let d = UserDefaults.standard
         var s = PipelineSettings()
         if d.object(forKey: "sharpness") != nil { s.sharpness = d.float(forKey: "sharpness") }
+        if d.object(forKey: "sharpRadius") != nil { s.sharpRadius = d.float(forKey: "sharpRadius") }
+        if d.object(forKey: "noiseLevel") != nil { s.noiseLevel = d.float(forKey: "noiseLevel") }
         s.noiseReduction = d.bool(forKey: "noiseReduction")
         if d.object(forKey: "lanczos") != nil { s.lanczos = d.bool(forKey: "lanczos") }
         batterySaver = d.bool(forKey: "batterySaver")
@@ -53,7 +55,16 @@ final class Controller {
 
     private func setState(_ s: String) {
         statLock.lock(); let changed = _state != s; _state = s; statLock.unlock()
-        if changed { DispatchQueue.main.async { self.onChange?() } }
+        if changed {
+            DispatchQueue.main.async { self.onChange?() }
+            // Plain-text state log (NSLog text is <private> in the unified log). Truncated at 64 KB.
+            let path = NSTemporaryDirectory() + "hp5mphd-state.log"
+            let line = "\(Date()) \(s)\n"
+            if let h = FileHandle(forWritingAtPath: path) {
+                if (try? h.seekToEnd()) ?? 0 > 65536 { try? h.truncate(atOffset: 0) }
+                h.write(line.data(using: .utf8)!); try? h.close()
+            } else { try? line.write(toFile: path, atomically: false, encoding: .utf8) }
+        }
     }
 
     // MARK: settings (menu)
@@ -67,6 +78,8 @@ final class Controller {
         d.set(s.sharpness, forKey: "sharpness")
         d.set(s.noiseReduction, forKey: "noiseReduction")
         d.set(s.lanczos, forKey: "lanczos")
+        d.set(s.sharpRadius, forKey: "sharpRadius")
+        d.set(s.noiseLevel, forKey: "noiseLevel")
     }
 
     var lowPowerOnBattery: Bool {
@@ -86,10 +99,20 @@ final class Controller {
         UserDefaults.standard.set(r.rawValue, forKey: "renderer")
     }
 
+    /// Output resolution forced on the virtual camera: HPCam.modes index, -1 = auto (all modes offered).
+    var forcedMode: Int {
+        get { UserDefaults.standard.object(forKey: "forcedMode") as? Int ?? -1 }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "forcedMode")
+            ctl.async { self.link.sendForcedMode(newValue) }
+        }
+    }
+
     // MARK: lifecycle
 
     func start() {
         link.onStatusNotification = { [weak self] in self?.ctl.async { self?.evaluate() } }
+        link.watchDevices()
         capture.onFrame = { [weak self] pb in self?.handleFrame(pb) }
         capture.onEvent = { [weak self] msg in
             NSLog("hp5mphd capture event: %@", msg)
@@ -142,6 +165,8 @@ final class Controller {
                 return
             }
             NSLog("hp5mphd: connected to virtual camera")
+            // Re-assert the saved output resolution; the extension ignores an unchanged value.
+            link.sendForcedMode(forcedMode)
         }
         guard let st = link.readStatus() else {
             // Extension went away (crash, upgrade, deactivation). Drop everything and reconnect on the next tick.

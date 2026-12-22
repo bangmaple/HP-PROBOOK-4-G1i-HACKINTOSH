@@ -1,0 +1,66 @@
+--- /tmp/xg_vm.c.58	2026-12-22 01:29:47
++++ gpu/xegfx/shim/src/fbsd/xg_vm.c	2026-12-22 01:30:03
+@@ -1133,7 +1133,7 @@
+ volatile u_long xg_shrink_st_hot;		/* swapout candidates skipped: restored before */
+ volatile u_long xg_shrink_st_objs, xg_shrink_st_freed, xg_shrink_st_zero, xg_shrink_st_stored, xg_shrink_st_restored,
+     xg_shrink_st_busy, xg_shrink_st_wired, xg_shrink_st_nostore, xg_shrink_st_discarded, xg_shrink_st_kept;
+-const char xg_shrink_marker[] __attribute__((used)) = "xegfx-shrink-20261222c";
++const char xg_shrink_marker[] __attribute__((used)) = "xegfx-shrink-20261222d";
+ 
+ /* the i915 shrinker asks before it puts a BO's pages, so a full store does not cost a refault for nothing */
+ bool
+--- /tmp/shrinker.c.58	2026-12-22 01:29:47
++++ gpu/xkpi/src/i915/i915_gem_shrinker.c	2026-12-22 01:29:55
+@@ -41,6 +41,7 @@
+ extern int xg_vm_pressure_raw(int wait, int cur);
+ volatile u_long xg_shrink_passes, xg_shrink_scanned, xg_shrink_released, xg_shrink_wakeups, xg_shrink_errors;
+ volatile int xg_shrink_level = -1, xg_shrink_thread;
++extern volatile u_long xg_shrink_st_objs;	/* xg_vm.c: BOs put in the store */
+ 
+ static bool xg_shrink_swappable(struct drm_i915_gem_object *obj)
+ {
+@@ -512,14 +513,25 @@
+ 		}
+ 		xg_shrink_level = level;
+ 		/*
+-		 * xegfx-shrink-20261222c: one pass per rise of the level, not one every 10 s while it stays raised.
+-		 * What the first pass left is busy or hot, so repeat passes only cycled restored BOs out and back in.
++		 * xegfx-shrink-20261222d: one pass per rise of the level, then one every 10 s while it stays raised as
++		 * long as the last pass put a new BO in the store.  A restored BO is hot for good (xg_vm_object_hot), so
++		 * repeats never cycle one BO twice; 0.0.58 stopped after a first pass that only hit a hot 128 MB BO.
+ 		 */
+ 		if (level <= 0)
+ 			done = 0;
+-		else if (level <= 3 && level > done) {
+-			xg_shrink_pass(level);
+-			done = level;
++		else if (level <= 3) {
++			u_long objs = xg_shrink_st_objs;
++
++			if (level > done || done > 0) {
++				xg_shrink_pass(level);
++				done = xg_shrink_st_objs != objs ? level : -1;	/* -1: raised, nothing left to take */
++			}
++			if (done > 0) {
++				msleep(10000);
++				n = xg_vm_pressure_raw(0, 0);
++				level = n < 0 ? level : n;
++				continue;
++			}
+ 		}
+ 		n = xg_vm_pressure_raw(1, level < 0 ? 0 : level);	/* blocks until the level changes */
+ 		if (n < 0) {
+--- /tmp/Info.plist.58	2026-12-22 01:29:47
++++ gpu/xegfx/kext/Info.plist	2026-12-22 01:30:03
+@@ -13,9 +13,9 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>0.0.58</string>
++	<string>0.0.59</string>
+ 	<key>CFBundleVersion</key>
+-	<string>0.0.58</string>
++	<string>0.0.59</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>XeGfxResident</key>

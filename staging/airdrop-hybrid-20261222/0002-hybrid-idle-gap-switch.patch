@@ -1,0 +1,178 @@
+diff -ruN -x build -x .git wifi-airdrophybrid-20261221/include/AWDLHybridPeer.hpp wifi-airdrophybrid-20261222/include/AWDLHybridPeer.hpp
+--- wifi-airdrophybrid-20261221/include/AWDLHybridPeer.hpp	2026-12-21 22:53:17
++++ wifi-airdrophybrid-20261222/include/AWDLHybridPeer.hpp	2026-12-21 23:57:12
+@@ -1,4 +1,4 @@
+-// airdrop-hybrid-20261221: peer-aware hybrid (var 9 <-> var 12) and the 5 GHz own-channel picker, as pure functions
++// airdrop-hybrid-20261222 (0.7.13): peer-aware hybrid (var 9 <-> var 12) and the 5 GHz own-channel picker, as pure functions
+ // so the host tests can run them (tests/awdl_hybrid_peer.cpp). No firmware or radio here.
+ #pragma once
+ #include <stdint.h>
+@@ -31,6 +31,10 @@
+ constexpr uint64_t kSameChannelLifeUS = 10000000ULL;   // evidence counts for 10 s
+ constexpr uint64_t kShareTrialUS = 20000000ULL;        // the shared listener gets 20 s to see unicast data
+ constexpr uint64_t kShareBlockUS = 120000000ULL;       // then shared-first is off for 120 s (the GO runs as before)
++// An up GO may go back to the shared listener at a safe point: no unicast data to us for this long. AWDL syncs every 110 TU
++// (about 113 ms) and the 16-slot sequence is 16 x 16 TU (about 262 ms); a peer that is sending has data in every awake window, so
++// 1 s is at least 8 sync periods and 3 full sequences without a single data frame. Mid-transfer the rate was never below 34/s.
++constexpr uint64_t kShareGapUS = 1000000ULL;
+ 
+ // Shared-first trial: asked on each controller tick while macOS has demand. true = stay on / go to the shared
+ // listener (var 9); false = bring the GO up (var 12) as before. ucastSinceStart = unicast data frames to us since
+@@ -38,12 +42,19 @@
+ struct ShareTrial {
+     uint64_t startUS = 0, blockUntilUS = 0;
+     void reset() { startUS = 0; }
++    void clear() { startUS = 0; blockUntilUS = 0; }   // the switch was written: any old block is stale
+     bool step(bool enabled, bool sameChannelFresh, uint64_t now, uint32_t ucastSinceStart)
+     {
+-        if (!enabled || !sameChannelFresh || now < blockUntilUS) {
++        if (!enabled || now < blockUntilUS) {
+             startUS = 0;
+             return false;
+         }
++        if (startUS && ucastSinceStart)   // data flows on the shared listener: keep it while macOS has demand
++            return true;
++        if (!sameChannelFresh) {
++            startUS = 0;
++            return false;
++        }
+         if (!startUS) {
+             startUS = now;
+             return true;
+@@ -55,6 +66,13 @@
+         return false;
+     }
+ };
++
++// Is an up GO (var 12) at a safe point to go back to shared? lastUcastUS = the last unicast data frame to us since the GO came up
++// (0 = none yet: no transfer in flight). True when none yet, or none for kShareGapUS: a transfer in flight is never cut mid-burst.
++inline bool goIdleGap(uint64_t now, uint64_t lastUcastUS)
++{
++    return !lastUcastUS || (now >= lastUcastUS && now - lastUcastUS >= kShareGapUS);
++}
+ 
+ // The own-channel picker. Candidates are Apple's 5 GHz AWDL channels (149, 44), in that order; ok = usable here
+ // (active, not DFS, not no-IR), clear of the station's 80 MHz block, and named by the peer when it is known.
+diff -ruN -x build -x .git wifi-airdrophybrid-20261221/itlwm/hal_iwx/ItlIwx.cpp wifi-airdrophybrid-20261222/itlwm/hal_iwx/ItlIwx.cpp
+--- wifi-airdrophybrid-20261221/itlwm/hal_iwx/ItlIwx.cpp	2026-12-21 22:54:49
++++ wifi-airdrophybrid-20261222/itlwm/hal_iwx/ItlIwx.cpp	2026-12-21 23:57:34
+@@ -957,6 +957,7 @@
+ // airdrop-20261221: trace state, written without locks from the RX path and read by the tick (itlHybridTraceTick).
+ static volatile uint32_t itlHybridUcastRxN;          // unicast AWDL data frames to us since the last up-switch
+ static volatile uint64_t itlHybridUcastFirstUS;      // when the first one arrived (0 = none yet)
++static volatile uint64_t itlHybridUcastLastUS;       // airdrop-hybrid-20261222: when the latest one arrived (0 = none since the up-switch)
+ static uint32_t itlHybridUcastTraced, itlHybridChanTraced, itlHybridChanLast;
+ static uint64_t itlHybridPubUS, itlHybridUpUS;
+ // airdrop-hybrid-20261221 (sysctl debug.itl_hybrid_peer, 0 = off): peer-aware shared-first and the 5 GHz own-channel pick.
+@@ -1130,6 +1131,10 @@
+         if (!ok)
+             return EINVAL;
+         __atomic_store_n(var, uint32_t(val), __ATOMIC_RELAXED);
++        if (arg2 == 3) {   // airdrop-hybrid-20261222: a new mode is judged afresh by the next controller tick (a GO that is already up too)
++            itlHybridShare.clear();
++            itlHybridPubUS = 0;
++        }
+     }
+     return err;
+ }
+@@ -11455,6 +11460,7 @@
+             ++itlHybridDemandSrc[2];
+             if (!itlHybridUcastRxN++)
+                 itlHybridUcastFirstUS = now;
++            itlHybridUcastLastUS = now;
+             itlHybridDemandUS = now;
+         }
+         return;
+@@ -27386,10 +27392,11 @@
+     const bool shareOn = (itlHybridPeerMode & ItlAWDL::kHybridPeerShare) != 0;
+     const bool sameFresh = itlHybridSameEv.fresh(now, ItlAWDL::kSameChannelLifeUS);
+     bool shareFirst = false;
+-    // Only on var 9, or on a GO that came up in the last 15 s and has seen no unicast data (the GO's up-switch can
+-    // precede the first sync frame that names the peer's Wi-Fi channel).
+-    if (demand && allowed && shareOn &&
+-        (itlNekoVar == 9 || (!itlHybridUcastRxN && itlHybridUpUS && now - itlHybridUpUS < 15000000ULL))) {
++    // On var 9, or on a GO that is up at a safe point (airdrop-hybrid-20261222): no unicast data to us since it came up, or none
++    // for kShareGapUS. A GO that came up at boot-time demand, or before the switch was set or the peer's channel was heard (the
++    // up-switch can precede the first sync frame that names it), is not stuck there, and a transfer in flight is never cut.
++    const bool goSafe = itlNekoVar == 12 && ItlAWDL::goIdleGap(now, itlHybridUcastLastUS);
++    if (demand && allowed && shareOn && (itlNekoVar == 9 || goSafe)) {
+         const bool began = itlHybridShare.startUS != 0;
+         if (!began)
+             itlHybridShareUcastBase = itlHybridUcastRxN;
+@@ -27406,13 +27413,14 @@
+             itlNekoVarApply(9);
+             itlNekoGoWhy = "hybrid same-channel peer";
+             ++itlHybridShareDowns;
+-            itlWakeTrace("hybrid down: peer on the station's channel, shared first");
++            itlWakeTrace("hybrid down: peer on the station's channel, shared first (ucast rx %u, last %lld ms ago)", itlHybridUcastRxN,
++                         itlHybridUcastLastUS ? (long long)((now - itlHybridUcastLastUS) / 1000ULL) : -1LL);
+         }
+     } else if (itlNekoVar == 9 && demand && allowed) {
+         itlNekoVarApply(12);
+         itlNekoGoWhy = "hybrid demand";
+         itlHybridUpUS = now;
+-        itlHybridUcastRxN = 0; itlHybridUcastFirstUS = 0; itlHybridUcastTraced = 0; itlHybridChanTraced = 0;
++        itlHybridUcastRxN = 0; itlHybridUcastFirstUS = 0; itlHybridUcastLastUS = 0; itlHybridUcastTraced = 0; itlHybridChanTraced = 0;
+         itlHybridChanLast = awdlCoexChannel;
+         ++itlHybridUps;
+         itlWakeTrace("hybrid up demand: peer %u frames %u ucast %u", itlHybridDemandSrc[1], itlHybridDemandSrc[0], itlHybridDemandSrc[2]);
+@@ -27432,10 +27440,11 @@
+     IORegistryEntry::getRegistryRoot()->setProperty("ITLHybrid", t);
+     if (itlHybridPeerMode) {
+         char u[360];
+-        snprintf(u, sizeof(u), "mode %u; same-channel peer %s (%lld s ago); share trials %u, no-data blocks %u, GO->shared %u; own pick: %s",
++        snprintf(u, sizeof(u), "mode %u; same-channel peer %s (%lld s ago); share trials %u, no-data blocks %u, GO->shared %u; ucast last %lld ms ago; own pick: %s",
+                  itlHybridPeerMode, sameFresh ? "yes" : "no",
+                  itlHybridSameEv.lastUS ? (long long)((now - itlHybridSameEv.lastUS) / 1000000ULL) : -1LL,
+-                 itlHybridShareTrials, itlHybridShareBlocks, itlHybridShareDowns, itlHybridPickWhy);
++                 itlHybridShareTrials, itlHybridShareBlocks, itlHybridShareDowns,
++                 itlHybridUcastLastUS ? (long long)((now - itlHybridUcastLastUS) / 1000ULL) : -1LL, itlHybridPickWhy);
+         IORegistryEntry::getRegistryRoot()->setProperty("ITLHybridPeer", u);
+     }
+ }
+diff -ruN -x build -x .git wifi-airdrophybrid-20261221/tests/awdl_hybrid_peer.cpp wifi-airdrophybrid-20261222/tests/awdl_hybrid_peer.cpp
+--- wifi-airdrophybrid-20261221/tests/awdl_hybrid_peer.cpp	2026-12-21 22:53:17
++++ wifi-airdrophybrid-20261222/tests/awdl_hybrid_peer.cpp	2026-12-21 23:57:12
+@@ -38,6 +38,26 @@
+     assert(s.startUS == 0);
+     cases += 8;
+ 
++    // 0.7.13: data flowing keeps the trial even when the same-channel evidence lapses; clear() drops a stale block
++    ShareTrial k;
++    assert(k.step(true, true, t, 0));
++    assert(k.step(true, false, t + 3000000, 7));         // evidence gone, data flowing: stay shared
++    assert(!k.step(true, false, t + 4000000, 0) && k.startUS == 0);   // evidence gone, no data: not shared
++    k.blockUntilUS = t + kShareBlockUS;
++    assert(!k.step(true, true, t + 5000000, 0));
++    k.clear();
++    assert(k.blockUntilUS == 0 && k.step(true, true, t + 5000000, 0));   // sysctl write: re-evaluated at once
++    assert(!k.step(false, true, t + 6000000, 9));        // switched off wins over data
++    cases += 6;
++
++    // idle gap on an up GO
++    assert(goIdleGap(t, 0));                              // no unicast since up: no transfer in flight
++    assert(!goIdleGap(t + 500000, t));                    // 0.5 s ago: mid-transfer
++    assert(!goIdleGap(t + kShareGapUS - 1, t));
++    assert(goIdleGap(t + kShareGapUS, t));                // 1 s of silence: safe point
++    assert(!goIdleGap(t - 1, t));                         // clock step back: not a gap
++    cases += 5;
++
+     const OwnCandidate a[2] = {{149, true, 3}, {44, true, 1}};
+     assert(pickQuiet5G(a, 2) == 44);
+     const OwnCandidate b[2] = {{149, true, 2}, {44, true, 2}};
+diff -ruN -x build -x .git wifi-airdrophybrid-20261221/tools/build.py wifi-airdrophybrid-20261222/tools/build.py
+--- wifi-airdrophybrid-20261221/tools/build.py	2026-12-21 22:50:43
++++ wifi-airdrophybrid-20261222/tools/build.py	2026-12-21 23:57:34
+@@ -10,10 +10,10 @@
+ import argparse,concurrent.futures,hashlib,os,plistlib,re,subprocess,sys
+ from pathlib import Path
+ R=Path(__file__).resolve().parents[1]
+-NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.12'
++NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.13'
+ # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
+ TARGETS={
+-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.12-hybridpeer',skip=('macOS15','macOS14','macOS13')),
++    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.13-hybridgap',skip=('macOS15','macOS14','macOS13')),
+     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.8.0-alpha.1-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
+     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.8.0-alpha.1-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),

@@ -1,0 +1,4 @@
+6a29c3b2147f887f10cfd7a6d5e4e504f92f0e6e210a8aa4bfa16be397c038ac  kext/XeGfx.kext/Contents/MacOS/XeGfx
+0e5a61676fac01227a9337a8ab48753419ed438211f6c546e5819d9c62daf684  kext/XeGfx.kext/Contents/Info.plist
+57d8bd6d552daa704d579be482fce1435710ee4bee003eee5416d2633984388d  src-patch/xegfx-shrink-20261222.patch
+d423e03aa3ff237b068a9f32fbc1fdcfa7f16df877d506e78133fe64223eedc9  install-shrink.sh

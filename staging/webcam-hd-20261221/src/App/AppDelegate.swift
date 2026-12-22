@@ -6,6 +6,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let controller = Controller()
     private var lastDisplayed = ""
 
+    private var remote: RemoteControl?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let b = item.button {
@@ -22,6 +24,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             AVCaptureDevice.requestAccess(for: .video) { _ in }
         }
         controller.start()
+        remote = RemoteControl(controller: controller)
+        remote?.start()
     }
 
     func applicationWillTerminate(_ notification: Notification) { controller.shutdown() }
@@ -43,7 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let sharp = NSMenuItem(title: "Sharpening", action: nil, keyEquivalent: "")
         let sub = NSMenu()
         let cur = controller.settings.sharpness
-        for (name, v) in [("Off", Float(0)), ("Low", Float(0.15)), ("Mild (default)", Float(0.30)), ("Strong", Float(0.60))] {
+        for (name, v) in [("Off", Float(0)), ("Low", Float(0.15)), ("Mild", Float(0.30)), ("Strong (default)", Float(0.60)), ("Extra", Float(1.20))] {
             let i = NSMenuItem(title: name, action: #selector(setSharp(_:)), keyEquivalent: "")
             i.target = self
             i.representedObject = v

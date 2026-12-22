@@ -6,7 +6,7 @@ import CoreVideo
 import CoreGraphics
 
 struct PipelineSettings {
-    var sharpness: Float = 0.30   // CISharpenLuminance inputSharpness; 0 disables
+    var sharpness: Float = 0.60   // CISharpenLuminance inputSharpness; 0 disables (doubled from 0.30 at user request)
     var sharpRadius: Float = 1.2
     var noiseReduction = false
     var noiseLevel: Float = 0.012
@@ -92,7 +92,9 @@ final class FramePipeline {
         let image = graph(for: src, outWidth: ow, outHeight: oh, enhance: enhance, lanczos: lanczos)
         let dest = CIRenderDestination(pixelBuffer: dst)
         dest.colorSpace = nil
-        dest.isFlipped = false
+        // CIRenderDestination(pixelBuffer:) with isFlipped=false wrote the image bottom-up (memory row 0 = image
+        // bottom): upside-down video. Verified with a synthetic top-red buffer on both CPU and GPU renderers.
+        dest.isFlipped = true
         do {
             let task = try context.startTask(toRender: image, to: dest)
             _ = try task.waitUntilCompleted()

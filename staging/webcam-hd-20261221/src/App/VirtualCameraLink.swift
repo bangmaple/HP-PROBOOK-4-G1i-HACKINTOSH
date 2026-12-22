@@ -14,6 +14,18 @@ final class VirtualCameraLink {
     private var listenerBlock: CMIOObjectPropertyListenerBlock?
     private(set) var connected = false
     var onStatusNotification: (() -> Void)?
+    private var devicesListener: CMIOObjectPropertyListenerBlock?
+
+    /// Listen for the system device list changing. Without a registered listener this process's CoreMediaIO
+    /// device list is never refreshed, so after the extension relaunches (it exits to re-advertise a changed
+    /// output resolution) connect() kept reporting "virtual camera not visible" until the agent restarted.
+    func watchDevices() {
+        guard devicesListener == nil else { return }
+        var a = Self.addr(UInt32(kCMIOHardwarePropertyDevices))
+        let block: CMIOObjectPropertyListenerBlock = { [weak self] _, _ in self?.onStatusNotification?() }
+        devicesListener = block
+        CMIOObjectAddPropertyListenerBlock(CMIOObjectID(kCMIOObjectSystemObject), &a, listenerQueue, block)
+    }
 
     private static func addr(_ sel: UInt32, scope: UInt32 = UInt32(kCMIOObjectPropertyScopeGlobal)) -> CMIOObjectPropertyAddress {
         CMIOObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: UInt32(kCMIOObjectPropertyElementMain))
@@ -54,7 +66,7 @@ final class VirtualCameraLink {
             var dir: UInt32 = 99
             var used: UInt32 = 0
             guard CMIOObjectGetPropertyData(s, &a, 0, nil, 4, &used, &dir) == 0 else { continue }
-            if dir == 1 { sink = s } else if dir == 0 { source = s }
+            if dir == 0 { sink = s } else if dir == 1 { source = s }  // CMIO: 1 = input (capture, what apps read), 0 = output (sink, host writes)
         }
         guard let sinkStream = sink, let sourceStream = source else { return "virtual camera streams missing" }
         var q: Unmanaged<CMSimpleQueue>?
@@ -92,15 +104,24 @@ final class VirtualCameraLink {
         guard connected else { return nil }
         var a = Self.addr(HPCam.statusSelector)
         guard CMIOObjectHasProperty(sourceID, &a) else { return nil }
-        // Ping first: writing the property makes the extension republish its current value.
-        var ping: Unmanaged<CFString>? = Unmanaged.passRetained("ping" as CFString)
-        _ = CMIOObjectSetPropertyData(sourceID, &a, 0, nil, UInt32(MemoryLayout<Unmanaged<CFString>?>.size), &ping)
-        ping?.release()
+        // No "ping" write before the read: a property write makes CoreMediaIO fire this object's
+        // property listener, which re-entered evaluate() -> readStatus() -> write in a busy loop
+        // (~3000/s, 60-70% CPU in both processes). The get below is answered live by the extension.
         var ref: Unmanaged<CFString>?
         var used: UInt32 = 0
         let r = CMIOObjectGetPropertyData(sourceID, &a, 0, nil, UInt32(MemoryLayout<Unmanaged<CFString>?>.size), &used, &ref)
         guard r == 0, let s = ref?.takeRetainedValue() as String? else { return nil }
         return HPCam.Status.parse(s)
+    }
+
+    /// Asks the extension to advertise only HPCam.modes[n] (-1 = all modes). The extension restarts itself if
+    /// the value changed; writing the same value again is a no-op there.
+    func sendForcedMode(_ n: Int) {
+        guard connected else { return }
+        var a = Self.addr(HPCam.statusSelector)
+        var v: Unmanaged<CFString>? = Unmanaged.passRetained("res=\(n)" as CFString)
+        _ = CMIOObjectSetPropertyData(sourceID, &a, 0, nil, UInt32(MemoryLayout<Unmanaged<CFString>?>.size), &v)
+        v?.release()
     }
 
     /// Enqueues one frame. Returns false when the queue is full (frame dropped) or the link is down.

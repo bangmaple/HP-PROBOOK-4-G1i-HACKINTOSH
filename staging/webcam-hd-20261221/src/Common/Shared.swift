@@ -22,7 +22,9 @@ enum HPCam {
         var label: String { "\(width)x\(height)" }
     }
     // Index 0 is the default format advertised to clients.
-    static let modes: [Mode] = [Mode(width: 1920, height: 1080), Mode(width: 2560, height: 1440)]
+    static let modes: [Mode] = [Mode(width: 1920, height: 1080), Mode(width: 2560, height: 1440),
+                                     // 4K: Lanczos upscale of the native 2560x1440 16:9 crop (x1.5), no extra sensor detail.
+                                     Mode(width: 3840, height: 2160)]
 
     struct Status: Equatable {
         var running = false

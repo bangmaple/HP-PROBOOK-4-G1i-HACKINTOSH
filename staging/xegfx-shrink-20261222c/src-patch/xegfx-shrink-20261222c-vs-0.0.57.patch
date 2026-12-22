@@ -1,0 +1,89 @@
+--- /tmp/xg_vm.c.57	2026-12-22 01:23:40
++++ gpu/xegfx/shim/src/fbsd/xg_vm.c	2026-12-22 01:23:46
+@@ -1126,12 +1126,14 @@
+  * (0.0.56 measured a 128 MB BO restored right after its swapout, ~40% of all stored pages refaulted): the next
+  * passes skip it instead of copying it out and back again.  The store record (no VA) stays on the object after
+  * its last page comes back so the time survives; it goes with the object.
++ * xegfx-shrink-20261222c: the 120 s window was not enough: 0.0.57 under a held warning level evicted the same BOs
++ * again every 10 s pass once the window ran out (73% of stored pages restored).  A BO the GPU read back once is in
++ * a working set the shrinker cannot see (no ACTIVE VMA at pass time), so it stays resident until it is freed.
+  */
+-#define	XG_SHRINK_HOT_NS	(120ull * 1000000000ull)
+-volatile u_long xg_shrink_st_hot;		/* swapout candidates skipped: restored too recently */
++volatile u_long xg_shrink_st_hot;		/* swapout candidates skipped: restored before */
+ volatile u_long xg_shrink_st_objs, xg_shrink_st_freed, xg_shrink_st_zero, xg_shrink_st_stored, xg_shrink_st_restored,
+     xg_shrink_st_busy, xg_shrink_st_wired, xg_shrink_st_nostore, xg_shrink_st_discarded, xg_shrink_st_kept;
+-const char xg_shrink_marker[] __attribute__((used)) = "xegfx-shrink-20261222b";
++const char xg_shrink_marker[] __attribute__((used)) = "xegfx-shrink-20261222c";
+ 
+ /* the i915 shrinker asks before it puts a BO's pages, so a full store does not cost a refault for nothing */
+ bool
+@@ -1176,13 +1178,9 @@
+ xg_vm_object_hot(vm_object_t object)
+ {
+ 	struct xg_vm_swap *sw;
+-	uint64_t t, hot;
+ 
+ 	if (object == NULL || object->type != OBJT_SWAP || (sw = object->un_pager.swp.swp_priv) == NULL ||
+-	    (t = sw->last_in) == 0)
+-		return (false);
+-	nanoseconds_to_absolutetime(XG_SHRINK_HOT_NS, &hot);
+-	if (mach_absolute_time() - t >= hot)
++	    sw->last_in == 0)
+ 		return (false);
+ 	atomic_add_long(&xg_shrink_st_hot, 1);
+ 	return (true);
+--- /tmp/shrinker.c.57	2026-12-22 01:23:40
++++ gpu/xkpi/src/i915/i915_gem_shrinker.c	2026-12-22 01:23:40
+@@ -472,7 +472,7 @@
+ /*
+  * xegfx-shrink-20261222: the pressure thread.  Sleeps in mach_vm_pressure_level_monitor(TRUE) until the kernel's
+  * memorystatus level changes (no polling at normal level); at warning (1) or worse runs one bounded pass, then
+- * re-checks every 10 s while the level stays raised.  BOUND|UNBOUND without ACTIVE: idle VMAs only, no GPU wait,
++ * waits for the next change (a higher level runs one more pass; 20261222c).  BOUND|UNBOUND without ACTIVE: idle VMAs only, no GPU wait,
+  * dma_resv trylock only (the same walk as the Linux shrinker's scan callback).  XeGfx never unloads after bring-up
+  * (_stop refuses once a stage ran), and the shrinker registers during bring-up, so the thread lives as long as
+  * the kernel; i915 unregistering only detaches it (xg_shrink_i915 under xg_shrink_mtx).
+@@ -501,7 +501,7 @@
+ 
+ static int xg_shrink_main(void *arg)
+ {
+-	int level = xg_vm_pressure_raw(0, 0), n, fails = 0;
++	int level = xg_vm_pressure_raw(0, 0), n, fails = 0, done = 0;
+ 
+ 	(void)arg;
+ 	xg_shrink_thread = 1;
+@@ -511,11 +511,15 @@
+ 			return 0;
+ 		}
+ 		xg_shrink_level = level;
+-		if (level >= 1 && level <= 3) {
++		/*
++		 * xegfx-shrink-20261222c: one pass per rise of the level, not one every 10 s while it stays raised.
++		 * What the first pass left is busy or hot, so repeat passes only cycled restored BOs out and back in.
++		 */
++		if (level <= 0)
++			done = 0;
++		else if (level <= 3 && level > done) {
+ 			xg_shrink_pass(level);
+-			msleep(10000);
+-			level = xg_vm_pressure_raw(0, 0);
+-			continue;
++			done = level;
+ 		}
+ 		n = xg_vm_pressure_raw(1, level < 0 ? 0 : level);	/* blocks until the level changes */
+ 		if (n < 0) {
+--- /tmp/Info.plist.57	2026-12-22 01:23:40
++++ gpu/xegfx/kext/Info.plist	2026-12-22 01:23:40
+@@ -13,9 +13,9 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>0.0.57</string>
++	<string>0.0.58</string>
+ 	<key>CFBundleVersion</key>
+-	<string>0.0.57</string>
++	<string>0.0.58</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>XeGfxResident</key>

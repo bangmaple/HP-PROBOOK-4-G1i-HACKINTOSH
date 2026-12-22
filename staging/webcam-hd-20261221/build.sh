@@ -38,7 +38,9 @@ echo "== offline tool"
 echo "== sign (ad-hoc)"
 if [ "$SANDBOX" = "0" ]; then EXT_ENT=$SRC/resources/Extension-nosandbox.entitlements; else EXT_ENT=$SRC/resources/Extension.entitlements; fi
 codesign --force --sign - --timestamp=none --identifier "$EXT_ID" --entitlements "$EXT_ENT" "$EXT"
-codesign --force --sign - --timestamp=none --identifier com.hp5mphd.vcam --entitlements $SRC/resources/App.entitlements "$APP"
+# App: explicit identifier-based designated requirement. The ad-hoc default is the cdhash, so every rebuild
+# looked like a different app to TCC and the Camera grant came back "denied".
+codesign --force --sign - --timestamp=none --identifier com.hp5mphd.vcam -r="designated => identifier \"com.hp5mphd.vcam\"" --entitlements $SRC/resources/App.entitlements "$APP"
 codesign --force --sign - --timestamp=none --identifier com.hp5mphd.vcam.offline "$OUT/hpcam-offline"
 codesign --verify --deep --strict "$APP"
 

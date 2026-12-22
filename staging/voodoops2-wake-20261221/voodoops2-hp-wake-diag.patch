@@ -1,0 +1,234 @@
+diff --git a/VoodooPS2Controller/VoodooPS2Controller.cpp b/VoodooPS2Controller/VoodooPS2Controller.cpp
+index 0dc60a5..9a033b7 100644
+--- a/VoodooPS2Controller/VoodooPS2Controller.cpp
++++ b/VoodooPS2Controller/VoodooPS2Controller.cpp
+@@ -356,6 +356,17 @@ IOReturn ApplePS2Controller::setPropertiesGated(OSObject* props)
+         _mouseWakeFirst = flag->isTrue();
+         setProperty("MouseWakeFirst", _mouseWakeFirst);
+     }
++    // ResetControllerOnWake=false: skip resetController()/resetDevices() on wake
++    // (same as clearing bit 2 of ps2rst, without using boot-args space).
++    // The ps2rst boot-arg, parsed later in start(), still overrides this.
++    if (OSBoolean* flag = OSDynamicCast(OSBoolean, dict->getObject("ResetControllerOnWake")))
++    {
++        if (flag->isTrue())
++            _resetControllerFlag |= RESET_CONTROLLER_ON_WAKEUP;
++        else
++            _resetControllerFlag &= ~RESET_CONTROLLER_ON_WAKEUP;
++        setProperty("ResetControllerOnWake", flag->isTrue());
++    }
+     return kIOReturnSuccess;
+ }
+ 
+@@ -373,6 +384,39 @@ IOReturn ApplePS2Controller::setProperties(OSObject* props)
+ 
+ // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ 
++static UInt64 diagNowUs()
++{
++    UInt64 abs, ns;
++    clock_get_uptime(&abs);
++    absolutetime_to_nanoseconds(abs, &ns);
++    return ns / 1000;
++}
++
++void ApplePS2Controller::diagBegin()
++{
++    _diagReads = 0;
++    _diagTimeouts = 0;
++    _diagTimeoutMask = 0;
++    _diagTimeoutUs = 0;
++    _diagActive = true;
++}
++
++void ApplePS2Controller::diagReport(const char* what, const UInt64* phaseUs, const char* const* phaseNames, int phases, UInt64 totalUs)
++{
++    _diagActive = false;
++    char buf[320];
++    int n = snprintf(buf, sizeof(buf), "total=%llu", totalUs);
++    for (int i = 0; i < phases && n > 0 && n < (int)sizeof(buf); i++)
++        n += snprintf(buf + n, sizeof(buf) - n, " %s=%llu", phaseNames[i], phaseUs[i]);
++    if (n > 0 && n < (int)sizeof(buf))
++        snprintf(buf + n, sizeof(buf) - n, " reads=%u timeouts=%u mask=0x%x timeout_us=%llu rst=%d mux=%d (us)",
++                 _diagReads, _diagTimeouts, _diagTimeoutMask, _diagTimeoutUs, _resetControllerFlag, _muxPresent);
++    IOLog("%s: HPDiag %s %s\n", getName(), what, buf);
++    setProperty(what, buf);
++}
++
++// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
++
+ void ApplePS2Controller::resetController()
+ {
+     _suppressTimeout = true;
+@@ -527,9 +571,14 @@ bool ApplePS2Controller::start(IOService * provider)
+   //
+     
+   PE_parse_boot_argn("ps2rst", &_resetControllerFlag, sizeof(_resetControllerFlag));
++  static const char* const bootPhaseNames[] = {"reset", "setmux", "devices"};
++  UInt64 bootPhaseUs[3] = {};
++  UInt64 bootT0 = diagNowUs(), bootT = bootT0, bootNow;
++  diagBegin();
+   if (_resetControllerFlag & RESET_CONTROLLER_ON_BOOT) {
+     resetController();
+   }
++  bootNow = diagNowUs(); bootPhaseUs[0] = bootNow - bootT; bootT = bootNow;
+ 
+   //
+   // Enable "Active PS/2 Multiplexing" if it exists.
+@@ -543,6 +592,7 @@ bool ApplePS2Controller::start(IOService * provider)
+     _muxPresent = setMuxMode(true);
+     _nubsCount = _muxPresent ? kPS2MuxMaxIdx : kPS2AuxMaxIdx;
+   }
++  bootNow = diagNowUs(); bootPhaseUs[1] = bootNow - bootT; bootT = bootNow;
+   
+   //
+   // Reset attached devices and clear out garbage in the controller's input streams,
+@@ -553,6 +603,8 @@ bool ApplePS2Controller::start(IOService * provider)
+     resetDevices();
+     flushDataPort();
+   }
++  bootNow = diagNowUs(); bootPhaseUs[2] = bootNow - bootT;
++  diagReport("HPBootDiag", bootPhaseUs, bootPhaseNames, 3, bootNow - bootT0);
+   
+   //
+   // Use a spin lock to protect the client async request queue.
+@@ -1289,6 +1341,9 @@ UInt8 ApplePS2Controller::readDataPort(size_t expectedPort)
+   UInt8  readByte;
+   UInt8  status = 0;
+   UInt32 timeoutCounter = 20000;    // (timeoutCounter * kDataDelay = 140 ms)
++  UInt32 diagSeq = _diagReads;
++  UInt64 diagStart = _diagActive ? diagNowUs() : 0;
++  if (_diagActive) _diagReads++;
+ 
+   while (1)
+   {
+@@ -1324,6 +1379,11 @@ UInt8 ApplePS2Controller::readDataPort(size_t expectedPort)
+ 
+ 	  if (!_suppressTimeout)
+ 		IOLog("%s: Timed out on input stream %ld.\n", getName(), expectedPort);
++      if (_diagActive) {
++        _diagTimeouts++;
++        if (diagSeq < 32) _diagTimeoutMask |= 1U << diagSeq;
++        _diagTimeoutUs += diagNowUs() - diagStart;
++      }
+         return 0;
+     }
+ 
+@@ -1404,6 +1464,9 @@ UInt8 ApplePS2Controller::readDataPort(size_t expectedPort,
+   bool   requestedStream;
+   UInt8  status = 0;
+   UInt32 timeoutCounter = 10000;    // (timeoutCounter * kDataDelay = 70 ms)
++  UInt32 diagSeq = _diagReads;
++  UInt64 diagStart = _diagActive ? diagNowUs() : 0;
++  if (_diagActive) _diagReads++;
+ 
+   while (1)
+   {
+@@ -1439,6 +1502,12 @@ UInt8 ApplePS2Controller::readDataPort(size_t expectedPort,
+       unlockController(state);  // (release interrupt lockout + access to queue)
+ #endif //DEBUGGER_SUPPORT
+ 
++      if (_diagActive) {
++        _diagTimeouts++;
++        if (diagSeq < 32) _diagTimeoutMask |= 1U << diagSeq;
++        _diagTimeoutUs += diagNowUs() - diagStart;
++      }
++
+       if (firstByteHeld)  return firstByte;
+ 
+       IOLog("%s: Timed out on input stream %ld.\n", getName(), expectedPort);
+@@ -1869,8 +1938,16 @@ void ApplePS2Controller::setPowerStateGated( UInt32 powerState )
+           break;
+         }
+             
++      {
++        static const char* const wakePhaseNames[] = {"delay", "reset", "setmux", "devices", "ports", "kbd", "aux", "irq"};
++        UInt64 wakePhaseUs[8] = {};
++        UInt64 wakeT0 = diagNowUs(), wakeT = wakeT0, wakeNow;
++#define WAKE_PHASE(i) do { wakeNow = diagNowUs(); wakePhaseUs[i] = wakeNow - wakeT; wakeT = wakeNow; } while (0)
++        diagBegin();
++
+         if (_wakedelay)
+             IOSleep(_wakedelay);
++        WAKE_PHASE(0);
+             
+ #if FULL_INIT_AFTER_WAKE
+         //
+@@ -1883,10 +1960,12 @@ void ApplePS2Controller::setPowerStateGated( UInt32 powerState )
+         }
+ 
+ #endif // FULL_INIT_AFTER_WAKE
++        WAKE_PHASE(1);
+ 
+         if (_muxPresent) {
+           setMuxMode(true);
+         }
++        WAKE_PHASE(2);
+         
+ #if FULL_INIT_AFTER_WAKE
+         if (_resetControllerFlag & RESET_CONTROLLER_ON_WAKEUP)
+@@ -1895,6 +1974,7 @@ void ApplePS2Controller::setPowerStateGated( UInt32 powerState )
+           flushDataPort();
+         }
+ #endif // FULL_INIT_AFTER_WAKE
++        WAKE_PHASE(3);
+         
+         //
+         // Transition from Sleep state to Working state in 4 stages.
+@@ -1912,6 +1992,7 @@ void ApplePS2Controller::setPowerStateGated( UInt32 powerState )
+             setCommandByte(0, kCB_DisableKeyboardClock | kCB_DisableMouseClock | kCB_EnableKeyboardIRQ | kCB_EnableMouseIRQ);
+         else
+             setCommandByte(0, kCB_DisableKeyboardClock | kCB_EnableKeyboardIRQ | kCB_EnableMouseIRQ);
++        WAKE_PHASE(4);
+ 
+         // 2. Unblock the request queue and wake up all driver threads
+         //    that were blocked by submitRequest().
+@@ -1925,12 +2006,16 @@ void ApplePS2Controller::setPowerStateGated( UInt32 powerState )
+         if (!_mouseWakeFirst)
+         {
+             dispatchDriverPowerControl( kPS2C_EnableDevice, kPS2KbdIdx );
++            WAKE_PHASE(5);
+             dispatchDriverPowerControl( kPS2C_EnableDevice, kPS2AuxIdx );
++            WAKE_PHASE(6);
+         }
+         else
+         {
+             dispatchDriverPowerControl( kPS2C_EnableDevice, kPS2AuxIdx );
++            WAKE_PHASE(6);
+             dispatchDriverPowerControl( kPS2C_EnableDevice, kPS2KbdIdx );
++            WAKE_PHASE(5);
+         }
+ 
+         // 4. Now safe to enable the IRQs...
+@@ -1941,6 +2026,10 @@ void ApplePS2Controller::setPowerStateGated( UInt32 powerState )
+         else
+             setCommandByte(kCB_EnableKeyboardIRQ | kCB_SystemFlag, 0);
+         --_ignoreInterrupts;
++        WAKE_PHASE(7);
++#undef WAKE_PHASE
++        diagReport("HPWakeDiag", wakePhaseUs, wakePhaseNames, 8, wakeNow - wakeT0);
++      }
+         break;
+ 
+       default:
+diff --git a/VoodooPS2Controller/VoodooPS2Controller.h b/VoodooPS2Controller/VoodooPS2Controller.h
+index 793e200..af87a54 100644
+--- a/VoodooPS2Controller/VoodooPS2Controller.h
++++ b/VoodooPS2Controller/VoodooPS2Controller.h
+@@ -287,6 +287,16 @@ private:
+   int                      _resetControllerFlag {RESET_CONTROLLER_ON_BOOT | RESET_CONTROLLER_ON_WAKEUP};
+   bool                     _kbdOnly {0};
+ 
++  // HP diag: readDataPort accounting for one measured window (boot reset or wake).
++  // Bit n of _diagTimeoutMask = the n-th readDataPort() call of the window timed out.
++  bool                     _diagActive {false};
++  UInt32                   _diagReads {0};
++  UInt32                   _diagTimeouts {0};
++  UInt32                   _diagTimeoutMask {0};
++  UInt64                   _diagTimeoutUs {0};
++  void diagBegin();
++  void diagReport(const char* what, const UInt64* phaseUs, const char* const* phaseNames, int phases, UInt64 totalUs);
++
+   virtual PS2InterruptResult _dispatchDriverInterrupt(size_t port, UInt8 data);
+   virtual void dispatchDriverInterrupt(size_t port, UInt8 data);
+ #if HANDLE_INTERRUPT_DATA_LATER
