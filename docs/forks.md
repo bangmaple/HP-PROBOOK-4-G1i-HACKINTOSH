@@ -20,11 +20,12 @@ Upstream credits and licenses are unchanged.
 | SMCSuperIO 1.3.9d1 (fb556103), SMCBatteryManager 1.3.10d5 (3f1d0a7f) | [bangmaple/VirtualSMC](https://github.com/bangmaple/VirtualSMC) (fork of acidanthera/VirtualSMC) | hp-probook-4-g1i | ebea726 | SMCSuperIO fan read via ACPI (no raw EC port race), SMCBatteryManager HP adapter/battery keys, hp/ build scripts | [hp-1.3.9d1-1.3.10d5](https://github.com/bangmaple/VirtualSMC/releases/tag/hp-1.3.9d1-1.3.10d5) |
 | SMCHPSensors 1.2.2 (1eeb5676) | [bangmaple/SMCHPSensors](https://github.com/bangmaple/SMCHPSensors) (our own) | main | none | VirtualSMC plugin: HP sensors, EC fan-table modes, SSDT-HPFANTBL.dsl, hpfan CLI | [v1.2.2](https://github.com/bangmaple/SMCHPSensors/releases/tag/v1.2.2) |
 | HP-Monitor-macOS 2.1.0 | [bangmaple/HP-Monitor-macOS](https://github.com/bangmaple/HP-Monitor-macOS) (our own) | main | none, head c7190a5 | Menu-bar and window system monitor: CPU clusters, power, battery, GPU, performance profiles via a privileged helper, HP 5MP HD virtual camera | none listed |
+| BTLEAdvFixup 0.9.14d6 (e2a83438) | [bangmaple/BTLEAdvFixup](https://github.com/bangmaple/BTLEAdvFixup) (our own repo; GPL-3.0) | main | BTLEAdvFixup 0.9.13 from retropineaple/ForbiddenItlwm, head ee6efbb | Modified Bluetooth Lilu plugin | none listed |
+| HP 5MP HD virtual camera (standalone) | [bangmaple/HP-5MP-HD-Camera](https://github.com/bangmaple/HP-5MP-HD-Camera) (our own; no license file yet) | main | none, head df82be1 | Standalone virtual camera, replaced by the camera in HP-Monitor-macOS 2.1.0 | none listed |
 
 XeGfxIntelFB 0.5 is upstream with no HP changes, so it has no fork branch.
 
-BTLEAdvFixup 0.9.14d3..d6 (installed: d6, e2a83438, OC and OCXE) has no fork of its own: the upstream tree inside the ForbiddenItlwm fork
-is now upstream's version. The d3..d6 sources and diffs are in `staging/btleadv-enhanced-20261218` and `staging/wifi-btcoex-20261220`.
+BTLEAdvFixup 0.9.14d6 is installed in OC and OCXE. The BTLEAdvFixup tree inside the ForbiddenItlwm fork is upstream's version. The d3..d6 development sources and diffs are also in `staging/btleadv-enhanced-20261218` and `staging/wifi-btcoex-20261220`.
 
 VoodooPS2Controller 2.3.9d2 (1d76cc8f, OCXE only) has no fork: the diff and build script are in `staging/voodoops2-wake-20261221`.
 SafeBootGOPGate 1.0.0 (beac7665) has no fork: its source is in `staging/panic-slow-20261221/safeboot-fb/src`.
