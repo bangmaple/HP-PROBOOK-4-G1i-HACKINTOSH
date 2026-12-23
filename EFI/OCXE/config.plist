@@ -1577,7 +1577,7 @@
 				<key>Comment</key>
 				<string>nmi-panic-20261217 diag (ipiprobe=)</string>
 				<key>Enabled</key>
-				<true/>
+				<false/>
 				<key>ExecutablePath</key>
 				<string>Contents/MacOS/IPIProbe</string>
 				<key>MaxKernel</key>
