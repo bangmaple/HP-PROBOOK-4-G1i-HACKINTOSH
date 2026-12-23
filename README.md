@@ -16,6 +16,14 @@ HP ProBook 4 G1i 14 (Core Ultra 7 255H, Arrow Lake-H, Intel Arc 140T 8086:7D51, 
 - Works: boot, Arc 140T acceleration (XeGfx), Wi-Fi, Bluetooth, touchpad (polling), audio, battery.
 - In progress: AirDrop over AWDL (channel-timed listener), lid sleep / deep idle, CPU power limits under macOS (HP firmware applies 17/25 W without Intel DTT), media GT (hardware video decode).
 
+## Notes (2026-12-23)
+
+Installed: XeGfx 0.0.61, Mesa ANV v4, ForbiddenItlwm 0.7.15, S0ixStandby 0.10.62, VoodooGPIO 1.1.2, ThinkBookHWPFix 1.2.3, HP.app 2.2.0. IPIProbe.kext is disabled in the OCXE config.
+
+Staged only, not installed: XeGfx 0.0.63 and 0.0.64 (0.0.64 has never been loaded and its RCU change is still being audited), ForbiddenItlwm 0.7.16, S0ixStandby 0.10.63, ThinkBookHWPFix 1.2.4, HP.app 2.2.1.
+
+Where a kit README in `staging/` says "not installed" for something listed as installed here, this list is newer. Kit binaries are not in the repo, so the install scripts need a local build. Only `EFI/OCXE/config.plist` was refreshed; the kexts under `EFI/` are those of the previous update.
+
 ## Notes (2026-12-22)
 - XeGfx 0.0.59 memory shrinker, live counters 2026-12-22 16:58: 28 passes, 995176 pages released (about 3.8 GB), 0 errors.
 - DNS failed for about 25 s after wake while Tailscale was the primary resolver ("request queue full"). Turning off Tailscale DNS (`tailscale set --accept-dns=false`) fixed it: 0 DNS errors at the next wake. Tailnet short names stop resolving meanwhile.
