@@ -1,0 +1,135 @@
+diff -ruN a/S0ixStandby/S0ixPci.cpp b/S0ixStandby/S0ixPci.cpp
+--- a/S0ixStandby/S0ixPci.cpp	2026-12-23 04:32:11
++++ b/S0ixStandby/S0ixPci.cpp	2026-12-23 04:32:11
+@@ -850,7 +850,7 @@
+ 	l12Applied = l12AlreadyOn = l12NotD3 = l12ClkSet = 0;
+ 	for (uint32_t i = 0; i < l12Count; i++) {
+ 		L12Link &l = l12[i];
+-		l.active = false;
++		l.active = l.ran = false;
+ 		PciRec &p = pci[l.port], &e = pci[l.ep];
+ 		if (!p.dev || !e.dev) continue;
+ 		if ((e.dev->configRead16(e.pmCap + 4) & 3) != 3) { l12NotD3++; continue; }
+@@ -893,13 +893,24 @@
+ 	l12Ran = l12Count != 0;
+ }
+ 
+-void S0ixStandby::l12Restore()
++// HP patch 12: called from IOPlatformActiveAction (interrupts off, boot CPU
++// only; config access takes a spinlock at most). It has to be there: right
++// after the active actions IOPCIFamily restores every bridge
++// (restoreMachineState -> _restoreDeviceState), which writes the port's awake
++// L1SS values, Control 2 then Control 1, usually 0. Run after that, as before
++// 0.10.63, the port lost T_POWER_ON and its L1.2 enable while the link was in
++// L1.2 with the endpoint's enable still set. L1.2 must go off downstream first
++// (PCIe r6.0 5.5.4, Linux pci_restore_aspm_l1ss_state()). The wake action calls
++// it too, for a sleep that ended before the halt; otherwise that call does nothing.
++void S0ixStandby::l12Restore(bool atActive)
+ {
+ 	for (uint32_t i = l12Count; i-- > 0;) {
+ 		L12Link &l = l12[i];
+ 		if (!l.active) continue;
+ 		PciRec &p = pci[l.port], &e = pci[l.ep];
+ 		const uint16_t epClk = l.clkpm ? (uint16_t)(1u << 8) : 0;
++		l.p1Act = p.dev->configRead32(p.l1ssCap + 8);
++		l.id0 = e.dev->configRead32(kIOPCIConfigVendorID);   // brings the link to L0 with both ends still set up for L1.2
+ 		// ASPM L1 off (endpoint first).
+ 		e.dev->configWrite16(e.pcieCap + 0x10, (uint16_t)((l.lnkSaved[1] & ~0x0003u) | epClk));
+ 		p.dev->configWrite16(p.pcieCap + 0x10, (uint16_t)(l.lnkSaved[0] & ~0x0003u));
+@@ -914,6 +925,23 @@
+ 		// LnkCtl as macOS had it (ASPM, CLKREQ#), port first.
+ 		p.dev->configWrite16(p.pcieCap + 0x10, l.lnkSaved[0]);
+ 		e.dev->configWrite16(e.pcieCap + 0x10, l.lnkSaved[1]);
++		l.id1 = e.dev->configRead32(kIOPCIConfigVendorID);
++		l.lnkSta = p.dev->configRead16(p.pcieCap + 0x12);
++		l.atActive = atActive;
++		l.ran = true;
+ 		l.active = false;
++	}
++}
++
++// HP patch 12: wake action, reads only: what IOPCIFamily's bridge restore left.
++void S0ixStandby::l12WakeCheck()
++{
++	for (uint32_t i = 0; i < l12Count; i++) {
++		L12Link &l = l12[i];
++		if (!l.active && !l.ran) continue;
++		PciRec &p = pci[l.port], &e = pci[l.ep];
++		l.p1Wake = p.dev->configRead32(p.l1ssCap + 8);
++		l.idWake = e.dev->configRead32(kIOPCIConfigVendorID);
++		l.pmWake = e.dev->configRead16(e.pmCap + 4);
+ 	}
+ }
+diff -ruN a/S0ixStandby/S0ixStandby.cpp b/S0ixStandby/S0ixStandby.cpp
+--- a/S0ixStandby/S0ixStandby.cpp	2026-12-23 04:32:11
++++ b/S0ixStandby/S0ixStandby.cpp	2026-12-23 04:32:11
+@@ -2158,6 +2158,9 @@
+ 				for (uint32_t i = 0; i < 1024; i++) pmcAtActive[i] = counterPage[i];
+ 				pmcActiveValid = true;
+ 			}
++			// HP patch 12: last here, after the wake snapshots and any return to
++			// the halt (-s0ixecfilter), and before IOPCIFamily restores the ports.
++			if (l12Enabled && l12Ran) l12Restore(true);
+ 			return kIOReturnSuccess;
+ 		}
+ 	}
+@@ -2887,7 +2890,7 @@
+ 	}
+ 	ltrIgnoreWake();
+ 	ioeLtrWake();
+-	if (l12Enabled) l12Restore();
++	if (l12Enabled) { l12WakeCheck(); l12Restore(false); }   // HP patch 12: normally undone at the active action already
+ 	// Leave the EC GPE enable set: it is the EC's runtime GPE, which ACPI keeps
+ 	// enabled while awake anyway. Clearing it here (0.5.4 before this fix) could
+ 	// switch it off for the whole session when ACPI had already re-enabled it,
+@@ -3138,6 +3141,19 @@
+ 		snprintf(lb, sizeof(lb), "%u link(s) set to PCI-PM L1.2 for the halt (CLKREQ# enabled on %u by -s0ixclkpm), %u already on, %u skipped (endpoint not in D3hot)",
+ 		         l12Applied, l12ClkSet, l12AlreadyOn, l12NotD3);
+ 		setProperty("PCI-PM L1.2 last sleep", lb);
++		char wb[512]; size_t wn = 0; wb[0] = 0;   // HP patch 12
++		for (uint32_t i = 0; i < l12Count; i++) {
++			const L12Link &l = l12[i];
++			if (!l.ran) continue;
++			const int r = snprintf(wb + wn, sizeof(wb) - wn,
++			      "%s%02x:00.0: undone at the %s action, port ctl1 0x%08x, ID 0x%08x -> 0x%08x, LnkSta 0x%04x; wake action: port ctl1 0x%08x, ID 0x%08x, PMCSR 0x%04x",
++			      wn ? "; " : "", pci[l.ep].bus, l.atActive ? "active" : "wake", l.p1Act, l.id0, l.id1, l.lnkSta,
++			      l.p1Wake, l.idWake, l.pmWake);
++			if (r < 0) break;
++			wn += (size_t)r;
++			if (wn >= sizeof(wb)) { wn = sizeof(wb) - 1; break; }
++		}
++		setProperty("PCI-PM L1.2 last wake", wn ? wb : "nothing to undo");
+ 	}
+ 	if (ltrIgnoreMask && ltrIgnoreDone) {
+ 		char lb[96];
+diff -ruN a/S0ixStandby/S0ixStandby.hpp b/S0ixStandby/S0ixStandby.hpp
+--- a/S0ixStandby/S0ixStandby.hpp	2026-12-23 04:32:11
++++ b/S0ixStandby/S0ixStandby.hpp	2026-12-23 04:32:11
+@@ -435,13 +435,20 @@
+ 		uint32_t ctl1Port, ctl1Dev, ctl2, saved[4];
+ 		uint16_t lnkSaved[2];          // LnkCtl of port, endpoint at the sleep action
+ 		bool active, clkpm;            // clkpm: CLKREQ# enabled by -s0ixclkpm
++		// HP patch 12: wake record. id0: endpoint ID before L1.2 is undone,
++		// id1: after; p1Act / p1Wake: port Control 1 found at the active / wake
++		// action; idWake / pmWake: endpoint ID and PMCSR at the wake action.
++		uint32_t id0, id1, p1Act, p1Wake, idWake;
++		uint16_t lnkSta, pmWake;
++		bool atActive, ran;
+ 	};
+ 	L12Link l12[kMaxL12] {};
+ 	uint32_t l12Count {0}, l12Applied {0}, l12AlreadyOn {0}, l12NotD3 {0}, l12ClkSet {0};
+ 	bool l12Enabled {false}, l12Ran {false}, l12ClkPM {false};
+ 	void l12Setup();
+ 	void l12Apply();
+-	void l12Restore();
++	void l12Restore(bool atActive);
++	void l12WakeCheck();
+ 	void setupPciDump();
+ 	void pciCapture(PciRec &r);
+ 	void pciSleep();
+diff -ruN a/VERSION b/VERSION
+--- a/VERSION	2026-12-23 04:32:11
++++ b/VERSION	2026-12-23 04:32:11
+@@ -1 +1 @@
+-0.10.62
++0.10.63

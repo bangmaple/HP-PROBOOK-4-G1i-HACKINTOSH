@@ -1,0 +1,13 @@
+5a7cc89f55e6241a3a42fb04ed6afe60b88901773c06893a2c84571ffd350fc3  ./README.md
+59864c462c97ba80787110683255022c14bfa1276fdd9babfea821d732148df6  ./install.sh
+647e20def8eed22a70e1d876201acb20e1f947baac4c514bed4d4d7e4e73338a  ./kext/ThinkBookHWPFix.kext/Contents/Info.plist
+4d9054ec523206233d32525210b63f1a7a2a8a5fb6cb8b1a6cbd6126429a0e97  ./kext/ThinkBookHWPFix.kext/Contents/MacOS/ThinkBookHWPFix
+6686de10a28a2fe11b36cbb86dcbacc827cfc4ea116b4dabf1845e5aee629e9b  ./kext/ThinkBookHWPFix.kext/Contents/_CodeSignature/CodeResources
+69cebfb81d4f00b1d4523b18d18ff18f7967a2267a53cd0b15008e53334b269f  ./rollback.sh
+647e20def8eed22a70e1d876201acb20e1f947baac4c514bed4d4d7e4e73338a  ./src/Info.plist
+33358eda044513808fbd84f3454d5aae50fe35f2c7c3e739216132dadad82c16  ./src/ThinkBookHWPFix.cpp
+58c5a3ed0db1025e88796853f30f5798fa80fb6305ff94dc50ed6fb7c1ad2682  ./src/build.sh
+e81c44af060e4d1ca315cb96168b055015a1059b39573c501e7318339097c71a  ./src/hwpfix-1.2.4.patch
+921dcb457d342b7a9d98788f3278e73acfe2a0b71ff8d0b533065345b502cee5  ./tools/cpu-ab.sh
+f23a3830afb148061b6207eb8eb89a3d402d00b675a7e0975244a5830b0b9b45  ./tools/cpuab
+b093514178a281226309f8cefd614352b5bd435d35fb5dfcb5f14e97f0f44ff6  ./tools/cpuab.c

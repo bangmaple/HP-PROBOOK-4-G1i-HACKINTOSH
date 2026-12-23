@@ -1,0 +1,204 @@
+--- a/gpu/xkpi/src/i915/intel_guc_slpc.c
++++ b/gpu/xkpi/src/i915/intel_guc_slpc.c
+@@ -358,7 +358,13 @@
+ 				  GT_FREQUENCY_MULTIPLIER, GEN9_FREQ_SCALER);
+ }
+ 
+-static void slpc_shared_data_reset(struct slpc_shared_data *data)
++/*
++ * features2-20261223: 0 = Balancer and DCC forced off (0.0.61 behaviour), 1 = left to the GuC, as Linux does on Xe_LPG and
++ * newer since 4f7fad42aa1a.  Render GT only.  Set through debug.xegfx_slpc_fw; read again at every SLPC start.
++ */
++int xg_slpc_fw;
++
++static void slpc_shared_data_reset(struct slpc_shared_data *data, bool fw_strategies)
+ {
+ 	memset(data, 0, sizeof(struct slpc_shared_data));
+ 
+@@ -367,6 +373,9 @@
+ 	/* Enable only GTPERF task, disable others */
+ 	slpc_mem_set_enabled(data, SLPC_PARAM_TASK_ENABLE_GTPERF,
+ 			     SLPC_PARAM_TASK_DISABLE_GTPERF);
++
++	if (fw_strategies)
++		return;
+ 
+ 	slpc_mem_set_disabled(data, SLPC_PARAM_TASK_ENABLE_BALANCER,
+ 			      SLPC_PARAM_TASK_DISABLE_BALANCER);
+@@ -687,7 +696,7 @@
+ 
+ 	GEM_BUG_ON(!slpc->vma);
+ 
+-	slpc_shared_data_reset(slpc->vaddr);
++	slpc_shared_data_reset(slpc->vaddr, READ_ONCE(xg_slpc_fw) && slpc_to_gt(slpc)->type != GT_MEDIA);
+ 	if (slpc_to_gt(slpc)->type == GT_MEDIA) {
+ 		/* XeGfx M1: ensure GT1 non-snooped UC reads see the reset shared data */
+ 		drm_clflush_virt_range(slpc->vaddr, slpc->vma->size);
+@@ -737,6 +746,44 @@
+ 	return 0;
+ }
+ 
++/* back to the GuC's own default for a parameter (same request as xe's pc_action_unset_param) */
++static int slpc_unset_param(struct intel_guc_slpc *slpc, u8 id)
++{
++	u32 request[] = {
++		GUC_ACTION_HOST2GUC_PC_SLPC_REQUEST,
++		SLPC_EVENT(SLPC_EVENT_PARAMETER_UNSET, 1),
++		id,
++	};
++	int ret = intel_guc_send(slpc_to_guc(slpc), request, ARRAY_SIZE(request));
++
++	return ret > 0 ? -EPROTO : ret;
++}
++
++/* set: -1 = only read, 0 = force both off, 1 = GuC default.  *status gets the GuC's task state word. */
++int xg_slpc_strategies(struct intel_guc_slpc *slpc, int set, u32 *status)
++{
++	static const u8 id[] = {	/* enable, disable */
++		SLPC_PARAM_TASK_ENABLE_BALANCER, SLPC_PARAM_TASK_DISABLE_BALANCER,
++		SLPC_PARAM_TASK_ENABLE_DCC, SLPC_PARAM_TASK_DISABLE_DCC,
++	};
++	intel_wakeref_t wakeref;
++	int i, ret = 0;
++
++	if (!slpc->vma || !intel_guc_is_ready(slpc_to_guc(slpc)))
++		return -ENODEV;
++	mutex_lock(&slpc->lock);
++	with_intel_runtime_pm(&slpc_to_i915(slpc)->runtime_pm, wakeref) {
++		for (i = 0; set >= 0 && !ret && i < (int)ARRAY_SIZE(id); i++)
++			ret = set ? slpc_unset_param(slpc, id[i]) : slpc_set_param(slpc, id[i], i & 1);
++		if (!ret)
++			ret = slpc_query_task_state(slpc);
++		if (!ret)
++			*status = ((struct slpc_shared_data *)slpc->vaddr)->task_state_data.status;
++	}
++	mutex_unlock(&slpc->lock);
++	return ret;
++}
++
+ int intel_guc_slpc_set_boost_freq(struct intel_guc_slpc *slpc, u32 val)
+ {
+ 	int ret = 0;
+--- a/gpu/xkpi/src/i915/xg_i915_exec.c
++++ b/gpu/xkpi/src/i915/xg_i915_exec.c
+@@ -303,6 +303,24 @@
+ 			return (err);
+ 	}
+ 	return ((int)intel_rps_get_min_frequency(rps));
++}
++
++/* features2-20261223: GuC Balancer/DCC of the render GT; set -1 reads only */
++extern int xg_slpc_fw;
++int xg_slpc_strategies(struct intel_guc_slpc *slpc, int set, u32 *status);
++int
++xg_i915_slpc_fw(int set, unsigned int *status)
++{
++	struct pci_dev *pdev = NULL;
++	struct drm_i915_private *i915 = xg_i915_find(&pdev);
++	int err;
++
++	if (!i915 || !intel_uc_uses_guc_slpc(&to_gt(i915)->uc))
++		return (-ENODEV);
++	err = xg_slpc_strategies(&to_gt(i915)->uc.guc.slpc, set, status);
++	if (!err && set >= 0)
++		WRITE_ONCE(xg_slpc_fw, set);
++	return (err);
+ }
+ 
+ /* the highest clock the minimum can be set to (the max soft limit), MHz */
+--- a/gpu/xegfx/shim/include/xg_i915.h
++++ b/gpu/xegfx/shim/include/xg_i915.h
+@@ -63,6 +63,7 @@
+ int xg_i915_dc_text(char *out, int max);
+ int xg_i915_gt_act_mhz(void);
+ int xg_i915_gt_min_mhz(int set_mhz);
++int xg_i915_slpc_fw(int set, unsigned int *status);
+ int xg_i915_gt_max_mhz(void);
+ void *xg_i915_flip_snapshot(void);
+ int xg_i915_flip_snap_wait(void *snap, unsigned int timeout_ms, unsigned int *fences);
+--- a/gpu/xegfx/shim/src/xnu/xg_kext.cpp
++++ b/gpu/xegfx/shim/src/xnu/xg_kext.cpp
+@@ -1959,7 +1959,52 @@
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xegfx_eb, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+     xegfx_eb_sysctl, "A", "i915 execbuffer time per stage (sum/max us; maxes restart at every read)");
++
++/* features2-20261223: who runs the GuC's Balancer and DCC power strategies, and what the GuC says about them */
++extern "C" int xg_slpc_fw;
++static int
++xegfx_slpc_fw_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++	int v = xg_slpc_fw, err = sysctl_handle_int(nullptr, &v, 0, req);
++	unsigned int st = 0;
++
++	if (err || req->newptr == USER_ADDR_NULL)
++		return err;
++	if (v != 0 && v != 1)
++		return EINVAL;
++	if (!xg_pm_enter(0)) {
++		xg_pm_refused("debug.xegfx_slpc_fw");
++		return EAGAIN;
++	}
++	err = xg_i915_slpc_fw(v, &st);
++	xg_pm_exit();
++	return err ? EIO : 0;
++}
++SYSCTL_PROC(_debug, OID_AUTO, xegfx_slpc_fw, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
++    xegfx_slpc_fw_sysctl, "I", "GuC Balancer and DCC: 0 forced off (default), 1 firmware decides (Linux on Xe_LPG+)");
++static int
++xegfx_slpc_state_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++	char b[192];
++	unsigned int st = 0;
++	int err;
+ 
++	if (!xg_pm_enter(0)) {
++		xg_pm_refused("debug.xegfx_slpc_state");
++		return EAGAIN;
++	}
++	err = xg_i915_slpc_fw(-1, &st);
++	xg_pm_exit();
++	if (err)
++		return EIO;
++	/* bits: guc_actions_slpc_abi.h SLPC_*_ENABLED */
++	int n = snprintf(b, sizeof b, "fw %d status 0x%08x dcc %u in-dcc %u balancer %u ibc %u ia-limit %u ia-limit-active %u",
++	    xg_slpc_fw, st, st >> 11 & 1, st >> 12 & 1, st >> 15 & 1, st >> 16 & 1, st >> 17 & 1, st >> 18 & 1);
++	return SYSCTL_OUT(req, b, n + 1);
++}
++SYSCTL_PROC(_debug, OID_AUTO, xegfx_slpc_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
++    xegfx_slpc_state_sysctl, "A", "GuC power strategy state of the render GT (asks the GuC)");
++
+ /* gpu-audit-20261223: switches and counters of the three hot-path changes (fbsd/xg_lock.c) */
+ extern "C" int xg_perf_fast;
+ extern "C" unsigned long xg_fw_kicks, xg_fw_slept, xg_fw_timeouts, xg_pt_leaves, xg_pt_slow, xg_fl_pages, xg_fl_skipped,
+@@ -2222,7 +2267,7 @@
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xegfx_psr_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+     xegfx_psr_info_sysctl, "A", "PSR state and live PSR_STATUS (read-only)");
+-static char xg_build_id[] = "0.0.61 gpu-audit-20261223 (debug.xegfx_fast: early GT wake, lock-free page lookup, non-temporal zeroing) on 0.0.59; core19c gpu-display-power-20261220 (core19b 383a1df0 + 70: debug.xegfx_dc (DC_STATE_EN/DMC counters/power wells), debug.xegfx_psr_info + xgPsrFlush PSR1 frontbuffer hook, GSC no-MEI proxy message demoted to info)";
++static char xg_build_id[] = "0.0.62 features2-20261223 (debug.xegfx_slpc_fw: GuC Balancer/DCC switch, default off) on 0.0.61 gpu-audit-20261223 (debug.xegfx_fast: early GT wake, lock-free page lookup, non-temporal zeroing) on 0.0.59; core19c gpu-display-power-20261220 (core19b 383a1df0 + 70: debug.xegfx_dc (DC_STATE_EN/DMC counters/power wells), debug.xegfx_psr_info + xgPsrFlush PSR1 frontbuffer hook, GSC no-MEI proxy message demoted to info)";
+ SYSCTL_STRING(_debug, OID_AUTO, xegfx_build, CTLFLAG_RD | CTLFLAG_LOCKED, xg_build_id, sizeof(xg_build_id), "XeGfx core build");
+ 
+ /* §32.16: per-request queued->ready->done time, WindowServer vs the rest (i915_gem_execbuffer.c overlay) */
+@@ -2317,6 +2362,7 @@
+ 	&sysctl__debug_xegfx_timing,
+ 	&sysctl__debug_xegfx_eb,
+ 	&sysctl__debug_xegfx_fast, &sysctl__debug_xegfx_fast_stats,
++	&sysctl__debug_xegfx_slpc_fw, &sysctl__debug_xegfx_slpc_state,
+ 	&sysctl__debug_xegfx_rq,
+ 	&sysctl__debug_xegfx_uhold,
+ 	&sysctl__debug_xegfx_shmem_run,
+--- a/gpu/xegfx/kext/Info.plist
++++ b/gpu/xegfx/kext/Info.plist
+@@ -13,9 +13,9 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>0.0.61</string>
++	<string>0.0.62</string>
+ 	<key>CFBundleVersion</key>
+-	<string>0.0.61</string>
++	<string>0.0.62</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>XeGfxResident</key>

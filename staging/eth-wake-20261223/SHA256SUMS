@@ -1,0 +1,5 @@
+b60873f62e5ddd04f919c188669c7f029bc76a846a6f1b6675e5246e54de553e  README.md
+736189b13dd55d39ddfc79696e2cf6af86b9417a10d687048cfb9bdc876ad451  install.sh
+a696edab265d9e61caf87ab88c71a2f33387d467a6832203a269a1e1ae97b893  kexts/S0ixStandby.kext/Contents/Info.plist
+3eee794ad13e7390047e0608016426043d0a6722c223e9731a375d7ae99c0174  kexts/S0ixStandby.kext/Contents/MacOS/S0ixStandby
+dc34f075565aadf885afed74f2d842b8a77f625886b6560047e15eb6d96dee81  s0ixstandby-0.10.63-l12-undo-at-active.patch

@@ -1,0 +1,139 @@
+diff -ru a/xegfx/kext/Info.plist b/xegfx/kext/Info.plist
+--- a/xegfx/kext/Info.plist	2026-12-23 05:05:58
++++ b/xegfx/kext/Info.plist	2026-12-23 05:05:58
+@@ -13,9 +13,9 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>0.0.62</string>
++	<string>0.0.63</string>
+ 	<key>CFBundleVersion</key>
+-	<string>0.0.62</string>
++	<string>0.0.63</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>XeGfxResident</key>
+diff -ru a/xegfx/shim/include/xg_i915.h b/xegfx/shim/include/xg_i915.h
+--- a/xegfx/shim/include/xg_i915.h	2026-12-23 05:05:58
++++ b/xegfx/shim/include/xg_i915.h	2026-12-23 05:05:58
+@@ -63,7 +63,7 @@
+ int xg_i915_dc_text(char *out, int max);
+ int xg_i915_gt_act_mhz(void);
+ int xg_i915_gt_min_mhz(int set_mhz);
+-int xg_i915_slpc_fw(int set, unsigned int *status);
++int xg_i915_slpc_fw(int set, unsigned int *status, int *waiters);
+ int xg_i915_gt_max_mhz(void);
+ void *xg_i915_flip_snapshot(void);
+ int xg_i915_flip_snap_wait(void *snap, unsigned int timeout_ms, unsigned int *fences);
+diff -ru a/xegfx/shim/src/xnu/xg_kext.cpp b/xegfx/shim/src/xnu/xg_kext.cpp
+--- a/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-23 05:05:58
++++ b/xegfx/shim/src/xnu/xg_kext.cpp	2026-12-23 05:05:58
+@@ -1967,6 +1967,7 @@
+ {
+ 	int v = xg_slpc_fw, err = sysctl_handle_int(nullptr, &v, 0, req);
+ 	unsigned int st = 0;
++	int waiters;
+ 
+ 	if (err || req->newptr == USER_ADDR_NULL)
+ 		return err;
+@@ -1976,7 +1977,7 @@
+ 		xg_pm_refused("debug.xegfx_slpc_fw");
+ 		return EAGAIN;
+ 	}
+-	err = xg_i915_slpc_fw(v, &st);
++	err = xg_i915_slpc_fw(v, &st, &waiters);
+ 	xg_pm_exit();
+ 	return err ? EIO : 0;
+ }
+@@ -1987,19 +1988,19 @@
+ {
+ 	char b[192];
+ 	unsigned int st = 0;
+-	int err;
++	int err, waiters = 0;
+ 
+ 	if (!xg_pm_enter(0)) {
+ 		xg_pm_refused("debug.xegfx_slpc_state");
+ 		return EAGAIN;
+ 	}
+-	err = xg_i915_slpc_fw(-1, &st);
++	err = xg_i915_slpc_fw(-1, &st, &waiters);
+ 	xg_pm_exit();
+ 	if (err)
+ 		return EIO;
+ 	/* bits: guc_actions_slpc_abi.h SLPC_*_ENABLED */
+-	int n = snprintf(b, sizeof b, "fw %d status 0x%08x dcc %u in-dcc %u balancer %u ibc %u ia-limit %u ia-limit-active %u",
+-	    xg_slpc_fw, st, st >> 11 & 1, st >> 12 & 1, st >> 15 & 1, st >> 16 & 1, st >> 17 & 1, st >> 18 & 1);
++	int n = snprintf(b, sizeof b, "fw %d status 0x%08x dcc %u in-dcc %u balancer %u ibc %u ia-limit %u ia-limit-active %u waiters %d",
++	    xg_slpc_fw, st, st >> 11 & 1, st >> 12 & 1, st >> 15 & 1, st >> 16 & 1, st >> 17 & 1, st >> 18 & 1, waiters);
+ 	return SYSCTL_OUT(req, b, n + 1);
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xegfx_slpc_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+@@ -2267,7 +2268,7 @@
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xegfx_psr_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+     xegfx_psr_info_sysctl, "A", "PSR state and live PSR_STATUS (read-only)");
+-static char xg_build_id[] = "0.0.62 features2-20261223 (debug.xegfx_slpc_fw: GuC Balancer/DCC switch, default off) on 0.0.61 gpu-audit-20261223 (debug.xegfx_fast: early GT wake, lock-free page lookup, non-temporal zeroing) on 0.0.59; core19c gpu-display-power-20261220 (core19b 383a1df0 + 70: debug.xegfx_dc (DC_STATE_EN/DMC counters/power wells), debug.xegfx_psr_info + xgPsrFlush PSR1 frontbuffer hook, GSC no-MEI proxy message demoted to info)";
++static char xg_build_id[] = "0.0.63 xegfx-next-20261223 (Linux i915 fixes; debug.xegfx_slpc_fw: GuC Balancer/DCC switch, default off) on 0.0.61 gpu-audit-20261223 (debug.xegfx_fast: early GT wake, lock-free page lookup, non-temporal zeroing) on 0.0.59; core19c gpu-display-power-20261220 (core19b 383a1df0 + 70: debug.xegfx_dc (DC_STATE_EN/DMC counters/power wells), debug.xegfx_psr_info + xgPsrFlush PSR1 frontbuffer hook, GSC no-MEI proxy message demoted to info)";
+ SYSCTL_STRING(_debug, OID_AUTO, xegfx_build, CTLFLAG_RD | CTLFLAG_LOCKED, xg_build_id, sizeof(xg_build_id), "XeGfx core build");
+ 
+ /* §32.16: per-request queued->ready->done time, WindowServer vs the rest (i915_gem_execbuffer.c overlay) */
+diff -ru a/xkpi/src/i915/intel_guc_slpc.c b/xkpi/src/i915/intel_guc_slpc.c
+--- a/xkpi/src/i915/intel_guc_slpc.c	2026-12-23 05:05:58
++++ b/xkpi/src/i915/intel_guc_slpc.c	2026-12-23 05:05:58
+@@ -360,7 +360,7 @@
+ 
+ /*
+  * features2-20261223: 0 = Balancer and DCC forced off (0.0.61 behaviour), 1 = left to the GuC, as Linux does on Xe_LPG and
+- * newer since 4f7fad42aa1a.  Render GT only.  Set through debug.xegfx_slpc_fw; read again at every SLPC start.
++ * newer since 4f7fad42aa1a.  Render GT only (Linux: the media GT too).  Set through debug.xegfx_slpc_fw; read again at every SLPC start.
+  */
+ int xg_slpc_fw;
+ 
+@@ -769,10 +769,17 @@
+ 	intel_wakeref_t wakeref;
+ 	int i, ret = 0;
+ 
+-	if (!slpc->vma || !intel_guc_is_ready(slpc_to_guc(slpc)))
++	/* before Xe_LPG the GuC does not limit them to a power limited package: they stay off, as in Linux */
++	if (!slpc->vma || GRAPHICS_VER_FULL(slpc_to_i915(slpc)) < IP_VER(12, 70))
+ 		return -ENODEV;
+ 	mutex_lock(&slpc->lock);
++	/* first, so that a GuC restarted meanwhile (reset, wake), or one that refuses the change, starts with it */
++	if (set >= 0)
++		WRITE_ONCE(xg_slpc_fw, set);
+ 	with_intel_runtime_pm(&slpc_to_i915(slpc)->runtime_pm, wakeref) {
++		/* only now: runtime suspend turns the GuC's channel off */
++		if (!intel_guc_is_ready(slpc_to_guc(slpc)))
++			ret = -ENODEV;
+ 		for (i = 0; set >= 0 && !ret && i < (int)ARRAY_SIZE(id); i++)
+ 			ret = set ? slpc_unset_param(slpc, id[i]) : slpc_set_param(slpc, id[i], i & 1);
+ 		if (!ret)
+diff -ru a/xkpi/src/i915/xg_i915_exec.c b/xkpi/src/i915/xg_i915_exec.c
+--- a/xkpi/src/i915/xg_i915_exec.c	2026-12-23 05:05:58
++++ b/xkpi/src/i915/xg_i915_exec.c	2026-12-23 05:05:58
+@@ -306,21 +306,17 @@
+ }
+ 
+ /* features2-20261223: GuC Balancer/DCC of the render GT; set -1 reads only */
+-extern int xg_slpc_fw;
+ int xg_slpc_strategies(struct intel_guc_slpc *slpc, int set, u32 *status);
+ int
+-xg_i915_slpc_fw(int set, unsigned int *status)
++xg_i915_slpc_fw(int set, unsigned int *status, int *waiters)
+ {
+ 	struct pci_dev *pdev = NULL;
+ 	struct drm_i915_private *i915 = xg_i915_find(&pdev);
+-	int err;
+ 
+ 	if (!i915 || !intel_uc_uses_guc_slpc(&to_gt(i915)->uc))
+ 		return (-ENODEV);
+-	err = xg_slpc_strategies(&to_gt(i915)->uc.guc.slpc, set, status);
+-	if (!err && set >= 0)
+-		WRITE_ONCE(xg_slpc_fw, set);
+-	return (err);
++	*waiters = atomic_read(&to_gt(i915)->uc.guc.slpc.num_waiters);	/* never negative since 0.0.63 */
++	return (xg_slpc_strategies(&to_gt(i915)->uc.guc.slpc, set, status));
+ }
+ 
+ /* the highest clock the minimum can be set to (the max soft limit), MHz */

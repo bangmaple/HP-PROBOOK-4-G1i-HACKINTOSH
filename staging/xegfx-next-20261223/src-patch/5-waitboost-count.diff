@@ -1,0 +1,70 @@
+diff -ru a/xkpi/exclude.txt b/xkpi/exclude.txt
+--- a/xkpi/exclude.txt	2026-12-23 05:05:57
++++ b/xkpi/exclude.txt	2026-12-23 05:05:57
+@@ -33,3 +33,4 @@
+ i915_gem_shrinker.c           # MIT; replaced by src/i915/ (xegfx-shrink-20261222: pressure thread + swap-store pass, XG_SHRINK_SWAP)
+ i915_gem_object.c             # MIT; replaced by src/i915/ (xegfx-next-20261223: Linux d2da6696e0c4, dma_resv_fini after the RCU grace period)
+ i915_vma.c                    # MIT; replaced by src/i915/ (xegfx-next-20261223: Linux 4cd3c5bdf167, free vmas after an RCU grace period)
++intel_rps.c                   # MIT; replaced by src/i915/ (xegfx-next-20261223: Linux 936b73feab5c, balance slpc->num_waiters)
+diff -ru a/xkpi/src/i915/intel_guc_slpc.c b/xkpi/src/i915/intel_guc_slpc.c
+--- a/xkpi/src/i915/intel_guc_slpc.c	2026-12-19 22:28:38
++++ b/xkpi/src/i915/intel_guc_slpc.c	2026-12-23 05:05:57
+@@ -773,7 +773,8 @@
+ 	 * set_param fails.
+ 	 */
+ 	mutex_lock(&slpc->lock);
+-	if (atomic_dec_and_test(&slpc->num_waiters))
++	if (atomic_dec_and_test(&slpc->num_waiters) &&
++	    slpc->min_freq_softlimit != slpc->boost_freq)	/* equal: the GuC has it already */
+ 		slpc_force_min_freq(slpc, slpc->min_freq_softlimit);
+ 	mutex_unlock(&slpc->lock);
+ }
+diff -ru a/xkpi/src/i915/intel_rps.c b/xkpi/src/i915/intel_rps.c
+--- a/xkpi/src/i915/intel_rps.c	2026-12-23 05:05:57
++++ b/xkpi/src/i915/intel_rps.c	2026-12-23 05:05:57
+@@ -12,17 +12,17 @@
+ #include "i915_drv.h"
+ #include "i915_irq.h"
+ #include "i915_reg.h"
+-#include "intel_breadcrumbs.h"
+-#include "intel_gt.h"
+-#include "intel_gt_clock_utils.h"
+-#include "intel_gt_irq.h"
+-#include "intel_gt_pm.h"
+-#include "intel_gt_pm_irq.h"
+-#include "intel_gt_print.h"
+-#include "intel_gt_regs.h"
++#include "gt/intel_breadcrumbs.h"
++#include "gt/intel_gt.h"
++#include "gt/intel_gt_clock_utils.h"
++#include "gt/intel_gt_irq.h"
++#include "gt/intel_gt_pm.h"
++#include "gt/intel_gt_pm_irq.h"
++#include "gt/intel_gt_print.h"
++#include "gt/intel_gt_regs.h"
+ #include "intel_mchbar_regs.h"
+ #include "intel_pcode.h"
+-#include "intel_rps.h"
++#include "gt/intel_rps.h"
+ #include "vlv_sideband.h"
+ #ifdef __linux__
+ #include "../../../platform/x86/intel_ips.h"
+@@ -1031,11 +1031,15 @@
+ 		if (rps_uses_slpc(rps)) {
+ 			slpc = rps_to_slpc(rps);
+ 
+-			if (slpc->min_freq_softlimit >= slpc->boost_freq)
+-				return;
+-
+ 			/* Return if old value is non zero */
+ 			if (!atomic_fetch_inc(&slpc->num_waiters)) {
++				/*
++				 * Linux 936b73feab5c: nothing to boost, but count the waiter: retiring the
++				 * request always takes one off num_waiters.
++				 */
++				if (slpc->min_freq_softlimit >= slpc->boost_freq)
++					return;
++
+ 				GT_TRACE(rps_to_gt(rps), "boost fence:%llx:%llx\n",
+ 					 rq->fence.context, rq->fence.seqno);
+ 				queue_work(rps_to_gt(rps)->i915->unordered_wq,

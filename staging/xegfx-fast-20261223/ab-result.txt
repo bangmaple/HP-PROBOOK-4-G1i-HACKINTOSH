@@ -1,0 +1,547 @@
+===== debug.xegfx_fast=0
+  gap_us submit_p10 submit_p50 submit_p90 |   done_p50   done_p90
+       0          9         12         30 |         65         82
+      50         11         14         25 |         69        112
+     200         11         14         21 |         70         87
+     500          9         16         32 |         86        249
+    1000         14         26         81 |         97        215
+    2000         17         32        151 |        110        335
+    5000         33        289        400 |        390        564
+   10000         31        544        831 |        693       1210
+   20000        249        661       1098 |        857       1562
+-- counters before 20 s of normal desktop use
+calls 12146 bufs 592732 (max 759) clflush objs 0 bytes 0
+ioctl        n      12146 sum_us     18811200 max_us        0
+do           n      12146 sum_us     18772923 max_us        0
+ext+fences   n      12146 sum_us        14114 max_us        0
+setup        n      12146 sum_us       368553 max_us        0
+lookup       n      12146 sum_us       361450 max_us        0
+pin_engine   n      12146 sum_us       216432 max_us        0
+validate     n      12146 sum_us     12935112 max_us        0
+reloc+parse  n      12146 sum_us         2063 max_us        0
+req_create   n      12146 sum_us      3957335 max_us        0
+submit       n      12146 sum_us       546481 max_us        0
+move_to_gpu  n      12146 sum_us       538753 max_us        0
+clflush      n          0 sum_us            0 max_us        0
+req_add      n      12146 sum_us       278622 max_us        0
+release      n      12146 sum_us        81491 max_us        0
+outer        n       9951 sum_us      8248745 max_us        0
+lut_lookup   n     592732 sum_us       192796 max_us        0
+lut_miss     n      10056 sum_us            0 max_us        0
+userptr      n     140587 sum_us       115295 max_us        0
+userptr>20us n        527 sum_us        51833 max_us        0
+v:lock       n      12146 sum_us        57240 max_us        0
+v:pin        n      12146 sum_us     12873605 max_us        0
+v:reserve    n          9 sum_us         1910 max_us        0
+gt_wake      n      11549 sum_us      3797348 max_us        0
+
+get_pages 3906 objects, 5427954 pages, 14017535 us (2582 ns/page)
+grab 5429458 pages, 12374562 us (2279 ns/page, run allocation included)
+runs 13005 (817680 pages): iokit 725138 us (886 ns/page), setup 287876 us (352 ns/page), zero 351 us (0 ns/page), insert 13489 us (16 ns/page)
+cond_resched: 0 yields (0 us, mode 0), 5819262 skipped
+zero check (mode 0): 0 runs, 0 not already zero, 0 us
+core16: contig 0, memset 0, 356797 physical pieces (2.29 pages per piece)
+core17 pool: 128 MB, holds 16 pages; hits 43045 (2670098 pages): take 149088 us (55 ns/page), zero 529207 us (198 ns/page), insert 42632 us (15 ns/page); puts 1629903, drops 112038, drains 31
+core17 thread shadows: 417, lookups over 8 probes 0 (0 probes); core18b: 65536 slots, max probe 2
+core18 pool policy 1: returned 231034 pages; pressure level 1, pressure ticks 0 (0 pages), cooldown 0 ms, puts refused in cooldown 0
+gpu-audit-20261223 fast 0x0
+gt wake: early 11549, slept 5795, no ack 0
+page lookup: 14894 leaves, 66264 locked lookups
+new-page flush: 2742697 pages flushed, 2669778 skipped, 534267 us
+
+-- counters after
+calls 13600 bufs 655439 (max 759) clflush objs 0 bytes 0
+ioctl        n      13600 sum_us     19557142 max_us        0
+do           n      13600 sum_us     19517253 max_us        0
+ext+fences   n      13600 sum_us        15207 max_us        0
+setup        n      13600 sum_us       382071 max_us        0
+lookup       n      13600 sum_us       381686 max_us        0
+pin_engine   n      13600 sum_us       217817 max_us        0
+validate     n      13600 sum_us     13007943 max_us        0
+reloc+parse  n      13600 sum_us         2156 max_us        0
+req_create   n      13600 sum_us      3964676 max_us        0
+submit       n      13600 sum_us       569725 max_us        0
+move_to_gpu  n      13600 sum_us       561611 max_us        0
+clflush      n          0 sum_us            0 max_us        0
+req_add      n      13600 sum_us       878534 max_us        0
+release      n      13600 sum_us        85416 max_us        0
+outer        n      11404 sum_us      8994438 max_us        0
+lut_lookup   n     655439 sum_us       204158 max_us        0
+lut_miss     n      10738 sum_us            0 max_us        0
+userptr      n     148876 sum_us       121336 max_us        0
+userptr>20us n        559 sum_us        53082 max_us        0
+v:lock       n      13600 sum_us        60377 max_us        0
+v:pin        n      13600 sum_us     12943149 max_us        0
+v:reserve    n          9 sum_us         1910 max_us        0
+gt_wake      n      11549 sum_us      3797348 max_us        0
+
+get_pages 3906 objects, 5427954 pages, 14017535 us (2582 ns/page)
+grab 5429458 pages, 12374562 us (2279 ns/page, run allocation included)
+runs 13005 (817680 pages): iokit 725138 us (886 ns/page), setup 287876 us (352 ns/page), zero 351 us (0 ns/page), insert 13489 us (16 ns/page)
+cond_resched: 0 yields (0 us, mode 0), 5824050 skipped
+zero check (mode 0): 0 runs, 0 not already zero, 0 us
+core16: contig 0, memset 0, 356797 physical pieces (2.29 pages per piece)
+core17 pool: 128 MB, holds 0 pages; hits 43045 (2670098 pages): take 149088 us (55 ns/page), zero 529207 us (198 ns/page), insert 42632 us (15 ns/page); puts 1630171, drops 112038, drains 33
+core17 thread shadows: 419, lookups over 8 probes 0 (0 probes); core18b: 65536 slots, max probe 2
+core18 pool policy 1: returned 232087 pages; pressure level 1, pressure ticks 0 (0 pages), cooldown 0 ms, puts refused in cooldown 0
+gpu-audit-20261223 fast 0x0
+gt wake: early 11549, slept 5795, no ack 0
+page lookup: 14894 leaves, 87476 locked lookups
+new-page flush: 2742697 pages flushed, 2669778 skipped, 534267 us
+
+===== debug.xegfx_fast=1
+  gap_us submit_p10 submit_p50 submit_p90 |   done_p50   done_p90
+       0         19         21         35 |         87        103
+      50         20         27         41 |         95        127
+     200         19         32         57 |        109        218
+     500         17         23         32 |         88        111
+    1000         21         25         97 |        102        347
+    2000         23         37         79 |        105        467
+    5000         47        350        496 |        533        881
+   10000         39        399        790 |        635       1453
+   20000        381        672        950 |        911       1664
+-- counters before 20 s of normal desktop use
+calls 14178 bufs 664528 (max 759) clflush objs 0 bytes 0
+ioctl        n      14178 sum_us     19679466 max_us        0
+do           n      14178 sum_us     19639003 max_us        0
+ext+fences   n      14178 sum_us        15376 max_us        0
+setup        n      14178 sum_us       384081 max_us        0
+lookup       n      14178 sum_us       384205 max_us        0
+pin_engine   n      14178 sum_us       219115 max_us        0
+validate     n      14178 sum_us     13011193 max_us        0
+reloc+parse  n      14178 sum_us         2195 max_us        0
+req_create   n      14178 sum_us      4062773 max_us        0
+submit       n      14178 sum_us       577390 max_us        0
+move_to_gpu  n      14178 sum_us       569021 max_us        0
+clflush      n          0 sum_us            0 max_us        0
+req_add      n      14178 sum_us       883686 max_us        0
+release      n      14178 sum_us        86578 max_us        0
+outer        n      11594 sum_us      9052223 max_us        0
+lut_lookup   n     664528 sum_us       205783 max_us        0
+lut_miss     n      10754 sum_us            0 max_us        0
+userptr      n     150009 sum_us       121753 max_us        0
+userptr>20us n        562 sum_us        53183 max_us        0
+v:lock       n      14178 sum_us        60879 max_us        0
+v:pin        n      14178 sum_us     12945833 max_us        0
+v:reserve    n          9 sum_us         1910 max_us        0
+gt_wake      n      12127 sum_us      3891032 max_us        0
+
+get_pages 3909 objects, 5427972 pages, 14017655 us (2582 ns/page)
+grab 5429490 pages, 12374677 us (2279 ns/page, run allocation included)
+runs 13006 (817696 pages): iokit 725157 us (886 ns/page), setup 287896 us (352 ns/page), zero 352 us (0 ns/page), insert 13489 us (16 ns/page)
+cond_resched: 0 yields (0 us, mode 0), 5824210 skipped
+zero check (mode 0): 0 runs, 0 not already zero, 0 us
+core16: contig 0, memset 0, 356807 physical pieces (2.29 pages per piece)
+core17 pool: 128 MB, holds 16 pages; hits 43045 (2670098 pages): take 149088 us (55 ns/page), zero 529207 us (198 ns/page), insert 42632 us (15 ns/page); puts 1630181, drops 112038, drains 33
+core17 thread shadows: 420, lookups over 8 probes 0 (0 probes); core18b: 65536 slots, max probe 2
+core18 pool policy 1: returned 232087 pages; pressure level 1, pressure ticks 0 (0 pages), cooldown 0 ms, puts refused in cooldown 0
+gpu-audit-20261223 fast 0x1
+gt wake: early 12129, slept 5990, no ack 0
+page lookup: 14894 leaves, 88262 locked lookups
+new-page flush: 2742697 pages flushed, 2669778 skipped, 534267 us
+
+-- counters after
+calls 15247 bufs 711030 (max 759) clflush objs 0 bytes 0
+ioctl        n      15247 sum_us     20181459 max_us        0
+do           n      15247 sum_us     20139685 max_us        0
+ext+fences   n      15247 sum_us        16154 max_us        0
+setup        n      15247 sum_us       395226 max_us        0
+lookup       n      15247 sum_us       398072 max_us        0
+pin_engine   n      15247 sum_us       220167 max_us        0
+validate     n      15247 sum_us     13050040 max_us        0
+reloc+parse  n      15247 sum_us         2263 max_us        0
+req_create   n      15247 sum_us      4445796 max_us        0
+submit       n      15247 sum_us       613217 max_us        0
+move_to_gpu  n      15247 sum_us       604356 max_us        0
+clflush      n          0 sum_us            0 max_us        0
+req_add      n      15247 sum_us       894484 max_us        0
+release      n      15247 sum_us        91134 max_us        0
+outer        n      12662 sum_us      9554546 max_us        0
+lut_lookup   n     711030 sum_us       213750 max_us        0
+lut_miss     n      11077 sum_us            0 max_us        0
+userptr      n     157297 sum_us       125608 max_us        0
+userptr>20us n        584 sum_us        54224 max_us        0
+v:lock       n      15247 sum_us        63104 max_us        0
+v:pin        n      15247 sum_us     12982355 max_us        0
+v:reserve    n          9 sum_us         1910 max_us        0
+gt_wake      n      13196 sum_us      4258684 max_us        0
+
+get_pages 3909 objects, 5427972 pages, 14017655 us (2582 ns/page)
+grab 5429490 pages, 12374677 us (2279 ns/page, run allocation included)
+runs 13006 (817696 pages): iokit 725157 us (886 ns/page), setup 287896 us (352 ns/page), zero 352 us (0 ns/page), insert 13489 us (16 ns/page)
+cond_resched: 0 yields (0 us, mode 0), 5826682 skipped
+zero check (mode 0): 0 runs, 0 not already zero, 0 us
+core16: contig 0, memset 0, 356807 physical pieces (2.29 pages per piece)
+core17 pool: 128 MB, holds 0 pages; hits 43045 (2670098 pages): take 149088 us (55 ns/page), zero 529207 us (198 ns/page), insert 42632 us (15 ns/page); puts 1630181, drops 112038, drains 34
+core17 thread shadows: 420, lookups over 8 probes 0 (0 probes); core18b: 65536 slots, max probe 2
+core18 pool policy 1: returned 232103 pages; pressure level 1, pressure ticks 0 (0 pages), cooldown 0 ms, puts refused in cooldown 0
+gpu-audit-20261223 fast 0x1
+gt wake: early 13197, slept 6694, no ack 0
+page lookup: 14894 leaves, 98225 locked lookups
+new-page flush: 2742697 pages flushed, 2669778 skipped, 534267 us
+
+===== debug.xegfx_fast=0
+  gap_us submit_p10 submit_p50 submit_p90 |   done_p50   done_p90
+       0         10         11         17 |         68         78
+      50          9         10         17 |         69         81
+     200         10         13         29 |         82        101
+     500         10         14         26 |         81        105
+    1000         15         20         88 |         95        285
+    2000         17         32        107 |        108        338
+    5000        232        324        464 |        486        660
+   10000         70        380       1135 |        728       1271
+   20000         63        613        915 |        763       1361
+-- counters before 20 s of normal desktop use
+calls 15773 bufs 718197 (max 759) clflush objs 0 bytes 0
+ioctl        n      15773 sum_us     20323565 max_us        0
+do           n      15773 sum_us     20281255 max_us        0
+ext+fences   n      15773 sum_us        16311 max_us        0
+setup        n      15773 sum_us       396711 max_us        0
+lookup       n      15773 sum_us       401841 max_us        0
+pin_engine   n      15773 sum_us       222822 max_us        0
+validate     n      15773 sum_us     13069970 max_us        0
+reloc+parse  n      15773 sum_us         2304 max_us        0
+req_create   n      15773 sum_us      4448303 max_us        0
+submit       n      15773 sum_us       617476 max_us        0
+move_to_gpu  n      15773 sum_us       608461 max_us        0
+clflush      n          0 sum_us            0 max_us        0
+req_add      n      15773 sum_us      1000275 max_us        0
+release      n      15773 sum_us        91806 max_us        0
+outer        n      12800 sum_us      9633139 max_us        0
+lut_lookup   n     718197 sum_us       215710 max_us        0
+lut_miss     n      11224 sum_us            0 max_us        0
+userptr      n     158473 sum_us       126917 max_us        0
+userptr>20us n        589 sum_us        54450 max_us        0
+v:lock       n      15773 sum_us        63644 max_us        0
+v:pin        n      15773 sum_us     13001678 max_us        0
+v:reserve    n          9 sum_us         1910 max_us        0
+gt_wake      n      13198 sum_us      4258692 max_us        0
+
+get_pages 3912 objects, 5427990 pages, 14017706 us (2582 ns/page)
+grab 5429522 pages, 12374722 us (2279 ns/page, run allocation included)
+runs 13007 (817712 pages): iokit 725174 us (886 ns/page), setup 287908 us (352 ns/page), zero 352 us (0 ns/page), insert 13490 us (16 ns/page)
+cond_resched: 0 yields (0 us, mode 0), 5827719 skipped
+zero check (mode 0): 0 runs, 0 not already zero, 0 us
+core16: contig 0, memset 0, 356817 physical pieces (2.29 pages per piece)
+core17 pool: 128 MB, holds 16 pages; hits 43045 (2670098 pages): take 149088 us (55 ns/page), zero 529207 us (198 ns/page), insert 42632 us (15 ns/page); puts 1630191, drops 112038, drains 34
+core17 thread shadows: 424, lookups over 8 probes 0 (0 probes); core18b: 65536 slots, max probe 2
+core18 pool policy 1: returned 232103 pages; pressure level 1, pressure ticks 0 (0 pages), cooldown 0 ms, puts refused in cooldown 0
+gpu-audit-20261223 fast 0x0
+gt wake: early 13198, slept 6694, no ack 0
+page lookup: 14894 leaves, 102456 locked lookups
+new-page flush: 2742697 pages flushed, 2669778 skipped, 534267 us
+
+-- counters after
+calls 16889 bufs 767122 (max 759) clflush objs 0 bytes 0
+ioctl        n      16889 sum_us     20941966 max_us        0
+do           n      16889 sum_us     20898390 max_us        0
+ext+fences   n      16889 sum_us        17183 max_us        0
+setup        n      16889 sum_us       406940 max_us        0
+lookup       n      16889 sum_us       419290 max_us        0
+pin_engine   n      16889 sum_us       223978 max_us        0
+validate     n      16889 sum_us     13156348 max_us        0
+reloc+parse  n      16889 sum_us         2381 max_us        0
+req_create   n      16889 sum_us      4454264 max_us        0
+submit       n      16889 sum_us       635718 max_us        0
+move_to_gpu  n      16889 sum_us       626395 max_us        0
+clflush      n          0 sum_us            0 max_us        0
+req_add      n      16889 sum_us      1473233 max_us        0
+release      n      16889 sum_us        95031 max_us        0
+outer        n      13907 sum_us     10225547 max_us        0
+lut_lookup   n     767122 sum_us       224967 max_us        0
+lut_miss     n      11818 sum_us            0 max_us        0
+userptr      n     166375 sum_us       132703 max_us        0
+userptr>20us n        620 sum_us        55853 max_us        0
+v:lock       n      16889 sum_us        66151 max_us        0
+v:pin        n      16889 sum_us     13085443 max_us        0
+v:reserve    n          9 sum_us         1910 max_us        0
+gt_wake      n      13198 sum_us      4258692 max_us        0
+
+get_pages 3915 objects, 5441538 pages, 14036395 us (2579 ns/page)
+grab 5443070 pages, 12386170 us (2275 ns/page, run allocation included)
+runs 13079 (822257 pages): iokit 728853 us (886 ns/page), setup 290106 us (352 ns/page), zero 353 us (0 ns/page), insert 13542 us (16 ns/page)
+cond_resched: 0 yields (0 us, mode 0), 5846233 skipped
+zero check (mode 0): 0 runs, 0 not already zero, 0 us
+core16: contig 0, memset 0, 360057 physical pieces (2.28 pages per piece)
+core17 pool: 128 MB, holds 0 pages; hits 43187 (2679101 pages): take 149980 us (55 ns/page), zero 533093 us (198 ns/page), insert 42830 us (15 ns/page); puts 1639891, drops 112038, drains 36
+core17 thread shadows: 426, lookups over 8 probes 0 (0 probes); core18b: 65536 slots, max probe 2
+core18 pool policy 1: returned 236664 pages; pressure level 1, pressure ticks 0 (0 pages), cooldown 0 ms, puts refused in cooldown 0
+gpu-audit-20261223 fast 0x0
+gt wake: early 13198, slept 6694, no ack 0
+page lookup: 14894 leaves, 173617 locked lookups
+new-page flush: 2756245 pages flushed, 2669778 skipped, 538277 us
+
+===== debug.xegfx_fast=7
+  gap_us submit_p10 submit_p50 submit_p90 |   done_p50   done_p90
+       0         19         22         35 |         79        103
+      50         18         19         33 |         80         95
+     200         16         17         26 |         79        100
+     500         15         21         29 |         90        110
+    1000         21         25        162 |         95        283
+    2000         29         37        113 |        123        355
+    5000        142        368        621 |        509        828
+   10000         51        456        832 |        702       1277
+   20000        141        559        966 |        847       1354
+-- counters before 20 s of normal desktop use
+calls 17421 bufs 774106 (max 759) clflush objs 0 bytes 0
+ioctl        n      17421 sum_us     21049364 max_us        0
+do           n      17421 sum_us     21005261 max_us        0
+ext+fences   n      17421 sum_us        17316 max_us        0
+setup        n      17421 sum_us       410036 max_us        0
+lookup       n      17421 sum_us       421920 max_us        0
+pin_engine   n      17421 sum_us       226102 max_us        0
+validate     n      17421 sum_us     13159244 max_us        0
+reloc+parse  n      17421 sum_us         2418 max_us        0
+req_create   n      17421 sum_us      4538065 max_us        0
+submit       n      17421 sum_us       641841 max_us        0
+move_to_gpu  n      17421 sum_us       632307 max_us        0
+clflush      n          0 sum_us            0 max_us        0
+req_add      n      17421 sum_us      1477826 max_us        0
+release      n      17421 sum_us        96114 max_us        0
+outer        n      14047 sum_us     10267000 max_us        0
+lut_lookup   n     774106 sum_us       226391 max_us        0
+lut_miss     n      11836 sum_us            0 max_us        0
+userptr      n     167237 sum_us       133486 max_us        0
+userptr>20us n        627 sum_us        56376 max_us        0
+v:lock       n      17421 sum_us        66637 max_us        0
+v:pin        n      17421 sum_us     13087792 max_us        0
+v:reserve    n          9 sum_us         1910 max_us        0
+gt_wake      n      13730 sum_us      4338646 max_us        0
+
+get_pages 3918 objects, 5441556 pages, 14036454 us (2579 ns/page)
+grab 5443102 pages, 12386225 us (2275 ns/page, run allocation included)
+runs 13080 (822273 pages): iokit 728878 us (886 ns/page), setup 290121 us (352 ns/page), zero 353 us (0 ns/page), insert 13542 us (16 ns/page)
+cond_resched: 0 yields (0 us, mode 0), 5846537 skipped
+zero check (mode 0): 0 runs, 0 not already zero, 0 us
+core16: contig 0, memset 0, 360068 physical pieces (2.28 pages per piece)
+core17 pool: 128 MB, holds 16 pages; hits 43187 (2679101 pages): take 149980 us (55 ns/page), zero 533093 us (198 ns/page), insert 42830 us (15 ns/page); puts 1639902, drops 112038, drains 36
+core17 thread shadows: 428, lookups over 8 probes 0 (0 probes); core18b: 65536 slots, max probe 2
+core18 pool policy 1: returned 236664 pages; pressure level 1, pressure ticks 0 (0 pages), cooldown 0 ms, puts refused in cooldown 0
+gpu-audit-20261223 fast 0x7
+gt wake: early 13730, slept 6870, no ack 0
+page lookup: 14894 leaves, 174387 locked lookups
+new-page flush: 2756245 pages flushed, 2669778 skipped, 538277 us
+
+-- counters after
+calls 18559 bufs 824484 (max 759) clflush objs 0 bytes 0
+ioctl        n      18559 sum_us     21702749 max_us        0
+do           n      18559 sum_us     21656841 max_us        0
+ext+fences   n      18559 sum_us        18324 max_us        0
+setup        n      18559 sum_us       419225 max_us        0
+lookup       n      18559 sum_us       442071 max_us        0
+pin_engine   n      18559 sum_us       227453 max_us        0
+validate     n      18559 sum_us     13230380 max_us        0
+reloc+parse  n      18559 sum_us         2519 max_us        0
+req_create   n      18559 sum_us      5013796 max_us        0
+submit       n      18559 sum_us       693959 max_us        0
+move_to_gpu  n      18559 sum_us       683777 max_us        0
+clflush      n          0 sum_us            0 max_us        0
+req_add      n      18559 sum_us      1491897 max_us        0
+release      n      18559 sum_us       101934 max_us        0
+outer        n      15184 sum_us     10920865 max_us        0
+lut_lookup   n     824484 sum_us       237988 max_us        0
+lut_miss     n      12408 sum_us            0 max_us        0
+userptr      n     175675 sum_us       139093 max_us        0
+userptr>20us n        660 sum_us        57621 max_us        0
+v:lock       n      18559 sum_us        69785 max_us        0
+v:pin        n      18559 sum_us     13155652 max_us        0
+v:reserve    n          9 sum_us         1910 max_us        0
+gt_wake      n      14868 sum_us      4795414 max_us        0
+
+get_pages 3918 objects, 5441556 pages, 14036454 us (2579 ns/page)
+grab 5443102 pages, 12386225 us (2275 ns/page, run allocation included)
+runs 13080 (822273 pages): iokit 728878 us (886 ns/page), setup 290121 us (352 ns/page), zero 353 us (0 ns/page), insert 13542 us (16 ns/page)
+cond_resched: 0 yields (0 us, mode 0), 5850551 skipped
+zero check (mode 0): 0 runs, 0 not already zero, 0 us
+core16: contig 0, memset 0, 360068 physical pieces (2.28 pages per piece)
+core17 pool: 128 MB, holds 0 pages; hits 43187 (2679101 pages): take 149980 us (55 ns/page), zero 533093 us (198 ns/page), insert 42830 us (15 ns/page); puts 1639902, drops 112038, drains 37
+core17 thread shadows: 430, lookups over 8 probes 0 (0 probes); core18b: 65536 slots, max probe 2
+core18 pool policy 1: returned 236680 pages; pressure level 1, pressure ticks 0 (0 pages), cooldown 0 ms, puts refused in cooldown 0
+gpu-audit-20261223 fast 0x7
+gt wake: early 14868, slept 7704, no ack 0
+page lookup: 14894 leaves, 176906 locked lookups
+new-page flush: 2756245 pages flushed, 2669778 skipped, 538277 us
+
+===== debug.xegfx_fast=0
+  gap_us submit_p10 submit_p50 submit_p90 |   done_p50   done_p90
+       0          8         10         24 |         64         80
+      50          8         10         17 |         61         78
+     200          9         13         34 |         83        286
+     500          8         14         24 |         80        106
+    1000         14         22         41 |         91        291
+    2000         15         29         45 |         97        385
+    5000         29        248        437 |        387        656
+   10000        249        524        804 |        744       1475
+   20000        253        576        901 |        853       1529
+-- counters before 20 s of normal desktop use
+calls 19089 bufs 831586 (max 759) clflush objs 0 bytes 0
+ioctl        n      19089 sum_us     21825949 max_us        0
+do           n      19089 sum_us     21779597 max_us        0
+ext+fences   n      19089 sum_us        18449 max_us        0
+setup        n      19089 sum_us       423543 max_us        0
+lookup       n      19089 sum_us       444665 max_us        0
+pin_engine   n      19089 sum_us       229003 max_us        0
+validate     n      19089 sum_us     13243956 max_us        0
+reloc+parse  n      19089 sum_us         2554 max_us        0
+req_create   n      19089 sum_us      5015701 max_us        0
+submit       n      19089 sum_us       697515 max_us        0
+move_to_gpu  n      19089 sum_us       687210 max_us        0
+clflush      n          0 sum_us            0 max_us        0
+req_add      n      19089 sum_us      1586140 max_us        0
+release      n      19089 sum_us       102522 max_us        0
+outer        n      15326 sum_us     10984681 max_us        0
+lut_lookup   n     831586 sum_us       239374 max_us        0
+lut_miss     n      12532 sum_us            0 max_us        0
+userptr      n     176766 sum_us       139916 max_us        0
+userptr>20us n        662 sum_us        57680 max_us        0
+v:lock       n      19089 sum_us        70198 max_us        0
+v:pin        n      19089 sum_us     13168763 max_us        0
+v:reserve    n          9 sum_us         1910 max_us        0
+gt_wake      n      14868 sum_us      4795414 max_us        0
+
+get_pages 3921 objects, 5441574 pages, 14036506 us (2579 ns/page)
+grab 5443134 pages, 12386272 us (2275 ns/page, run allocation included)
+runs 13081 (822289 pages): iokit 728900 us (886 ns/page), setup 290133 us (352 ns/page), zero 353 us (0 ns/page), insert 13543 us (16 ns/page)
+cond_resched: 0 yields (0 us, mode 0), 5851355 skipped
+zero check (mode 0): 0 runs, 0 not already zero, 0 us
+core16: contig 0, memset 0, 360077 physical pieces (2.28 pages per piece)
+core17 pool: 128 MB, holds 16 pages; hits 43187 (2679101 pages): take 149980 us (55 ns/page), zero 533093 us (198 ns/page), insert 42830 us (15 ns/page); puts 1639911, drops 112038, drains 37
+core17 thread shadows: 431, lookups over 8 probes 0 (0 probes); core18b: 65536 slots, max probe 2
+core18 pool policy 1: returned 236680 pages; pressure level 1, pressure ticks 0 (0 pages), cooldown 0 ms, puts refused in cooldown 0
+gpu-audit-20261223 fast 0x0
+gt wake: early 14868, slept 7704, no ack 0
+page lookup: 14894 leaves, 180328 locked lookups
+new-page flush: 2756245 pages flushed, 2669778 skipped, 538277 us
+
+-- counters after
+calls 20191 bufs 891281 (max 759) clflush objs 0 bytes 0
+ioctl        n      20191 sum_us     22468327 max_us        0
+do           n      20191 sum_us     22418682 max_us        0
+ext+fences   n      20191 sum_us        19346 max_us        0
+setup        n      20191 sum_us       431420 max_us        0
+lookup       n      20191 sum_us       467549 max_us        0
+pin_engine   n      20191 sum_us       230272 max_us        0
+validate     n      20191 sum_us     13333337 max_us        0
+reloc+parse  n      20191 sum_us         2634 max_us        0
+req_create   n      20191 sum_us      5022158 max_us        0
+submit       n      20191 sum_us       720428 max_us        0
+move_to_gpu  n      20191 sum_us       709792 max_us        0
+clflush      n          0 sum_us            0 max_us        0
+req_add      n      20191 sum_us      2069193 max_us        0
+release      n      20191 sum_us       106197 max_us        0
+outer        n      16413 sum_us     11599064 max_us        0
+lut_lookup   n     891281 sum_us       251503 max_us        0
+lut_miss     n      13142 sum_us            0 max_us        0
+userptr      n     194204 sum_us       147030 max_us        0
+userptr>20us n        687 sum_us        58877 max_us        0
+v:lock       n      20191 sum_us        73451 max_us        0
+v:pin        n      20191 sum_us     13254770 max_us        0
+v:reserve    n          9 sum_us         1910 max_us        0
+gt_wake      n      14868 sum_us      4795414 max_us        0
+
+get_pages 3926 objects, 5451454 pages, 14053717 us (2577 ns/page)
+grab 5453014 pages, 12398537 us (2273 ns/page, run allocation included)
+runs 13238 (832169 pages): iokit 736800 us (885 ns/page), setup 294003 us (353 ns/page), zero 355 us (0 ns/page), insert 13678 us (16 ns/page)
+cond_resched: 0 yields (0 us, mode 0), 5866329 skipped
+zero check (mode 0): 0 runs, 0 not already zero, 0 us
+core16: contig 0, memset 0, 364874 physical pieces (2.28 pages per piece)
+core17 pool: 128 MB, holds 0 pages; hits 43187 (2679101 pages): take 149980 us (55 ns/page), zero 533093 us (198 ns/page), insert 42830 us (15 ns/page); puts 1644708, drops 112038, drains 41
+core17 thread shadows: 437, lookups over 8 probes 0 (0 probes); core18b: 65536 slots, max probe 2
+core18 pool policy 1: returned 246576 pages; pressure level 1, pressure ticks 0 (0 pages), cooldown 0 ms, puts refused in cooldown 0
+gpu-audit-20261223 fast 0x0
+gt wake: early 14868, slept 7704, no ack 0
+page lookup: 14894 leaves, 237754 locked lookups
+new-page flush: 2766125 pages flushed, 2669778 skipped, 541015 us
+
+===== debug.xegfx_fast=7
+  gap_us submit_p10 submit_p50 submit_p90 |   done_p50   done_p90
+       0         16         18         34 |         77         97
+      50         16         17         24 |         83         98
+     200         16         18         34 |         85        183
+     500         16         21         31 |         89        195
+    1000         21         22         48 |         87        327
+    2000         23         35         56 |        108        286
+    5000         35        344        453 |        451        680
+   10000        135        650       1129 |       1043       1397
+   20000        299        650        897 |        824       1361
+-- counters before 20 s of normal desktop use
+calls 20716 bufs 897911 (max 759) clflush objs 0 bytes 0
+ioctl        n      20716 sum_us     22594229 max_us        0
+do           n      20716 sum_us     22544096 max_us        0
+ext+fences   n      20716 sum_us        19465 max_us        0
+setup        n      20716 sum_us       433132 max_us        0
+lookup       n      20716 sum_us       470171 max_us        0
+pin_engine   n      20716 sum_us       231340 max_us        0
+validate     n      20716 sum_us     13347075 max_us        0
+reloc+parse  n      20716 sum_us         2667 max_us        0
+req_create   n      20716 sum_us      5115809 max_us        0
+submit       n      20716 sum_us       726948 max_us        0
+move_to_gpu  n      20716 sum_us       716101 max_us        0
+clflush      n          0 sum_us            0 max_us        0
+req_add      n      20716 sum_us      2073729 max_us        0
+release      n      20716 sum_us       107283 max_us        0
+outer        n      16550 sum_us     11657849 max_us        0
+lut_lookup   n     897911 sum_us       252880 max_us        0
+lut_miss     n      13273 sum_us            0 max_us        0
+userptr      n     195009 sum_us       147898 max_us        0
+userptr>20us n        689 sum_us        58937 max_us        0
+v:lock       n      20716 sum_us        73860 max_us        0
+v:pin        n      20716 sum_us     13268045 max_us        0
+v:reserve    n          9 sum_us         1910 max_us        0
+gt_wake      n      15392 sum_us      4885137 max_us        0
+
+get_pages 3929 objects, 5451472 pages, 14053769 us (2577 ns/page)
+grab 5453046 pages, 12398585 us (2273 ns/page, run allocation included)
+runs 13239 (832185 pages): iokit 736820 us (885 ns/page), setup 294017 us (353 ns/page), zero 355 us (0 ns/page), insert 13678 us (16 ns/page)
+cond_resched: 0 yields (0 us, mode 0), 5867170 skipped
+zero check (mode 0): 0 runs, 0 not already zero, 0 us
+core16: contig 0, memset 0, 364884 physical pieces (2.28 pages per piece)
+core17 pool: 128 MB, holds 16 pages; hits 43187 (2679101 pages): take 149980 us (55 ns/page), zero 533093 us (198 ns/page), insert 42830 us (15 ns/page); puts 1644718, drops 112038, drains 41
+core17 thread shadows: 438, lookups over 8 probes 0 (0 probes); core18b: 65536 slots, max probe 2
+core18 pool policy 1: returned 246576 pages; pressure level 1, pressure ticks 0 (0 pages), cooldown 0 ms, puts refused in cooldown 0
+gpu-audit-20261223 fast 0x7
+gt wake: early 15392, slept 7881, no ack 0
+page lookup: 14894 leaves, 237853 locked lookups
+new-page flush: 2766125 pages flushed, 2669778 skipped, 541015 us
+
+-- counters after
+calls 21764 bufs 942713 (max 759) clflush objs 0 bytes 0
+ioctl        n      21764 sum_us     23100095 max_us        0
+do           n      21764 sum_us     23048558 max_us        0
+ext+fences   n      21764 sum_us        20284 max_us        0
+setup        n      21764 sum_us       443795 max_us        0
+lookup       n      21764 sum_us       485497 max_us        0
+pin_engine   n      21764 sum_us       232487 max_us        0
+validate     n      21764 sum_us     13392037 max_us        0
+reloc+parse  n      21764 sum_us         2740 max_us        0
+req_create   n      21764 sum_us      5493135 max_us        0
+submit       n      21764 sum_us       764871 max_us        0
+move_to_gpu  n      21764 sum_us       753540 max_us        0
+clflush      n          0 sum_us            0 max_us        0
+req_add      n      21764 sum_us      2084739 max_us        0
+release      n      21764 sum_us       111762 max_us        0
+outer        n      17597 sum_us     12163567 max_us        0
+lut_lookup   n     942713 sum_us       261539 max_us        0
+lut_miss     n      13603 sum_us            0 max_us        0
+userptr      n     201089 sum_us       152387 max_us        0
+userptr>20us n        730 sum_us        60659 max_us        0
+v:lock       n      21764 sum_us        76295 max_us        0
+v:pin        n      21764 sum_us     13310469 max_us        0
+v:reserve    n          9 sum_us         1910 max_us        0
+gt_wake      n      16440 sum_us      5246702 max_us        0
+
+get_pages 3929 objects, 5451472 pages, 14053769 us (2577 ns/page)
+grab 5453046 pages, 12398585 us (2273 ns/page, run allocation included)
+runs 13239 (832185 pages): iokit 736820 us (885 ns/page), setup 294017 us (353 ns/page), zero 355 us (0 ns/page), insert 13678 us (16 ns/page)
+cond_resched: 0 yields (0 us, mode 0), 5869730 skipped
+zero check (mode 0): 0 runs, 0 not already zero, 0 us
+core16: contig 0, memset 0, 364884 physical pieces (2.28 pages per piece)
+core17 pool: 128 MB, holds 0 pages; hits 43187 (2679101 pages): take 149980 us (55 ns/page), zero 533093 us (198 ns/page), insert 42830 us (15 ns/page); puts 1644718, drops 112038, drains 42
+core17 thread shadows: 439, lookups over 8 probes 0 (0 probes); core18b: 65536 slots, max probe 2
+core18 pool policy 1: returned 246592 pages; pressure level 1, pressure ticks 0 (0 pages), cooldown 0 ms, puts refused in cooldown 0
+gpu-audit-20261223 fast 0x7
+gt wake: early 16440, slept 8590, no ack 0
+page lookup: 14894 leaves, 240010 locked lookups
+new-page flush: 2766125 pages flushed, 2669778 skipped, 541015 us
+
+restored debug.xegfx_fast=7

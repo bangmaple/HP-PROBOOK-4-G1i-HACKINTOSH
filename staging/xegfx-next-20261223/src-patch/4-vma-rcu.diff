@@ -1,0 +1,53 @@
+diff -ru a/xkpi/exclude.txt b/xkpi/exclude.txt
+--- a/xkpi/exclude.txt	2026-12-23 05:05:56
++++ b/xkpi/exclude.txt	2026-12-23 05:05:57
+@@ -32,3 +32,4 @@
+ intel_gsc_uc.c               # MIT; replaced by src/i915/ (XeGfx core19c: no-MEI "GSC proxy handler failed to init" is gt_info, status unchanged)
+ i915_gem_shrinker.c           # MIT; replaced by src/i915/ (xegfx-shrink-20261222: pressure thread + swap-store pass, XG_SHRINK_SWAP)
+ i915_gem_object.c             # MIT; replaced by src/i915/ (xegfx-next-20261223: Linux d2da6696e0c4, dma_resv_fini after the RCU grace period)
++i915_vma.c                    # MIT; replaced by src/i915/ (xegfx-next-20261223: Linux 4cd3c5bdf167, free vmas after an RCU grace period)
+diff -ru a/xkpi/src/i915/i915_vma.c b/xkpi/src/i915/i915_vma.c
+--- a/xkpi/src/i915/i915_vma.c	2026-12-23 05:05:57
++++ b/xkpi/src/i915/i915_vma.c	2026-12-23 05:05:57
+@@ -63,9 +63,25 @@
+ 	return kmem_cache_zalloc(slab_vmas, GFP_KERNEL);
+ }
+ 
++/*
++ * Linux 4cd3c5bdf167: eb_lookup_vma() finds a vma in the context's handle tree and tries to take a reference under RCU
++ * only, so the memory has to stay a vma until the grace period ends.  Linux adds an rcu_head to struct i915_vma and uses
++ * kfree_rcu(); here kfree_rcu() ends in kfree(), wrong for a slab object, and drm-kmod files see their own copy of
++ * i915_vma_types.h.  So the rcu_head sits behind the vma, private to this file.
++ */
++struct xg_vma_slab {
++	struct i915_vma vma;	/* first: the slab pointer is the vma pointer */
++	struct rcu_head rcu;
++};
++
++static void i915_vma_free_rcu(struct rcu_head *rcu)
++{
++	kmem_cache_free(slab_vmas, container_of(rcu, struct xg_vma_slab, rcu));
++}
++
+ static void i915_vma_free(struct i915_vma *vma)
+ {
+-	return kmem_cache_free(slab_vmas, vma);
++	call_rcu(&container_of(vma, struct xg_vma_slab, vma)->rcu, i915_vma_free_rcu);
+ }
+ 
+ #if IS_ENABLED(CONFIG_DRM_I915_ERRLOG_GEM) && IS_ENABLED(CONFIG_DRM_DEBUG_MM)
+@@ -2292,12 +2308,13 @@
+ 
+ void i915_vma_module_exit(void)
+ {
++	rcu_barrier();	/* i915_vma_free_rcu() uses the cache */
+ 	kmem_cache_destroy(slab_vmas);
+ }
+ 
+ int __init i915_vma_module_init(void)
+ {
+-	slab_vmas = KMEM_CACHE(i915_vma, SLAB_HWCACHE_ALIGN);
++	slab_vmas = KMEM_CACHE(xg_vma_slab, SLAB_HWCACHE_ALIGN);
+ 	if (!slab_vmas)
+ 		return -ENOMEM;
+ 
